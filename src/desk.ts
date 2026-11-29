@@ -5,6 +5,7 @@ import { withTx } from "./db";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
 import { scopesOverlap } from "./scope";
+import { workTreeSteps } from "./mcp/steps";
 import { loadManifestAt } from "./units";
 
 export interface Capabilities {
@@ -375,6 +376,10 @@ async function unitReply(
     const check = Object.hasOwn(manifest.checks, unit.check_id) ? manifest.checks[unit.check_id] : undefined;
     if (!check) throw new Error(`manifest: no check named ${JSON.stringify(unit.check_id)} at ${lease.baseCommit}`);
     const leaseUrl = `${ctx.config.hubUrl}/v1/leases/${lease.id}`;
+    const token = leaseToken(ctx.config.secret, lease.id);
+    const bundleUrl = unit.bundle_sha256 ? `${leaseUrl}/bundle` : null;
+    const uploadUrl = `${leaseUrl}/patch`;
+    const repositoryUrl = ctx.repo.cloneUrl();
     return {
         kind: "unit",
         unit: {
@@ -389,18 +394,25 @@ async function unitReply(
         },
         lease: {
             id: lease.id,
-            token: leaseToken(ctx.config.secret, lease.id),
+            token,
             expiresAt: expiresAt.toISOString(),
             hardDeadline: lease.hardDeadline.toISOString(),
             price: lease.price,
         },
         workTree: {
-            repositoryUrl: ctx.repo.cloneUrl(),
+            repositoryUrl,
             baseCommit: lease.baseCommit,
-            bundleUrl: unit.bundle_sha256 ? `${leaseUrl}/bundle` : null,
+            bundleUrl,
             checkCommand: check.command,
-            uploadUrl: `${leaseUrl}/patch`,
-            steps: [],
+            uploadUrl,
+            steps: workTreeSteps({
+                repositoryUrl,
+                baseCommit: lease.baseCommit,
+                bundleUrl,
+                uploadUrl,
+                leaseToken: token,
+                checkCommand: check.command,
+            }),
         },
         inbox: await takeInbox(tx, lease.account),
     };

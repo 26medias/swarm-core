@@ -1,0 +1,114 @@
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { DomainError } from "../src/errors";
+import { createApp } from "../src/http/app";
+import { toToolError } from "../src/mcp/handler";
+import { workTreeSteps } from "../src/mcp/steps";
+import { testCtx, type TestCtx } from "./helpers/ctx";
+import { writeMul } from "./helpers/edits";
+import { joinInput, takeUnit } from "./helpers/scenario";
+import { call, callRaw, connect, startTestServer } from "./helpers/wire";
+
+let t: TestCtx;
+let server: { url: string; close(): Promise<void> };
+let app: ReturnType<typeof createApp>;
+beforeEach(async () => {
+    t = await testCtx();
+    await t.postFixtureUnits();
+    server = await startTestServer(t.ctx);
+    app = createApp(t.ctx);
+});
+afterEach(async () => {
+    await server.close();
+    await t.drop();
+});
+
+it("refuses the MCP endpoint with no token and with a wrong token", async () => {
+    const init = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" };
+    expect((await app.request("/mcp", init)).status).toBe(401);
+    expect((await app.request("/mcp", { ...init, headers: { ...init.headers, authorization: "Bearer nope" } })).status).toBe(401);
+    await expect(connect(server.url, "0".repeat(64))).rejects.toThrow();
+});
+
+it("lists the seven tools", async () => {
+    const { ann } = t;
+    const client = await connect(server.url, ann.token);
+    expect((await client.listTools()).tools.map((x) => x.name).sort()).toEqual([
+        "swarm_beat", "swarm_context", "swarm_join", "swarm_next", "swarm_release", "swarm_status", "swarm_submit"]);
+});
+
+it("joins, takes a unit, gets the bundle, uploads a patch, and submits, all through the wire", async () => {
+    const { f, ann } = t;
+    const client = await connect(server.url, ann.token);
+    const j = await call(client, "swarm_join", { capabilities: joinInput.capabilities, client_name: "test-cli", model_name: "test-model" });
+    const n = await call(client, "swarm_next", { session: j.session });
+    expect(n.unit.id).toBe("U-calc-0001");
+    expect(n.workTree.steps).toHaveLength(8);
+    expect(n.workTree.steps[0]).toBe(`git clone ${f.barePath} work && cd work && git checkout --detach ${f.head}`);
+    expect(n.workTree.steps[6]).toContain(n.workTree.uploadUrl);
+    expect(n.workTree.steps[6]).toContain(n.lease.token);
+
+    const auth = { authorization: `Bearer ${n.lease.token}` };
+    expect(await (await fetch(n.workTree.bundleUrl, { headers: auth })).text()).toContain("tests/units/U-calc-0001/mul.test.mjs");
+    const up = await fetch(n.workTree.uploadUrl, { method: "PUT", body: new Uint8Array(await f.makePatch(writeMul)), headers: auth });
+    const { patch_sha256 } = await up.json() as { patch_sha256: string };
+    const s = await call(client, "swarm_submit", { lease: n.lease.token, patch_sha256, base_commit: n.workTree.baseCommit, local_check: "passed" });
+    expect(s.submission).toMatch(/^S-/);
+    const st = await call(client, "swarm_status", { session: j.session });
+    expect(st.submissions[0]).toMatchObject({ id: s.submission, state: "queued" });
+});
+
+it("refuses an upload with the token of another lease, and an upload that is too large", async () => {
+    const { ann, bob } = t;
+    const a = await takeUnit(t, ann), b = await takeUnit(t, bob);
+    const url = `${server.url}/v1/leases/${a.lease.id}/patch`;
+    expect((await fetch(url, { method: "PUT", body: "x" })).status).toBe(401);
+    expect((await fetch(url, { method: "PUT", body: "x", headers: { authorization: `Bearer ${b.lease.token}` } })).status).toBe(401);
+    expect((await fetch(url, { method: "PUT", body: Buffer.alloc(1048577), headers: { authorization: `Bearer ${a.lease.token}` } })).status).toBe(413);
+});
+
+it("answers 409 to an upload and a bundle request for a lease that is not active, and 401 to a bundle request with the token of another lease", async () => {
+    const { ann, bob } = t;
+    const client = await connect(server.url, ann.token);
+    const a = await takeUnit(t, ann), b = await takeUnit(t, bob);
+    const auth = { authorization: `Bearer ${a.lease.token}` };
+    const bundle = `${server.url}/v1/leases/${a.lease.id}/bundle`;
+    expect((await fetch(bundle, { headers: { authorization: `Bearer ${b.lease.token}` } })).status).toBe(401);
+    expect((await fetch(bundle, { headers: auth })).status).toBe(200);
+    expect(await call(client, "swarm_release", { lease: a.lease.token, reason: "too_hard", note: "x" })).toEqual({ state: "released" });
+    expect((await fetch(`${server.url}/v1/leases/${a.lease.id}/patch`, { method: "PUT", body: "x", headers: auth })).status).toBe(409);
+    expect((await fetch(bundle, { headers: auth })).status).toBe(409);
+});
+
+it("returns a domain error as a tool error with its code", async () => {
+    const { ann } = t;
+    const client = await connect(server.url, ann.token);
+    const r = await callRaw(client, "swarm_beat", { lease: "L-x.00" });
+    expect(r.isError).toBe(true);
+    expect(JSON.parse(r.content[0]!.text)).toEqual({ error: "lease" });
+});
+
+it("returns each other error as internal, with no detail, also when its message has a code word", () => {
+    expect(toToolError(new Error("duplicate key value: lease patch secret-detail"))).toEqual({
+        isError: true, content: [{ type: "text", text: `{"error":"internal"}` }] });
+    expect(toToolError(new DomainError("patch"))).toEqual({ isError: true, content: [{ type: "text", text: `{"error":"patch"}` }] });
+});
+
+it("reads a file at the base commit and refuses a path that leaves the tree", async () => {
+    const { ann } = t;
+    const client = await connect(server.url, ann.token);
+    const n = await takeUnit(t, ann);
+    const ok = await call(client, "swarm_context", { lease: n.lease.token, path: "src/ops/add.mjs" });
+    expect(ok.text).toContain("a + b");
+    for (const path of ["../../etc/passwd", "/etc/passwd", "nope.txt"]) {
+        const bad = await callRaw(client, "swarm_context", { lease: n.lease.token, path });
+        expect(JSON.parse(bad.content[0]!.text)).toEqual({ error: "path" });
+    }
+});
+
+it("gives line 4 the word skip for a unit with no bundle", () => {
+    const steps = workTreeSteps({ repositoryUrl: "/r.git", baseCommit: "abc", bundleUrl: null,
+        uploadUrl: "http://h/v1/leases/L-1/patch", leaseToken: "L-1.ff", checkCommand: ["node", "swarm/check.mjs"] });
+    expect(steps).toHaveLength(8);
+    expect(steps[3]).toBe("skip");
+    expect(steps[5]).toBe("SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json node swarm/check.mjs");
+});
