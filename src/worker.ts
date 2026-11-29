@@ -7,7 +7,10 @@ import { landNext, type LandResult } from "./lander";
 /** A submission in `checking` for longer than this many seconds is a leftover of a stop of the hub. */
 const STUCK_AFTER_S = 600;
 
-/** One pass of the worker, in this order: expire leases, check one submission, land one submission. */
+/**
+ * One pass of the worker, in this order: expire leases, check one submission, land one submission.
+ * `runWorker` first requeues the stuck submissions in each pass.
+ */
 export async function workerTick(
     ctx: Ctx,
 ): Promise<{ expired: number; intake: IntakeResult["kind"]; lander: LandResult["kind"] }> {
@@ -18,17 +21,18 @@ export async function workerTick(
 }
 
 /**
- * Requeues the stuck submissions one time, then runs `workerTick` until the signal aborts.
+ * Runs passes until the signal aborts. Each pass requeues the stuck submissions, then runs `workerTick`.
+ * Thus a claim that was young at the start of the hub is requeued when it becomes old.
  * An error in one pass goes to standard error, and the loop continues.
  */
 export async function runWorker(ctx: Ctx, opts: { intervalMs: number; signal: AbortSignal }): Promise<void> {
     const { intervalMs, signal } = opts;
-    try {
-        await requeueStuck(ctx, STUCK_AFTER_S);
-    } catch (error) {
-        console.error("worker: requeueStuck failed", error);
-    }
     while (!signal.aborted) {
+        try {
+            await requeueStuck(ctx, STUCK_AFTER_S);
+        } catch (error) {
+            console.error("worker: requeueStuck failed", error);
+        }
         try {
             await workerTick(ctx);
         } catch (error) {
