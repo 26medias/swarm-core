@@ -245,6 +245,16 @@ export class LocalProcessChecker implements CheckerBackend {
             if (parsed.failures.length > 0) {
                 return done({ class: "REJECTED", reason: "test_failed", failures: parsed.failures, tests: parsed.tests, logTail });
             }
+            // Positive evidence: at least one test passed. Only skipped tests is not a pass.
+            if (!parsed.tests.some((x) => x.outcome === "passed")) {
+                return done({
+                    class: "REJECTED",
+                    reason: "test_failed",
+                    failures: [{ name: "verdict_no_passed" }],
+                    tests: parsed.tests,
+                    logTail,
+                });
+            }
             if (run.exitCode !== 0) {
                 return done({
                     class: "REJECTED",

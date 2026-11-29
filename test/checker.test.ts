@@ -154,3 +154,11 @@ it("returns the verdict and removes its directories when the check makes a direc
     expect(result.class).toBe("ACCEPTED");
     expect(left).toEqual([]);
 });
+
+it("rejects a verdict in which no test passed, and accepts passed tests with skipped tests", async () => {
+    const run = (tests: string) => t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", timeoutS: 20,
+        command: writer(`{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:${tests}}`) } });
+    expect(await run(`[{id:"a",outcome:"skipped"},{id:"b",outcome:"skipped"}]`))
+        .toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_no_passed" }] });
+    expect(await run(`[{id:"a",outcome:"passed"},{id:"b",outcome:"skipped"}]`)).toMatchObject({ class: "ACCEPTED", failures: [] });
+});

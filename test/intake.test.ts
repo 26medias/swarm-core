@@ -112,3 +112,31 @@ it("counts an exception of the checker as a fault", async () => {
     expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "idle" });
     expect(await faultCount(s.submission)).toBe(2);
 });
+
+it("does not record an old result after the submission was requeued and taken again", async () => {
+    const { ctx, f, ann, advance } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const gated = (gate: Promise<void>, verdict?: "REJECTED"): CheckerBackend => ({
+        checkSubmission: async (req) => {
+            await gate;
+            const v = await ctx.checker.checkSubmission(req);
+            return verdict ? { ...v, class: verdict, reason: "test_failed" } : v;
+        },
+        checkCommit: (req) => ctx.checker.checkCommit(req),
+    });
+    let release1!: () => void;
+    let release2!: () => void;
+    const gate1 = new Promise<void>((r) => { release1 = r; });
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    const first = processNextSubmission({ ...ctx, checker: gated(gate1, "REJECTED") });   // worker 1: the hub thinks it is dead
+    await expect.poll(() => submissionState(t, s.submission)).toBe("checking");
+    advance(601);
+    expect(await requeueStuck(ctx, 600)).toBe(1);
+    const second = processNextSubmission({ ...ctx, checker: gated(gate2) });              // worker 2 takes it again
+    await expect.poll(() => submissionState(t, s.submission)).toBe("checking");
+    release1();
+    expect(await first).toEqual({ kind: "idle" });
+    release2();
+    expect(await second).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(1);
+});

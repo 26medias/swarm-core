@@ -206,9 +206,10 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             break;
         }
         case "submission.checking": {
-            await tx.query("UPDATE submissions SET state = 'checking', state_since = $2 WHERE id = $1", [
+            await tx.query("UPDATE submissions SET state = 'checking', state_since = $2, checking_seq = $3 WHERE id = $1", [
                 event.subject,
                 event.time,
+                event.seq,
             ]);
             break;
         }
