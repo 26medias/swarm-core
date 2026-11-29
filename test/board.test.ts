@@ -1,0 +1,76 @@
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { renderBoard } from "../src/board";
+import { landerState, landNext } from "../src/lander";
+import { release } from "../src/desk";
+import { createApp } from "../src/http/app";
+import { postUnit } from "../src/units";
+import { testCtx, type TestCtx } from "./helpers/ctx";
+import { writeMul } from "./helpers/edits";
+import { pushForeignCommit } from "./helpers/repo";
+import { acceptedSubmission, landUnit1, submitPatch, takeUnit } from "./helpers/scenario";
+
+
+let t: TestCtx;
+beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
+afterEach(async () => { await t.drop(); });
+
+it("shows the status of each unit, the submissions, and the lander state", async () => {
+    const { ctx, ann } = t;
+    const s = await landUnit1(t, ann);
+    const html = await renderBoard(ctx);
+    expect(html).toContain(`<tr data-unit="U-calc-0001" data-status="landed">`);
+    expect(html).toContain(`<tr data-unit="U-calc-0002" data-status="ready">`);
+    expect(html).toContain(`<tr data-submission="${s}" data-state="landed" data-verdict="ACCEPTED">`);
+    expect(html).toContain("lander: running");
+});
+
+it("escapes text and shows no secret and no note", async () => {
+    const { ctx, owner, bob, unit3 } = t;
+    await postUnit(ctx, owner.id, { ...unit3, id: "U-calc-0007", scopeWrite: ["docs/"], title: `<script>alert(1)</script>` }, []);
+    const n = await takeUnit(t, bob);                    // unit 1; the test needs a lease and a release note
+    await release(ctx, n.lease.token, { reason: "other", note: "SECRET-NOTE" });
+    const html = await renderBoard(ctx);
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    for (const secret of ["SECRET-NOTE", n.lease.token, n.lease.token.split(".")[1], bob.token, ctx.config.secret]) {
+        expect(html).not.toContain(secret);
+    }
+});
+
+it("serves the board with no credential", async () => {
+    const res = await createApp(t.ctx).request("/board");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+});
+
+it("shows the counts, the holder of a held unit, and the newest ledger events", async () => {
+    const { ctx, ann, bob } = t;
+    await landUnit1(t, ann);                              // unit 1 landed
+    const s = await submitPatch(t, bob, await t.f.makePatch(async () => {}));   // unit 2: a queued submission
+    const html = await renderBoard(ctx);
+    expect(html).toContain("units ready: 1, held: 1, landed: 1");
+    expect(html).toContain("submissions queued: 1, checking: 0");
+    expect(html).toMatch(/<tr data-unit="U-calc-0002" data-status="held">(?:(?!<\/tr>)[\s\S])*>bob</);
+    expect(html).toContain(`<tr data-submission="${s.submission}" data-state="queued" data-verdict="none">`);
+    expect(html).toContain("submission.created");
+});
+
+it("shows lander: stopped with its cause", async () => {
+    const { ctx, f, ann } = t;
+    await landerState(ctx);                     // the lander now knows the head
+    await pushForeignCommit(f);
+    await acceptedSubmission(t, ann, writeMul);
+    expect((await landNext(ctx)).kind).toBe("stopped");
+    expect(await renderBoard(ctx)).toContain("lander: stopped (foreign_commit)");
+});
+
+it("escapes a value inside an attribute and shows no log tail", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    await ctx.db.query("UPDATE units SET status = $1 WHERE id = 'U-calc-0002'", [`x"><b>`]);
+    await ctx.db.query("UPDATE verdicts SET log_tail = 'LOG-TAIL-TEXT' WHERE submission = $1", [s]);
+    const html = await renderBoard(ctx);
+    expect(html).toContain(`data-status="x&quot;&gt;&lt;b&gt;"`);
+    expect(html).not.toContain(`<b>`);
+    expect(html).not.toContain("LOG-TAIL-TEXT");
+});

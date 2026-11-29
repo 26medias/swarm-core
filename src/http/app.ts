@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import { authenticate } from "../accounts";
+import { renderBoard } from "../board";
 import type { Ctx } from "../ctx";
 import { resolveLease } from "../desk";
 import { DomainError } from "../errors";
@@ -32,6 +33,8 @@ export function createApp(ctx: Ctx): Hono {
     const mcp = createMcp(ctx);
 
     app.get("/healthz", (c) => c.text("ok"));
+
+    app.get("/board", async (c) => c.html(await renderBoard(ctx)));
 
     app.all("/mcp", async (c) => {
         const token = bearer(c);

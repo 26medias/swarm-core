@@ -2,9 +2,11 @@ import { join, next, type Capabilities, type LeaseView, type UnitView, type Work
 import type { VerdictRecord } from "../../src/check/verdict";
 import { withTx } from "../../src/db";
 import { processNextSubmission } from "../../src/intake";
+import { landNext } from "../../src/lander";
 import { PROJECTION_TABLES, record } from "../../src/ledger";
 import { storePatchForLease, submit } from "../../src/submit";
 import type { TestAccount, TestCtx } from "./ctx";
+import { writeMul } from "./edits";
 
 const capabilities: Capabilities = {
     os: "linux",
@@ -86,6 +88,16 @@ export async function acceptedSubmission(
         throw new Error(`expected ACCEPTED for ${s.submission}, got ${JSON.stringify(result)}`);
     }
     return s.submission;
+}
+
+/** `acceptedSubmission` with `writeMul` (unit 1 is the first ready unit), then `landNext`. Returns the submission id. */
+export async function landUnit1(t: TestCtx, account: TestAccount): Promise<string> {
+    const s = await acceptedSubmission(t, account, writeMul);
+    const result = await landNext(t.ctx);
+    if (result.kind !== "landed" || result.submission !== s) {
+        throw new Error(`expected landed for ${s}, got ${JSON.stringify(result)}`);
+    }
+    return s;
 }
 
 /** The rows of each projection table, in a stable order. */
