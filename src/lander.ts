@@ -82,9 +82,11 @@ async function stop(ctx: Ctx, tx: pg.PoolClient, cause: StopCause, commit: strin
 }
 
 /**
- * Reads the commits on `main` after `known_head`. A commit with a `Swarm-Submission` trailer of a known
- * submission is a landing that the hub did not finish to write: it marks the submission as landed. Any other
- * commit is foreign: the lander stops. Then `known_head` moves to the last commit that it read.
+ * Reads the commits on `main` after `known_head`. A commit is a landing of ours that the hub did not finish to
+ * write only when its `Swarm-Submission` trailer names a submission in `landing` or `accepted`, and its
+ * `Swarm-Patch` trailer is the patch of that submission: it marks the submission as landed. Each other commit
+ * is foreign (also a second commit for a `landed` submission): the lander stops. Then `known_head` moves to
+ * the last commit that it read.
  */
 export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: string[] }> {
     const state = await loadState(ctx);
@@ -96,16 +98,21 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
         for (const { commit, trailers } of commits) {
             const id = trailers["Swarm-Submission"];
             const found = id
-                ? await tx.query("SELECT id, unit, account, state FROM submissions WHERE id = $1 FOR UPDATE", [id])
+                ? await tx.query(
+                    "SELECT id, unit, account, state, patch_sha256 FROM submissions WHERE id = $1 FOR UPDATE",
+                    [id],
+                )
                 : null;
             const row = found?.rows[0];
-            if (!row) {
-                // No trailer, or a submission that this hub does not know.
+            const ours =
+                row !== undefined &&
+                (row.state === "landing" || row.state === "accepted") &&
+                trailers["Swarm-Patch"] === row.patch_sha256;
+            if (ours && (await recordLanded(ctx, tx, row, commit))) {
+                landed.push(row.id);
+            } else {
                 await stop(ctx, tx, "foreign_commit", commit);
                 foreign.push(commit);
-            } else if (row.state !== "landed") {
-                await recordLanded(ctx, tx, row, commit);
-                landed.push(row.id);
             }
         }
         await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [

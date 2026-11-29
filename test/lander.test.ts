@@ -1,6 +1,7 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { git } from "../src/git/localRepo";
 import { processNextSubmission } from "../src/intake";
 import { landerState, landNext } from "../src/lander";
 import { postUnit } from "../src/units";
@@ -8,11 +9,29 @@ import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
 import { alwaysRejects, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
 import { pushForeignCommit } from "./helpers/repo";
-import { acceptedSubmission, submissionState, unitStatus } from "./helpers/scenario";
+import { acceptedSubmission, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
 afterEach(async () => { await t.drop(); });
+
+/** From a second clone, pushes one commit to `main` that writes `file` with `content`, with the message `message`. */
+async function pushCommit(file: string, content: string, message: string): Promise<void> {
+    const dir = await mkdtemp(join(dirname(t.f.barePath), "foreign-"));
+    try {
+        await git(["clone", "--quiet", t.f.barePath, dir]);
+        await mkdir(dirname(join(dir, file)), { recursive: true });
+        await writeFile(join(dir, file), content);
+        await git(["add", file], { cwd: dir });
+        await git(["commit", "--quiet", "-m", message], { cwd: dir });
+        await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+}
+
+const patchOf = async (submission: string): Promise<string> =>
+    (await t.ctx.db.query("SELECT patch_sha256 FROM submissions WHERE id = $1", [submission])).rows[0].patch_sha256;
 
 const breakAddWhenMulExists = async (dir: string) => {
     await writeFile(join(dir, "src/ops/add.mjs"),
@@ -124,4 +143,39 @@ it("lands one submission one time when two passes run at the same instant", asyn
     expect(await count("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landing_aborted'")).toBe(0);
     expect(await count("SELECT count(*) AS n FROM inbox WHERE kind = 'landed'")).toBe(1);
     expect(await ctx.repo.trailersSince(t.f.head)).toHaveLength(1);
+});
+
+it("stops when a foreign commit copies the trailers of a landed submission", async () => {
+    const { ctx, ann } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s1 });
+    await pushCommit("src/ops/add.mjs", "export default (a, b) => a - b;\n",
+        `edit\n\nSwarm-Submission: ${s1}\nSwarm-Patch: ${await patchOf(s1)}`);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await landerState(ctx)).toMatchObject({ stopped: true, cause: "foreign_commit" });
+});
+
+it("stops on a copied Swarm-Submission trailer with no Swarm-Patch that adds the bundle file of another unit", async () => {
+    const { ctx, ann } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);                  // unit 1
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed" });
+    await pushCommit("tests/units/U-calc-0002/sub.test.mjs", "export const tests = {};\n", `fixture\n\nSwarm-Submission: ${s1}`);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed'")).rows[0].n).toBe(1);
+});
+
+it.each([
+    ["names a queued submission", "queued"],
+    ["has a Swarm-Patch that is not the patch of the submission", "wrong_patch"],
+])("stops on a commit whose trailer %s, and does not mark the submission landed", async (_n, kind) => {
+    const { ctx, f, ann } = t;
+    await landerState(ctx);                     // the lander now knows the head
+    const s = kind === "queued"
+        ? (await submitPatch(t, ann, await f.makePatch(writeMul))).submission
+        : await acceptedSubmission(t, ann, writeMul);
+    const patch = kind === "queued" ? await patchOf(s) : "0".repeat(64);
+    await pushCommit("src/ops/mul.mjs", "export default (a, b) => a * b;\n", `copy\n\nSwarm-Submission: ${s}\nSwarm-Patch: ${patch}`);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await submissionState(t, s)).toBe(kind === "queued" ? "queued" : "accepted");
+    expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed'")).rows[0].n).toBe(0);
 });
