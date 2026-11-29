@@ -14,6 +14,15 @@ Thus the image of the check must be on your machine before the first check. The 
 docker pull node:24-slim
 ```
 
+A check in a container writes to two host directories: the work tree (`/work`) and the verdict directory
+(`/verdict`). The hub must see the work tree after the run, so these are bind mounts and have no quota of
+their own. While the container runs, the hub measures the disk use of the two directories every 250 ms. It
+kills the container when `/work` grows more than 512 MB above its size before the run, or when `/verdict`
+holds more than 4 MB. The verdict is then `REJECTED` with the reason `resource` and the failure `disk_limit`.
+This limit is soft: between two measures a check can write more (one interval of writes). A file that the
+check deletes while it keeps the file open is not seen either. A hard quota on the data directory and on the
+temporary directory of the hub is a decision of the deployment.
+
 To run the checks with no sandbox, set `SWARM_CHECK_SANDBOX=none`. Use this only for tests on your own
 machine. The code of the project then runs as a process of the hub, with no isolation. The `serve` command
 writes a warning when this setting is on.

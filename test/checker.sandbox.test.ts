@@ -3,12 +3,13 @@
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { LocalProcessChecker } from "../src/check/localChecker";
 import type { VerdictRecord } from "../src/check/verdict";
 import type { CheckDefinition } from "../src/manifest";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
+import { withPrivateTmp } from "./helpers/tmp";
 
 const run = promisify(execFile);
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -178,3 +179,33 @@ it("reports a fault in docker mode when the image is not on the machine", async 
     });
     expect(v.class).toBe("FAULT");
 }, 60000);
+
+describe("the disk watchdog of a check (I4)", () => {
+    const MB = 1024 * 1024;
+    // Small limits, so that the test writes little. The interval is short, so a pass of the limit is seen soon.
+    const limited = () => new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { workGrowthBytes: 8 * MB, verdictBytes: 1 * MB, intervalMs: 100 } });
+    const sh = (script: string, timeoutS: number): CheckDefinition => ({ id: "x", image: IMAGE, command: ["sh", "-c", script], timeoutS });
+    // A writer with no end. It writes slowly (about 10 files each second), so a build with no watchdog writes
+    // at most a few hundred megabytes before the time limit.
+    const endless = (dir: string, chunk: number) => `i=0; while :; do head -c ${chunk} /dev/zero > ${dir}/f$i; i=$((i+1)); sleep 0.1; done`;
+
+    it("kills a check that writes without end to /work, and gives disk_limit", async () => {
+        const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(endless("/work", MB), 20) }));
+        expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
+        expect(left).toEqual([]);
+    }, 60000);
+
+    it("kills a check that writes without end to /verdict, and gives disk_limit", async () => {
+        const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(endless("/verdict", 256 * 1024), 20) }));
+        expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
+        expect(left).toEqual([]);
+    }, 60000);
+
+    it("does not kill a check that writes less than the limits", async () => {
+        const verdict = `{"schema":"swarm-verdict/1","nonce":"'"$SWARM_NONCE"'","tests":[{"id":"t","outcome":"passed"}]}`;
+        const script = `head -c ${2 * MB} /dev/zero > /work/two-mb; head -c 102400 /dev/zero > /verdict/junk; sleep 1; echo '${verdict}' > /verdict/verdict.json`;
+        const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(script, 30) }));
+        expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
+        expect(left).toEqual([]);
+    }, 60000);
+});

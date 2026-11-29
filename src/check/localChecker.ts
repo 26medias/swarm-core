@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -27,10 +27,31 @@ const execFileP = promisify(execFile);
 
 export type SandboxMode = "docker" | "none";
 
+/**
+ * The disk limits of a check in `docker` mode. The hub measures the two host directories of the bind mounts
+ * while the container runs. The limit is soft: between two measures a check can write more.
+ */
+export interface DiskLimits {
+    /** The most that `/work` can grow above its size before the run, in bytes. */
+    workGrowthBytes: number;
+    /** The most that `/verdict` can hold, in bytes. */
+    verdictBytes: number;
+    /** The time from the end of one measure to the start of the next, in milliseconds. */
+    intervalMs: number;
+}
+
+export const DEFAULT_DISK_LIMITS: DiskLimits = {
+    workGrowthBytes: 512 * 1024 * 1024,
+    verdictBytes: 4 * 1024 * 1024,
+    intervalMs: 250,
+};
+
 interface RunResult {
     started: boolean;
     startError?: string;
     timedOut: boolean;
+    /** The disk watchdog killed the container. */
+    diskLimit?: boolean;
     exitCode: number | null;
     output: string;
 }
@@ -114,11 +135,105 @@ function dockerClientEnv(): Record<string, string> {
 }
 
 /**
+ * The disk use of the entries under `dir` (not `dir` itself), in bytes: the allocated blocks of each entry.
+ * It does not follow a symbolic link, and it counts a file with more than one hard link one time. The project
+ * code can remove the rights on a directory, so the hub gives the owner all rights again before it reads the
+ * directory. A directory that the hub still cannot read gives Infinity: it is not possible to measure it.
+ */
+export async function diskUse(dir: string): Promise<number> {
+    const seen = new Set<string>();
+    let total = 0;
+    const walk = async (at: string): Promise<void> => {
+        let names: string[];
+        try {
+            names = await readdir(at);
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ENOENT") return;
+            if (code !== "EACCES" && code !== "EPERM") throw error;
+            await chmod(at, 0o700);
+            names = await readdir(at);
+        }
+        for (const name of names) {
+            const entry = path.join(at, name);
+            let info;
+            try {
+                info = await lstat(entry);
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // the check removed it
+                throw error;
+            }
+            const key = `${info.dev}:${info.ino}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            total += info.blocks * 512;
+            if (info.isDirectory()) {
+                if ((info.mode & 0o700) !== 0o700) await chmod(entry, 0o700).catch(() => {});
+                await walk(entry);
+            }
+        }
+    };
+    try {
+        await walk(dir);
+    } catch {
+        return Number.POSITIVE_INFINITY;
+    }
+    return total;
+}
+
+/**
+ * While the container runs, measures the disk use of the two host directories of the bind mounts. When `/work`
+ * grows more than its limit above the size before the run, or `/verdict` holds more than its limit, it calls
+ * `kill` one time and its result becomes true. `stop` ends the watch and gives the result.
+ */
+function watchDisk(
+    work: string,
+    out: string,
+    workBefore: number,
+    limits: DiskLimits,
+    kill: () => Promise<void>,
+): { stop(): Promise<boolean> } {
+    let watching = true;
+    let hit = false;
+    let wake: (() => void) | undefined;
+    const loop = (async () => {
+        while (watching) {
+            await new Promise<void>((resolve) => {
+                wake = resolve;
+                setTimeout(resolve, limits.intervalMs);
+            });
+            if (!watching) return;
+            const [workNow, outNow] = await Promise.all([diskUse(work), diskUse(out)]);
+            if (workNow - workBefore > limits.workGrowthBytes || outNow > limits.verdictBytes) {
+                hit = true;
+                await kill();
+                return;
+            }
+        }
+    })();
+    return {
+        async stop() {
+            watching = false;
+            wake?.();
+            await loop;
+            return hit;
+        },
+    };
+}
+
+/**
  * Runs the check command in a new container: no network, no capability, a read-only root, a user with the
  * uid and gid of the hub, and write access only to the work directory, the verdict directory, and `/tmp`.
- * At the time limit the hub kills the container. After the run the hub removes it, also on an error path.
+ * At the time limit the hub kills the container. The disk watchdog kills it at a disk limit. After the run the
+ * hub removes it, also on an error path.
  */
-async function runInDocker(check: CheckDefinition, work: string, out: string, nonce: string): Promise<RunResult> {
+async function runInDocker(
+    check: CheckDefinition,
+    work: string,
+    out: string,
+    nonce: string,
+    limits: DiskLimits,
+): Promise<RunResult> {
     const name = `swarm-check-${randomBytes(8).toString("hex")}`;
     const uid = process.getuid?.() ?? 0;
     const gid = process.getgid?.() ?? 0;
@@ -132,9 +247,18 @@ async function runInDocker(check: CheckDefinition, work: string, out: string, no
         check.image, ...check.command,
     ];
     try {
-        const run = await runCommand(["docker", ...args], work, dockerClientEnv(), check.timeoutS, () =>
-            dockerQuiet(["kill", name]),
-        );
+        const workBefore = await diskUse(work);
+        const watch = watchDisk(work, out, workBefore, limits, () => dockerQuiet(["kill", name]));
+        let diskLimit = false;
+        let run: RunResult;
+        try {
+            run = await runCommand(["docker", ...args], work, dockerClientEnv(), check.timeoutS, () =>
+                dockerQuiet(["kill", name]),
+            );
+        } finally {
+            diskLimit = await watch.stop();
+        }
+        if (diskLimit) return { ...run, diskLimit: true };
         if (run.started && !run.timedOut && run.exitCode !== null && DOCKER_START_FAILED.has(run.exitCode)) {
             return { ...run, started: false, startError: `docker run exited with code ${run.exitCode}: ${run.output}` };
         }
@@ -150,13 +274,16 @@ async function runInDocker(check: CheckDefinition, work: string, out: string, no
  * project can read the files and the environment of the hub. `none` exists only for the fast tests of the hub.
  */
 export class LocalProcessChecker implements CheckerBackend {
-    private readonly sandbox: SandboxMode;
+    /** Where the checks run. A test reads it to prove the wiring of the configuration. */
+    readonly sandbox: SandboxMode;
+    private readonly disk: DiskLimits;
 
     constructor(
         private readonly repo: RepositoryBackend,
-        options: { sandbox?: SandboxMode } = {},
+        options: { sandbox?: SandboxMode; disk?: Partial<DiskLimits> } = {},
     ) {
         this.sandbox = options.sandbox ?? "docker";
+        this.disk = { ...DEFAULT_DISK_LIMITS, ...options.disk };
     }
 
     async checkSubmission(req: SubmissionCheckRequest): Promise<VerdictRecord> {
@@ -215,7 +342,7 @@ export class LocalProcessChecker implements CheckerBackend {
             await this.repo.materialize(req.commit, work);
             const run =
                 this.sandbox === "docker"
-                    ? await runInDocker(req.check, work, out, nonce)
+                    ? await runInDocker(req.check, work, out, nonce, this.disk)
                     : await runCommand(
                         req.check.command,
                         work,
@@ -230,6 +357,8 @@ export class LocalProcessChecker implements CheckerBackend {
             const logTail = cleanLog(run.output);
             if (!run.started) return done({ class: "FAULT", logTail: cleanLog(run.startError ?? "the command did not start") });
             if (run.timedOut) return done({ class: "REJECTED", reason: "resource", logTail });
+            // The same class and reason as the time limit, with a failure code that names the disk.
+            if (run.diskLimit) return done({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }], logTail });
             const text = await readVerdict(verdictFile);
             if (text === null) {
                 return done({ class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_missing" }], logTail });
