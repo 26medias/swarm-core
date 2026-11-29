@@ -159,3 +159,18 @@ it("keeps the unit held when another lease of the unit ends while a submission i
     expect(await leaseState(t, s.lease.id)).toBe("submitted");
     expect(await unitStatus(t, "U-calc-0001")).toBe("held");
 });
+
+it("refuses a submit one second after the lease expired, before the expiry sweep runs", async () => {
+    const { ctx, f, ann, advance } = t;
+    const n = await takeUnit(t, ann);
+    const { patchSha256 } = await storePatchForLease(ctx, n.lease.token, await f.makePatch(writeMul));
+    advance(901);
+    await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).rejects.toMatchObject({ code: "lease" });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM submissions")).rows[0].n).toBe(0);
+});
+
+it("refuses status with the session of another account", async () => {
+    const { ctx, f, ann, bob } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    await expect(status(ctx, bob.id, s.session, {})).rejects.toMatchObject({ code: "session" });
+});

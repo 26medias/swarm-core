@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -161,4 +162,21 @@ it("rejects a verdict in which no test passed, and accepts passed tests with ski
     expect(await run(`[{id:"a",outcome:"skipped"},{id:"b",outcome:"skipped"}]`))
         .toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_no_passed" }] });
     expect(await run(`[{id:"a",outcome:"passed"},{id:"b",outcome:"skipped"}]`)).toMatchObject({ class: "ACCEPTED", failures: [] });
+});
+
+it("kills a background process of the check that stays in its process group", async () => {
+    const tag = `${4000 + Math.floor(Math.random() * 1000)}.${Date.now() % 1000}`;
+    const script = `require("child_process").spawn("sleep", ["${tag}"], { stdio: "ignore" }).unref(); ${passedVerdict}`;
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", command: ["node", "-e", script], timeoutS: 20 } });
+    await new Promise((r) => setTimeout(r, 300));
+    const alive = spawnSync("pgrep", ["-f", `sleep ${tag}`], { encoding: "utf8" }).stdout.trim();
+    if (alive) spawnSync("pkill", ["-f", `sleep ${tag}`]);
+    expect(v.class).toBe("ACCEPTED");
+    expect(alive).toBe("");
+});
+
+it("keeps the end of a long log", () => {
+    const tail = cleanLog("a".repeat(4500) + "END");
+    expect(tail).toHaveLength(4000);
+    expect(tail.endsWith("END")).toBe(true);
 });

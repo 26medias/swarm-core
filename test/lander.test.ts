@@ -1,14 +1,13 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { git } from "../src/git/localRepo";
 import { processNextSubmission } from "../src/intake";
 import { landerState, landNext } from "../src/lander";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
 import { alwaysRejects, bundleFailsOnce, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
-import { pushForeignCommit } from "./helpers/repo";
+import { pushCommitWith, pushForeignCommit } from "./helpers/repo";
 import type { CheckerBackend } from "../src/check/checker";
 import { acceptedSubmission, FAULT, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
 
@@ -16,20 +15,7 @@ let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
 afterEach(async () => { await t.drop(); });
 
-/** From a second clone, pushes one commit to `main` that writes `file` with `content`, with the message `message`. */
-async function pushCommit(file: string, content: string, message: string): Promise<void> {
-    const dir = await mkdtemp(join(dirname(t.f.barePath), "foreign-"));
-    try {
-        await git(["clone", "--quiet", t.f.barePath, dir]);
-        await mkdir(dirname(join(dir, file)), { recursive: true });
-        await writeFile(join(dir, file), content);
-        await git(["add", file], { cwd: dir });
-        await git(["commit", "--quiet", "-m", message], { cwd: dir });
-        await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
-    } finally {
-        await rm(dir, { recursive: true, force: true });
-    }
-}
+const pushCommit = (file: string, content: string, message: string) => pushCommitWith(t.f, file, content, message);
 
 const patchOf = async (submission: string): Promise<string> =>
     (await t.ctx.db.query("SELECT patch_sha256 FROM submissions WHERE id = $1", [submission])).rows[0].patch_sha256;
@@ -70,6 +56,7 @@ it("rejects with reason interaction when a patch breaks landed work only on the 
         const s6 = await acceptedSubmission(u, u.bob, breakAddWhenMulExists);     // unit 6; it passes on the old base
         expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });
         expect(await landNext(u.ctx)).toEqual({ kind: "rejected", submission: s6 });
+        expect(await landNext(u.ctx)).toEqual({ kind: "idle" });              // a rejected submission does not land
         expect((await u.ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s6])).rows[0])
             .toEqual({ class: "REJECTED", reason: "interaction" });
         expect(await unitStatus(u, "U-calc-0006")).toBe("ready");
@@ -131,6 +118,8 @@ it("stops and blames no patch when the head alone fails the regression check", a
     const s = await acceptedSubmission(t, ann, writeMul);
     expect(await landNext({ ...ctx, checker: alwaysRejects(ctx.checker) })).toEqual({ kind: "stopped", cause: "base_fails" });
     expect(await submissionState(t, s)).toBe("accepted");
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "base_fails" });     // the stop is recorded
     expect(await ctx.repo.headOfMain()).toBe(f.head);
 });
 
@@ -233,4 +222,15 @@ it.each([
     expect(await landNext(ctx)).toEqual({ kind: "rejected", submission: s1 });
     expect(await lastVerdict(s1)).toEqual({ class: "REJECTED", reason: "resource", failures: [{ name: "lander_input" }] });
     expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s2 });
+});
+
+it("sends a patch back with the new head as its base when main moved", async () => {
+    const { ctx, f, ann, bob } = t;
+    await acceptedSubmission(t, ann, writeMul);                                // unit 1
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed" });
+    const head = await ctx.repo.headOfMain();
+    expect(head).not.toBe(f.head);
+    expect(await landNext({ ...ctx, repo: failsToApplyOnce(ctx.repo) })).toEqual({ kind: "requeued", submission: s2 });
+    expect((await ctx.db.query("SELECT base_commit FROM submissions WHERE id = $1", [s2])).rows[0].base_commit).toBe(head);
 });

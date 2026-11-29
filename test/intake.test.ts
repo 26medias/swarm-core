@@ -9,6 +9,7 @@ import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
 import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
+import { pushCommitWith } from "./helpers/repo";
 import { withPrivateTmp } from "./helpers/tmp";
 
 let t: TestCtx;
@@ -140,3 +141,44 @@ it("does not record an old result after the submission was requeued and taken ag
     expect(await second).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
     expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(1);
 });
+
+it("gives two different submissions to two workers that claim at the same instant", async () => {
+    const { ctx, f, ann, bob } = t;
+    const a = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const b = await submitPatch(t, bob, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n");
+    }));
+    const results = await Promise.all([processNextSubmission(ctx), processNextSubmission(ctx)]);
+    expect(results.map((r) => ("submission" in r ? r.submission : "idle")).sort()).toEqual([a.submission, b.submission].sort());
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(2);
+});
+
+it("checks a submission with the manifest of its base, not of the head of main", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    // The head of main now has a check that writes no verdict file.
+    const manifest = (await ctx.repo.readFile(f.head, "swarm/project.toml"))!.toString()
+        .replace('command = ["node", "swarm/check.mjs"]', 'command = ["node", "-e", "0"]');
+    await pushCommitWith(f, "swarm/project.toml", manifest, "owner changes the check");
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+});
+
+it("does not wait for a submission that another session holds locked, and takes the next one", async () => {
+    const { ctx, f, ann, bob } = t;
+    const a = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const b = await submitPatch(t, bob, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n");
+    }));
+    const holder = await ctx.db.connect();
+    try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM submissions WHERE id = $1 FOR UPDATE", [a.submission]);
+        const claim = processNextSubmission(ctx);
+        const first = await Promise.race([claim, new Promise((r) => setTimeout(() => r("waits"), 5000))]);
+        await holder.query("ROLLBACK");
+        await claim;
+        expect(first).toMatchObject({ kind: "checked", submission: b.submission });
+    } finally {
+        holder.release();
+    }
+}, 60000);

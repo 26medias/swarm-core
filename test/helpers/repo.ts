@@ -1,4 +1,4 @@
-import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,6 +69,21 @@ export async function pushForeignCommit(f: FixtureRepo): Promise<string> {
         await git(["commit", "--quiet", "-m", "foreign commit"], { cwd: dir });
         await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
         return (await git(["rev-parse", "HEAD"], { cwd: dir })).toString().trim();
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+}
+
+/** From a second clone, pushes one commit to `main` that writes `file` with `content`, with the message `message`. */
+export async function pushCommitWith(f: FixtureRepo, file: string, content: string, message: string): Promise<void> {
+    const dir = await mkdtemp(path.join(path.dirname(f.barePath), "foreign-"));
+    try {
+        await git(["clone", "--quiet", f.barePath, dir]);
+        await mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+        await writeFile(path.join(dir, file), content);
+        await git(["add", file], { cwd: dir });
+        await git(["commit", "--quiet", "-m", message], { cwd: dir });
+        await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
     } finally {
         await rm(dir, { recursive: true, force: true });
     }
