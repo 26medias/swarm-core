@@ -1,4 +1,5 @@
 import type pg from "pg";
+import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
@@ -123,6 +124,20 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
     return { landed, foreign };
 }
 
+/** A verdict that the lander makes itself, with no check run. */
+const landerVerdict = (
+    reason: "interaction" | "resource",
+    failure: "bundle_conflict" | "lander_input",
+): VerdictRecord & { class: "REJECTED" } => ({
+    class: "REJECTED",
+    reason,
+    failures: [{ name: failure }],
+    tests: [],
+    logTail: "",
+    runner: "lander",
+    durationMs: 0,
+});
+
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 /**
@@ -168,7 +183,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     }
 
     const found = await ctx.db.query(
-        `SELECT s.id, s.unit, s.account, s.patch_sha256, u.title, u.bundle_sha256, a.handle
+        `SELECT s.id, s.unit, s.account, s.patch_sha256, u.title, u.bundle_sha256, u.check_id, a.handle
          FROM submissions s
          JOIN units u ON u.id = s.unit
          JOIN accounts a ON a.id = s.account
@@ -180,18 +195,24 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     const row = found.rows[0];
     const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
 
-    const patch = await ctx.store.get(row.patch_sha256);
-    if (patch === null) throw new Error(`lander: patch ${row.patch_sha256} is not in the store`);
-    const patches = [patch];
-    if (row.bundle_sha256) {
-        const bundle = await ctx.store.get(row.bundle_sha256);
-        if (bundle === null) throw new Error(`lander: bundle ${row.bundle_sha256} is not in the store`);
-        patches.push(bundle);
-    }
+    const reject = async (verdict: VerdictRecord & { class: "REJECTED" }): Promise<LandResult> => {
+        await withTx(ctx.db, (tx) => recordVerdict(ctx, tx, sub, verdict));
+        return { kind: "rejected", submission: sub.id };
+    };
 
     // The base is the head that `reconcile` just read. If main moved since then, the push is not a
     // fast-forward, and the next pass reads the new commits before it builds again.
     const head = state.knownHead;
+
+    // A submission with a missing input cannot land. It must not block the submissions after it.
+    const patch = await ctx.store.get(row.patch_sha256);
+    const bundle = row.bundle_sha256 ? await ctx.store.get(row.bundle_sha256) : null;
+    const manifestAtHead = await loadManifestAt(ctx, head);
+    if (patch === null || (row.bundle_sha256 && bundle === null) || !Object.hasOwn(manifestAtHead.checks, row.check_id)) {
+        process.stderr.write(`lander: submission ${sub.id} has a missing patch, bundle, or check\n`);
+        return reject(landerVerdict("resource", "lander_input"));
+    }
+    const patches = bundle === null ? [patch] : [patch, bundle];
     const message = [
         `Land ${sub.unit}: ${oneLine(row.title)}`,
         "",
@@ -207,6 +228,8 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing_aborted", subject: sub.id, data: {} }));
 
     const built = await ctx.repo.buildCommit(head, patches, message);
+    // The patch applies and its bundle does not: the bundle conflicts with landed work.
+    if (!built.ok && built.failedIndex === 1) return reject(landerVerdict("interaction", "bundle_conflict"));
     if (!built.ok) {
         await withTx(ctx.db, (tx) =>
             rec(ctx, tx, { type: "submission.requeued", subject: sub.id, data: { cause: "base_moved", baseCommit: head } }),
@@ -218,7 +241,9 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
 
     const regression = async (at: string) => {
         const manifest = await loadManifestAt(ctx, at);
-        const check = manifest.checks[manifest.regressionCheck];
+        const check = Object.hasOwn(manifest.checks, manifest.regressionCheck)
+            ? manifest.checks[manifest.regressionCheck]
+            : undefined;
         if (!check) throw new Error(`lander: check ${manifest.regressionCheck} is not in the manifest at ${at}`);
         return ctx.checker.checkCommit({ commit: at, check });
     };

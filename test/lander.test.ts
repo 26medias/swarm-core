@@ -7,7 +7,7 @@ import { landerState, landNext } from "../src/lander";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
-import { alwaysRejects, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
+import { alwaysRejects, bundleFailsOnce, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
 import { pushForeignCommit } from "./helpers/repo";
 import type { CheckerBackend } from "../src/check/checker";
 import { acceptedSubmission, FAULT, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
@@ -204,4 +204,33 @@ it("rejects with reason resource when the regression run faults only with the pa
     expect(await submissionState(t, s)).toBe("rejected");
     expect(await landNext(ctx)).toEqual({ kind: "idle" });
     expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+const lastVerdict = async (submission: string) =>
+    (await t.ctx.db.query("SELECT class, reason, failures FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [submission])).rows[0];
+
+it("rejects with reason interaction when the bundle does not apply on the new head", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext({ ...ctx, repo: bundleFailsOnce(ctx.repo) })).toEqual({ kind: "rejected", submission: s });
+    expect(await lastVerdict(s)).toEqual({ class: "REJECTED", reason: "interaction", failures: [{ name: "bundle_conflict" }] });
+    expect(await submissionState(t, s)).toBe("rejected");
+    expect(await unitStatus(t, "U-calc-0001")).toBe("ready");
+});
+
+it.each([
+    ["the patch is not in the store", "patch"],
+    ["the bundle is not in the store", "bundle"],
+    ["the unit names a check that the manifest does not have", "check"],
+])("rejects a submission when %s, and lands the next one", async (_n, broken) => {
+    const { ctx, ann, bob } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);                  // unit 1
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
+    const unit = (await ctx.db.query("SELECT bundle_sha256 FROM units WHERE id = 'U-calc-0001'")).rows[0];
+    if (broken === "patch") await rm(join(ctx.config.dataDir, "patches", await patchOf(s1)));
+    if (broken === "bundle") await rm(join(ctx.config.dataDir, "patches", unit.bundle_sha256));
+    if (broken === "check") await ctx.db.query("UPDATE units SET check_id = 'constructor' WHERE id = 'U-calc-0001'");
+    expect(await landNext(ctx)).toEqual({ kind: "rejected", submission: s1 });
+    expect(await lastVerdict(s1)).toEqual({ class: "REJECTED", reason: "resource", failures: [{ name: "lander_input" }] });
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s2 });
 });

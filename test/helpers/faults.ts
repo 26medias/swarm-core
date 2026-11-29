@@ -62,6 +62,20 @@ export function failsToApplyOnce(repo: RepositoryBackend): RepositoryBackend {
     });
 }
 
+/** The first `buildCommit` says that the second patch (the bundle) does not apply. */
+export function bundleFailsOnce(repo: RepositoryBackend): RepositoryBackend {
+    let done = false;
+    return wrapRepo(repo, {
+        async buildCommit(base, patches, message) {
+            if (!done) {
+                done = true;
+                return { ok: false, failedIndex: 1 };
+            }
+            return repo.buildCommit(base, patches, message);
+        },
+    });
+}
+
 /** The first `fastForwardMain` says `not_fast_forward` and pushes nothing. */
 export function notFastForwardOnce(repo: RepositoryBackend): RepositoryBackend {
     let done = false;
