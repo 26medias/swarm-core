@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { DomainError } from "../src/errors";
 import { createApp } from "../src/http/app";
@@ -112,7 +114,15 @@ it("gives line 4 the word skip for a unit with no bundle", () => {
     const steps = workTreeSteps(stepsInput);
     expect(steps).toHaveLength(8);
     expect(steps[3]).toBe("skip");
-    expect(steps[5]).toBe("SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json node swarm/check.mjs");
+    expect(steps[5]).toBe("SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json 'node' 'swarm/check.mjs'");
+});
+
+it("quotes each argument of the check command in line 6 for a POSIX shell (m3)", async () => {
+    const printArgs = "process.stdout.write(JSON.stringify([process.env.SWARM_NONCE, ...process.argv.slice(1)]))";
+    const args = ["a b", "x && echo injected", "$HOME", "it's", "'", "", "end\\"];
+    const line = workTreeSteps({ ...stepsInput, checkCommand: [process.execPath, "-e", printArgs, ...args] })[5];
+    const { stdout } = await promisify(execFile)("bash", ["-c", line]);
+    expect(JSON.parse(stdout)).toEqual(["local", ...args]);
 });
 
 it("clones into a directory with the name of the unit and the seq of the lease", () => {

@@ -1,5 +1,13 @@
 import { UNIT_ID } from "../units";
 
+/**
+ * Quotes one argument for a POSIX shell: single quotes around it, and each single quote in it becomes
+ * `'\''` (end the quote, an escaped quote, start a new quote). The shell then gives the exact text.
+ */
+export function shellQuote(arg: string): string {
+    return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
 export interface WorkTreeStepsInput {
     /** The id of the unit. It names the work directory. It must match the unit id pattern. */
     unitId: string;
@@ -36,7 +44,7 @@ export function workTreeSteps(w: WorkTreeStepsInput): string[] {
             ? "skip"
             : `curl -fsS ${bearer} ${w.bundleUrl} | git apply --index && git -c user.name=swarm-agent -c user.email=agent@localhost -c commit.gpgsign=false commit -q -m "judge bundle"`,
         "Do the work of the unit. Change only the paths in scopeWrite.",
-        `SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json ${w.checkCommand.join(" ")}`,
+        `SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json ${w.checkCommand.map(shellQuote).join(" ")}`,
         `git add -A && git diff --cached --binary --src-prefix=a/ --dst-prefix=b/ HEAD | curl -fsS -X PUT --data-binary @- ${bearer} ${w.uploadUrl}`,
         `Call swarm_submit with the patch_sha256 from the upload reply and base_commit ${w.baseCommit}`,
     ];
