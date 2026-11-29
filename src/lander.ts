@@ -1,0 +1,226 @@
+import type pg from "pg";
+import type { Ctx } from "./ctx";
+import { withTx } from "./db";
+import type { LedgerEvent } from "./events";
+import { record } from "./ledger";
+import { loadManifestAt } from "./units";
+
+const SYSTEM_ACTOR = "system";
+
+type StopCause = "foreign_commit" | "base_fails";
+
+export type LandResult =
+    | { kind: "idle" }
+    | { kind: "landed"; submission: string; commit: string }
+    | { kind: "rejected"; submission: string }
+    | { kind: "requeued"; submission: string }
+    | { kind: "stopped"; cause: StopCause };
+
+interface LanderRow {
+    stopped: boolean;
+    cause?: string;
+    knownHead: string;
+}
+
+/** Reads `lander_state`. On the first call for the project, it makes the row with the head of `main`. */
+async function loadState(ctx: Ctx): Promise<LanderRow> {
+    const read = async (): Promise<LanderRow | null> => {
+        const found = await ctx.db.query("SELECT known_head, stopped, cause FROM lander_state WHERE project = $1", [
+            ctx.config.projectId,
+        ]);
+        if (!found.rowCount) return null;
+        const row = found.rows[0];
+        return { stopped: row.stopped, ...(row.cause === null ? {} : { cause: row.cause }), knownHead: row.known_head };
+    };
+    const existing = await read();
+    if (existing) return existing;
+    await ctx.db.query("INSERT INTO lander_state (project, known_head) VALUES ($1, $2) ON CONFLICT DO NOTHING", [
+        ctx.config.projectId,
+        await ctx.repo.headOfMain(),
+    ]);
+    return (await read())!;
+}
+
+export async function landerState(ctx: Ctx): Promise<{ stopped: boolean; cause?: string; knownHead: string }> {
+    return loadState(ctx);
+}
+
+function rec(ctx: Ctx, tx: pg.PoolClient, event: LedgerEvent): Promise<number> {
+    return record(tx, ctx.config.projectId, SYSTEM_ACTOR, event, ctx.clock());
+}
+
+/** Writes `landed` for a submission and its unit, and tells the author. Call it inside a transaction. */
+async function recordLanded(ctx: Ctx, tx: pg.PoolClient, row: { id: string; unit: string; account: string }, commit: string) {
+    await rec(ctx, tx, { type: "submission.landed", subject: row.id, data: { commit } });
+    await rec(ctx, tx, { type: "unit.landed", subject: row.unit, data: { submission: row.id, commit } });
+    // The inbox is not a projection: a rebuild does not touch it.
+    await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'landed', $2)", [
+        row.account,
+        JSON.stringify({ unit: row.unit, submission: row.id, commit }),
+    ]);
+}
+
+async function stop(ctx: Ctx, tx: pg.PoolClient, cause: StopCause, commit: string): Promise<void> {
+    await rec(ctx, tx, { type: "project.lander_stopped", subject: ctx.config.projectId, data: { cause, commit } });
+    await tx.query("UPDATE lander_state SET stopped = true, cause = COALESCE(cause, $2) WHERE project = $1", [
+        ctx.config.projectId,
+        cause,
+    ]);
+}
+
+/**
+ * Reads the commits on `main` after `known_head`. A commit with a `Swarm-Submission` trailer of a known
+ * submission is a landing that the hub did not finish to write: it marks the submission as landed. Any other
+ * commit is foreign: the lander stops. Then `known_head` moves to the last commit that it read.
+ */
+export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: string[] }> {
+    const state = await loadState(ctx);
+    const commits = await ctx.repo.trailersSince(state.knownHead);
+    const landed: string[] = [];
+    const foreign: string[] = [];
+    if (commits.length === 0) return { landed, foreign };
+    await withTx(ctx.db, async (tx) => {
+        for (const { commit, trailers } of commits) {
+            const id = trailers["Swarm-Submission"];
+            const found = id
+                ? await tx.query("SELECT id, unit, account, state FROM submissions WHERE id = $1 FOR UPDATE", [id])
+                : null;
+            const row = found?.rows[0];
+            if (!row) {
+                // No trailer, or a submission that this hub does not know.
+                await stop(ctx, tx, "foreign_commit", commit);
+                foreign.push(commit);
+            } else if (row.state !== "landed") {
+                await recordLanded(ctx, tx, row, commit);
+                landed.push(row.id);
+            }
+        }
+        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [
+            ctx.config.projectId,
+            commits[commits.length - 1].commit,
+        ]);
+    });
+    return { landed, foreign };
+}
+
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/** Lands the oldest accepted submission (a batch of 1). See spec 12.2. */
+export async function landNext(ctx: Ctx): Promise<LandResult> {
+    await reconcile(ctx);
+    const state = await loadState(ctx);
+    if (state.stopped) return { kind: "stopped", cause: state.cause as StopCause };
+
+    // A submission still in `landing` means that the hub stopped before the push (`reconcile` found no commit).
+    const stale = await ctx.db.query("SELECT id FROM submissions WHERE state = 'landing' ORDER BY created_seq");
+    for (const { id } of stale.rows) {
+        await withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing_aborted", subject: id, data: {} }));
+    }
+
+    const found = await ctx.db.query(
+        `SELECT s.id, s.unit, s.account, s.patch_sha256, u.title, u.bundle_sha256, a.handle
+         FROM submissions s
+         JOIN units u ON u.id = s.unit
+         JOIN accounts a ON a.id = s.account
+         WHERE s.state = 'accepted'
+         ORDER BY s.created_seq
+         LIMIT 1`,
+    );
+    if (!found.rowCount) return { kind: "idle" };
+    const row = found.rows[0];
+    const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
+
+    const patch = await ctx.store.get(row.patch_sha256);
+    if (patch === null) throw new Error(`lander: patch ${row.patch_sha256} is not in the store`);
+    const patches = [patch];
+    if (row.bundle_sha256) {
+        const bundle = await ctx.store.get(row.bundle_sha256);
+        if (bundle === null) throw new Error(`lander: bundle ${row.bundle_sha256} is not in the store`);
+        patches.push(bundle);
+    }
+
+    // The base is the head that `reconcile` just read. If main moved since then, the push is not a
+    // fast-forward, and the next pass reads the new commits before it builds again.
+    const head = state.knownHead;
+    const message = [
+        `Land ${sub.unit}: ${oneLine(row.title)}`,
+        "",
+        `Swarm-Unit: ${sub.unit}`,
+        `Swarm-Account: ${row.handle}`,
+        `Swarm-Submission: ${sub.id}`,
+        `Swarm-Patch: ${row.patch_sha256}`,
+        `Swarm-Bundle: ${row.bundle_sha256 ?? "none"}`,
+    ].join("\n");
+
+    await withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing", subject: sub.id, data: {} }));
+    const abort = () =>
+        withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing_aborted", subject: sub.id, data: {} }));
+
+    const built = await ctx.repo.buildCommit(head, patches, message);
+    if (!built.ok) {
+        await withTx(ctx.db, (tx) =>
+            rec(ctx, tx, { type: "submission.requeued", subject: sub.id, data: { cause: "base_moved", baseCommit: head } }),
+        );
+        return { kind: "requeued", submission: sub.id };
+    }
+    const commit = built.commit;
+    await ctx.repo.pushStaging(commit);
+
+    const regression = async (at: string) => {
+        const manifest = await loadManifestAt(ctx, at);
+        const check = manifest.checks[manifest.regressionCheck];
+        if (!check) throw new Error(`lander: check ${manifest.regressionCheck} is not in the manifest at ${at}`);
+        return ctx.checker.checkCommit({ commit: at, check });
+    };
+    const result = await regression(commit);
+    if (result.class !== "ACCEPTED") {
+        // A checker fault is not a verdict on the patch: try again on a later pass.
+        if (result.class === "FAULT") {
+            await abort();
+            return { kind: "requeued", submission: sub.id };
+        }
+        const alone = await regression(head);
+        if (alone.class === "FAULT") {
+            await abort();
+            return { kind: "requeued", submission: sub.id };
+        }
+        if (alone.class !== "ACCEPTED") {
+            await withTx(ctx.db, async (tx) => {
+                await stop(ctx, tx, "base_fails", head);
+                await rec(ctx, tx, { type: "submission.landing_aborted", subject: sub.id, data: {} });
+            });
+            return { kind: "stopped", cause: "base_fails" };
+        }
+        // The head passes and the head with this patch fails: the patch breaks landed work.
+        await withTx(ctx.db, async (tx) => {
+            await rec(ctx, tx, {
+                type: "verdict.recorded",
+                subject: sub.id,
+                data: { ...result, class: "REJECTED", reason: "interaction" },
+            });
+            await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
+                sub.account,
+                JSON.stringify({
+                    unit: sub.unit,
+                    submission: sub.id,
+                    class: "REJECTED",
+                    reason: "interaction",
+                    guardCode: result.guardCode ?? null,
+                    failures: result.failures,
+                }),
+            ]);
+        });
+        return { kind: "rejected", submission: sub.id };
+    }
+
+    const pushed = await ctx.repo.fastForwardMain(commit);
+    if (!pushed.ok) {
+        await abort();
+        return { kind: "requeued", submission: sub.id };
+    }
+    await withTx(ctx.db, async (tx) => {
+        await recordLanded(ctx, tx, sub, commit);
+        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [ctx.config.projectId, commit]);
+    });
+    return { kind: "landed", submission: sub.id, commit };
+}

@@ -1,0 +1,96 @@
+import type { CheckerBackend } from "../../src/check/checker";
+import type { VerdictRecord } from "../../src/check/verdict";
+import type { RepositoryBackend } from "../../src/git/repository";
+
+/** A wrapper of a repository. Each method calls the wrapped repository, unless the caller replaces it. */
+function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}): RepositoryBackend {
+    return {
+        cloneUrl: () => repo.cloneUrl(),
+        headOfMain: () => repo.headOfMain(),
+        readFile: (commit, path) => repo.readFile(commit, path),
+        buildCommit: (base, patches, message) => repo.buildCommit(base, patches, message),
+        makeAddPatch: (base, files) => repo.makeAddPatch(base, files),
+        diffPaths: (base, commit) => repo.diffPaths(base, commit),
+        materialize: (commit, dir) => repo.materialize(commit, dir),
+        pushStaging: (commit) => repo.pushStaging(commit),
+        fastForwardMain: (commit) => repo.fastForwardMain(commit),
+        trailersSince: (commit) => repo.trailersSince(commit),
+        ...over,
+    };
+}
+
+/** The first `fastForwardMain` pushes and then throws, as when the reply of the push is lost. */
+export function lossyOnce(repo: RepositoryBackend): RepositoryBackend {
+    let done = false;
+    return wrapRepo(repo, {
+        async fastForwardMain(commit) {
+            const result = await repo.fastForwardMain(commit);
+            if (!done) {
+                done = true;
+                throw new Error("fault: the reply of the push was lost");
+            }
+            return result;
+        },
+    });
+}
+
+/** The first `pushStaging` throws. */
+export function failBeforePush(repo: RepositoryBackend): RepositoryBackend {
+    let done = false;
+    return wrapRepo(repo, {
+        async pushStaging(commit) {
+            if (!done) {
+                done = true;
+                throw new Error("fault: the hub stopped before the push");
+            }
+            return repo.pushStaging(commit);
+        },
+    });
+}
+
+/** The first `buildCommit` says that the first patch does not apply. */
+export function failsToApplyOnce(repo: RepositoryBackend): RepositoryBackend {
+    let done = false;
+    return wrapRepo(repo, {
+        async buildCommit(base, patches, message) {
+            if (!done) {
+                done = true;
+                return { ok: false, failedIndex: 0 };
+            }
+            return repo.buildCommit(base, patches, message);
+        },
+    });
+}
+
+/** The first `fastForwardMain` says `not_fast_forward` and pushes nothing. */
+export function notFastForwardOnce(repo: RepositoryBackend): RepositoryBackend {
+    let done = false;
+    return wrapRepo(repo, {
+        async fastForwardMain(commit) {
+            if (!done) {
+                done = true;
+                return { ok: false, reason: "not_fast_forward" };
+            }
+            return repo.fastForwardMain(commit);
+        },
+    });
+}
+
+/** `checkCommit` always returns `REJECTED`. `checkSubmission` is not changed. */
+export function alwaysRejects(checker: CheckerBackend): CheckerBackend {
+    return {
+        checkSubmission: (req) => checker.checkSubmission(req),
+        async checkCommit() {
+            const verdict: VerdictRecord = {
+                class: "REJECTED",
+                reason: "test_failed",
+                failures: [{ name: "fault: always rejects" }],
+                tests: [],
+                logTail: "",
+                runner: "test",
+                durationMs: 0,
+            };
+            return verdict;
+        },
+    };
+}

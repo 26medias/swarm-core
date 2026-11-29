@@ -68,7 +68,20 @@ export type LedgerEvent =
         subject: string;
         data: Omit<VerdictRecord, "class"> & { class: "ACCEPTED" | "REJECTED" };
     }
-    | { type: "submission.requeued"; subject: string; data: { cause: "fault" | "restart" } };
+    | {
+        type: "submission.requeued";
+        subject: string;
+        data: { cause: "fault" | "restart" } | { cause: "base_moved"; baseCommit: string };
+    }
+    | { type: "submission.landing"; subject: string; data: Record<string, never> }
+    | { type: "submission.landing_aborted"; subject: string; data: Record<string, never> }
+    | { type: "submission.landed"; subject: string; data: { commit: string } }
+    | { type: "unit.landed"; subject: string; data: { submission: string; commit: string } }
+    | {
+        type: "project.lander_stopped";
+        subject: string;
+        data: { cause: "foreign_commit" | "base_fails"; commit: string };
+    };
 
 export interface StoredEvent {
     seq: number;
@@ -242,10 +255,45 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             const data = event.data as Extract<LedgerEvent, { type: "submission.requeued" }>["data"];
             await tx.query(
                 `UPDATE submissions
-                 SET state = 'queued', state_since = $2, fault_count = fault_count + $3
+                 SET state = 'queued', state_since = $2, fault_count = fault_count + $3,
+                     base_commit = COALESCE($4, base_commit)
                  WHERE id = $1`,
-                [event.subject, event.time, data.cause === "fault" ? 1 : 0],
+                [
+                    event.subject,
+                    event.time,
+                    data.cause === "fault" ? 1 : 0,
+                    data.cause === "base_moved" ? data.baseCommit : null,
+                ],
             );
+            break;
+        }
+        case "submission.landing": {
+            await tx.query("UPDATE submissions SET state = 'landing', state_since = $2 WHERE id = $1", [
+                event.subject,
+                event.time,
+            ]);
+            break;
+        }
+        case "submission.landing_aborted": {
+            await tx.query(
+                "UPDATE submissions SET state = 'accepted', state_since = $2 WHERE id = $1 AND state = 'landing'",
+                [event.subject, event.time],
+            );
+            break;
+        }
+        case "submission.landed": {
+            await tx.query("UPDATE submissions SET state = 'landed', state_since = $2 WHERE id = $1", [
+                event.subject,
+                event.time,
+            ]);
+            break;
+        }
+        case "unit.landed": {
+            await tx.query("UPDATE units SET status = 'landed' WHERE id = $1", [event.subject]);
+            break;
+        }
+        case "project.lander_stopped": {
+            // `lander_state` is an operational table. The lander writes it next to `record()`.
             break;
         }
     }

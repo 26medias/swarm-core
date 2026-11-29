@@ -1,0 +1,115 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { processNextSubmission } from "../src/intake";
+import { landerState, landNext } from "../src/lander";
+import { postUnit } from "../src/units";
+import { testCtx, type TestCtx } from "./helpers/ctx";
+import { writeMul } from "./helpers/edits";
+import { alwaysRejects, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
+import { pushForeignCommit } from "./helpers/repo";
+import { acceptedSubmission, submissionState, unitStatus } from "./helpers/scenario";
+
+let t: TestCtx;
+beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
+afterEach(async () => { await t.drop(); });
+
+const breakAddWhenMulExists = async (dir: string) => {
+    await writeFile(join(dir, "src/ops/add.mjs"),
+        `import { existsSync } from "node:fs";\nexport default (a, b) => existsSync(new URL("./mul.mjs", import.meta.url)) ? 0 : a + b;\n`);
+};
+
+it("lands the patch and its bundle in one commit with trailers", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const r = await landNext(ctx);
+    if (r.kind !== "landed") throw new Error(`expected landed, got ${r.kind}`);
+    expect(await ctx.repo.headOfMain()).toBe(r.commit);
+    expect((await ctx.repo.diffPaths(f.head, r.commit)).map((p) => p.path).sort())
+        .toEqual(["src/ops/mul.mjs", "tests/units/U-calc-0001/mul.test.mjs"]);
+    expect(await ctx.repo.trailersSince(f.head)).toEqual([{ commit: r.commit, trailers: {
+        "Swarm-Unit": "U-calc-0001", "Swarm-Account": "ann", "Swarm-Submission": s,
+        "Swarm-Patch": expect.stringMatching(/^[0-9a-f]{64}$/), "Swarm-Bundle": expect.stringMatching(/^[0-9a-f]{64}$/) } }]);
+    expect(await unitStatus(t, "U-calc-0001")).toBe("landed");
+    expect(await submissionState(t, s)).toBe("landed");
+});
+
+it("passes the regression check while other units are open, because their tests are not on main", async () => {
+    const { ctx, ann } = t;
+    await acceptedSubmission(t, ann, writeMul);
+    expect((await landNext(ctx)).kind).toBe("landed");
+    expect(await ctx.repo.readFile(await ctx.repo.headOfMain(), "tests/units/U-calc-0002/sub.test.mjs")).toBeNull();
+});
+
+it("rejects with reason interaction when a patch breaks landed work only on the new head", async () => {
+    const u = await testCtx();                  // only two units, with scopes that do not overlap
+    try {
+        await postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);
+        await postUnit(u.ctx, u.owner.id, { ...u.unit3, id: "U-calc-0006", scopeWrite: ["src/ops/add.mjs"] }, []);
+        const s1 = await acceptedSubmission(u, u.ann, writeMul);                  // unit 1
+        const s6 = await acceptedSubmission(u, u.bob, breakAddWhenMulExists);     // unit 6; it passes on the old base
+        expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });
+        expect(await landNext(u.ctx)).toEqual({ kind: "rejected", submission: s6 });
+        expect((await u.ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s6])).rows[0])
+            .toEqual({ class: "REJECTED", reason: "interaction" });
+        expect(await unitStatus(u, "U-calc-0006")).toBe("ready");
+        expect(await submissionState(u, s6)).toBe("rejected");
+        expect((await u.ctx.db.query("SELECT data FROM inbox WHERE account = $1 AND kind = 'verdict' ORDER BY id DESC LIMIT 1", [u.bob.id]))
+            .rows[0].data).toMatchObject({ submission: s6, class: "REJECTED", reason: "interaction" });
+    } finally {
+        await u.drop();
+    }
+});
+
+it("marks a patch as landed when the push succeeded but the reply was lost", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    await expect(landNext({ ...ctx, repo: lossyOnce(ctx.repo) })).rejects.toThrow();
+    expect(await landNext(ctx)).toEqual({ kind: "idle" });
+    expect(await submissionState(t, s)).toBe("landed");
+    expect(await unitStatus(t, "U-calc-0001")).toBe("landed");
+    expect((await ctx.db.query("SELECT data FROM inbox WHERE kind = 'landed'")).rows).toHaveLength(1);
+});
+
+it("lands a patch on the next pass when the hub stopped before the push", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    await expect(landNext({ ...ctx, repo: failBeforePush(ctx.repo) })).rejects.toThrow();
+    expect(await submissionState(t, s)).toBe("landing");
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
+});
+
+it("sends a patch back to the intake when it does not apply on the new head", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext({ ...ctx, repo: failsToApplyOnce(ctx.repo) })).toEqual({ kind: "requeued", submission: s });
+    expect(await submissionState(t, s)).toBe("queued");
+    expect((await ctx.db.query("SELECT fault_count FROM submissions WHERE id = $1", [s])).rows[0].fault_count).toBe(0);
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", verdict: "ACCEPTED" });
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
+});
+
+it("tries again when main moved between the check and the push", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext({ ...ctx, repo: notFastForwardOnce(ctx.repo) })).toEqual({ kind: "requeued", submission: s });
+    expect(await submissionState(t, s)).toBe("accepted");
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
+});
+
+it("stops when a commit with no trailer is on main", async () => {
+    const { ctx, f, ann } = t;
+    await landerState(ctx);                     // the lander now knows the head
+    await pushForeignCommit(f);
+    await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await landerState(ctx)).toMatchObject({ stopped: true, cause: "foreign_commit" });
+});
+
+it("stops and blames no patch when the head alone fails the regression check", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext({ ...ctx, checker: alwaysRejects(ctx.checker) })).toEqual({ kind: "stopped", cause: "base_fails" });
+    expect(await submissionState(t, s)).toBe("accepted");
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
