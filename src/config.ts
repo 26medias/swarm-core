@@ -1,0 +1,66 @@
+import path from "node:path";
+import { LocalProcessChecker } from "./check/localChecker";
+import type { Config, Ctx } from "./ctx";
+import { createPool } from "./db";
+import { LocalGitRepository } from "./git/localRepo";
+import { PatchStore } from "./patchStore";
+import { loadManifestAt } from "./units";
+
+const MIN_SECRET_CHARS = 32;
+const DEFAULT_PORT = 8787;
+
+function required(env: NodeJS.ProcessEnv, name: string): string {
+    const value = env[name];
+    if (value === undefined || value === "") throw new Error(`${name} is required`);
+    return value;
+}
+
+/**
+ * Reads the configuration from the environment. A missing or short value throws an error that names
+ * the variable. `projectId` is empty here: `buildCtx` reads it from the manifest at the head of `main`.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: string; repoBarePath: string; port: number } {
+    const databaseUrl = required(env, "DATABASE_URL");
+    const secret = required(env, "SWARM_SECRET");
+    if (secret.length < MIN_SECRET_CHARS) throw new Error(`SWARM_SECRET must have at least ${MIN_SECRET_CHARS} characters`);
+    const repoBarePath = required(env, "SWARM_REPO");
+    const portText = env.PORT ?? String(DEFAULT_PORT);
+    const port = Number(portText);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`PORT must be a port number, got ${portText}`);
+    return {
+        projectId: "",
+        secret,
+        leaseTtlS: 900,
+        maxPatchBytes: 1048576,
+        hubUrl: env.SWARM_HUB_URL || `http://127.0.0.1:${port}`,
+        dataDir: path.resolve(env.SWARM_DATA_DIR || "./data"),
+        databaseUrl,
+        repoBarePath,
+        port,
+    };
+}
+
+/**
+ * Makes the context of a process. The scratch clone of the repository is `<dataDir>/<scratchName>`:
+ * two processes must never use one scratch directory at the same time.
+ */
+export async function buildCtx(env: NodeJS.ProcessEnv, scratchName: string): Promise<Ctx> {
+    const { databaseUrl, repoBarePath, port: _port, ...config } = loadConfig(env);
+    const db = createPool(databaseUrl);
+    try {
+        const repo = new LocalGitRepository(repoBarePath, path.join(config.dataDir, scratchName));
+        const ctx: Ctx = {
+            db,
+            config,
+            clock: () => new Date(),
+            repo,
+            store: new PatchStore(path.join(config.dataDir, "patches"), config.maxPatchBytes),
+            checker: new LocalProcessChecker(repo),
+        };
+        ctx.config.projectId = (await loadManifestAt(ctx, await repo.headOfMain())).projectId;
+        return ctx;
+    } catch (error) {
+        await db.end();
+        throw error;
+    }
+}

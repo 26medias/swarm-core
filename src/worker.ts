@@ -1,0 +1,43 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import type { Ctx } from "./ctx";
+import { expireLeases } from "./desk";
+import { processNextSubmission, requeueStuck, type IntakeResult } from "./intake";
+import { landNext, type LandResult } from "./lander";
+
+/** A submission in `checking` for longer than this many seconds is a leftover of a stop of the hub. */
+const STUCK_AFTER_S = 600;
+
+/** One pass of the worker, in this order: expire leases, check one submission, land one submission. */
+export async function workerTick(
+    ctx: Ctx,
+): Promise<{ expired: number; intake: IntakeResult["kind"]; lander: LandResult["kind"] }> {
+    const expired = await expireLeases(ctx);
+    const intake = (await processNextSubmission(ctx)).kind;
+    const lander = (await landNext(ctx)).kind;
+    return { expired, intake, lander };
+}
+
+/**
+ * Requeues the stuck submissions one time, then runs `workerTick` until the signal aborts.
+ * An error in one pass goes to standard error, and the loop continues.
+ */
+export async function runWorker(ctx: Ctx, opts: { intervalMs: number; signal: AbortSignal }): Promise<void> {
+    const { intervalMs, signal } = opts;
+    try {
+        await requeueStuck(ctx, STUCK_AFTER_S);
+    } catch (error) {
+        console.error("worker: requeueStuck failed", error);
+    }
+    while (!signal.aborted) {
+        try {
+            await workerTick(ctx);
+        } catch (error) {
+            console.error("worker: pass failed", error);
+        }
+        try {
+            await sleep(intervalMs, undefined, { signal });
+        } catch {
+            return; // the signal aborted during the wait
+        }
+    }
+}
