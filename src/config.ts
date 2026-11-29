@@ -1,5 +1,5 @@
 import path from "node:path";
-import { LocalProcessChecker } from "./check/localChecker";
+import { LocalProcessChecker, type SandboxMode } from "./check/localChecker";
 import type { Config, Ctx } from "./ctx";
 import { createPool } from "./db";
 import { LocalGitRepository } from "./git/localRepo";
@@ -15,11 +15,19 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
     return value;
 }
 
+/** `SWARM_CHECK_SANDBOX`: `docker` (the default) or `none`. Any other value is an error. */
+function sandboxMode(env: NodeJS.ProcessEnv): SandboxMode {
+    const value = env.SWARM_CHECK_SANDBOX;
+    if (value === undefined || value === "") return "docker";
+    if (value !== "docker" && value !== "none") throw new Error(`SWARM_CHECK_SANDBOX must be docker or none, got ${value}`);
+    return value;
+}
+
 /**
  * Reads the configuration from the environment. A missing or short value throws an error that names
  * the variable. `projectId` is empty here: `buildCtx` reads it from the manifest at the head of `main`.
  */
-export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: string; repoBarePath: string; port: number } {
+export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: string; repoBarePath: string; port: number; sandbox: SandboxMode } {
     const databaseUrl = required(env, "DATABASE_URL");
     const secret = required(env, "SWARM_SECRET");
     if (secret.length < MIN_SECRET_CHARS) throw new Error(`SWARM_SECRET must have at least ${MIN_SECRET_CHARS} characters`);
@@ -27,6 +35,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: stri
     const portText = env.PORT ?? String(DEFAULT_PORT);
     const port = Number(portText);
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`PORT must be a port number, got ${portText}`);
+    const sandbox = sandboxMode(env);
     return {
         projectId: "",
         secret,
@@ -37,6 +46,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: stri
         databaseUrl,
         repoBarePath,
         port,
+        sandbox,
     };
 }
 
@@ -45,7 +55,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: stri
  * two processes must never use one scratch directory at the same time.
  */
 export async function buildCtx(env: NodeJS.ProcessEnv, scratchName: string): Promise<Ctx> {
-    const { databaseUrl, repoBarePath, port: _port, ...config } = loadConfig(env);
+    const { databaseUrl, repoBarePath, port: _port, sandbox, ...config } = loadConfig(env);
     const db = createPool(databaseUrl);
     try {
         const repo = new LocalGitRepository(repoBarePath, path.join(config.dataDir, scratchName));
@@ -55,7 +65,7 @@ export async function buildCtx(env: NodeJS.ProcessEnv, scratchName: string): Pro
             clock: () => new Date(),
             repo,
             store: new PatchStore(path.join(config.dataDir, "patches"), config.maxPatchBytes),
-            checker: new LocalProcessChecker(repo),
+            checker: new LocalProcessChecker(repo, { sandbox }),
         };
         ctx.config.projectId = (await loadManifestAt(ctx, await repo.headOfMain())).projectId;
         return ctx;

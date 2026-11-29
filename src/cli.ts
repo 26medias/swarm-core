@@ -49,7 +49,12 @@ async function readBundleDir(dir: string): Promise<{ name: string; content: Buff
 /** Serves the hub and runs the worker until SIGINT or SIGTERM. Returns after a clean stop. */
 async function runServe(ctx: Ctx): Promise<string> {
     await requireMigrated(ctx);
-    const { port } = loadConfig(process.env);
+    const { port, sandbox } = loadConfig(process.env);
+    if (sandbox === "none") {
+        process.stderr.write(
+            "WARNING: checks run with no sandbox (SWARM_CHECK_SANDBOX=none). Use this only for tests on your own machine.\n",
+        );
+    }
     const server = serve({ fetch: createApp(ctx).fetch, port, hostname: "127.0.0.1" }) as Server;
     await new Promise<void>((resolve, reject) => {
         server.once("listening", resolve);
