@@ -82,6 +82,9 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
 - `unit:post <unit.toml> [--bundle-dir <dir>]`: posts a unit. Each file of the directory is one bundle file.
 - `rebuild`: rebuilds the projection tables from the ledger.
 - `serve`: starts the HTTP server (it listens on `127.0.0.1`) and the worker. SIGINT and SIGTERM stop it cleanly.
+  One hub serves a data directory: `serve` writes its process id to `<SWARM_DATA_DIR>/hub.lock`. A second
+  `serve` with the same data directory stops with exit code 1 and changes nothing. When the process of the
+  lock is gone (for example after a crash), the next `serve` takes the lock over. A clean stop removes it.
 
 ## Tests
 

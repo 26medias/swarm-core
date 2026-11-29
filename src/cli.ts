@@ -10,6 +10,7 @@ import { buildCtx, loadConfig } from "./config";
 import type { Ctx } from "./ctx";
 import { migrate } from "./db";
 import { createApp } from "./http/app";
+import { takeHubLock } from "./hubLock";
 import { rebuildProjections } from "./ledger";
 import { parseUnitToml, postUnit } from "./units";
 import { runWorker } from "./worker";
@@ -119,18 +120,25 @@ export async function runCli(argv: string[], ctx: Ctx): Promise<string> {
 }
 
 async function main(argv: string[]): Promise<void> {
-    const scratchName = argv[0] === "serve" ? "scratch-hub" : `scratch-cli-${process.pid}`;
+    const serving = argv[0] === "serve";
+    const scratchName = serving ? "scratch-hub" : `scratch-cli-${process.pid}`;
     const { dataDir } = loadConfig(process.env);
     const scratch = path.join(dataDir, scratchName);
-    // A stop with no clean-up leaves a clone here, and a new clone cannot use that directory.
-    await rm(scratch, { recursive: true, force: true });
-    const ctx = await buildCtx(process.env, scratchName);
+    // One hub serves a data directory. `serve` takes the lock before it removes anything in the directory.
+    const lock = serving ? await takeHubLock(dataDir) : null;
     try {
-        const output = await runCli(argv, ctx);
-        if (output !== "") console.log(output);
-    } finally {
-        await ctx.db.end();
+        // A stop with no clean-up leaves a clone here, and a new clone cannot use that directory.
         await rm(scratch, { recursive: true, force: true });
+        const ctx = await buildCtx(process.env, scratchName);
+        try {
+            const output = await runCli(argv, ctx);
+            if (output !== "") console.log(output);
+        } finally {
+            await ctx.db.end();
+        }
+    } finally {
+        await rm(scratch, { recursive: true, force: true });
+        await lock?.release();
     }
 }
 
