@@ -18,6 +18,30 @@ async function leaseToken(ctx: Ctx, c: Context): Promise<string | null> {
 }
 
 /**
+ * Reads the body of a request and counts the bytes as they arrive. When the count passes `max`, it stops the
+ * read and returns null: the rest of the body is not read. A body with no content length is read this way too.
+ */
+async function readBodyUpTo(request: Request, max: number): Promise<Buffer | null> {
+    if (request.body === null) return Buffer.alloc(0);
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return Buffer.concat(chunks, total);
+        total += value.byteLength;
+        if (total > max) {
+            await reader.cancel().catch(() => {});
+            return null;
+        }
+        chunks.push(value);
+    }
+}
+
+/** The answer to a body that is too large. The hub closes the connection, so it reads no more of the body. */
+const tooLarge = (c: Context) => c.text("too large", 413, { connection: "close" });
+
+/**
  * The status of an error of a lease route. The token is already good here, so a `lease` error
  * means that the lease is not active.
  */
@@ -48,9 +72,9 @@ export function createApp(ctx: Ctx): Hono {
         if (token === null) return c.text("unauthorized", 401);
         const max = ctx.config.maxPatchBytes;
         const declared = Number(c.req.header("content-length"));
-        if (Number.isFinite(declared) && declared > max) return c.text("too large", 413);
-        const body = Buffer.from(await c.req.arrayBuffer());
-        if (body.length > max) return c.text("too large", 413);
+        if (Number.isFinite(declared) && declared > max) return tooLarge(c);
+        const body = await readBodyUpTo(c.req.raw, max);
+        if (body === null) return tooLarge(c);
         try {
             const { patchSha256 } = await storePatchForLease(ctx, token, body);
             return c.json({ patch_sha256: patchSha256 });
