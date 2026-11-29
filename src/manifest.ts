@@ -2,7 +2,8 @@ import { parse } from "smol-toml";
 import * as z from "zod/v4";
 import { normalizePrefix } from "./scope";
 
-export interface CheckDefinition { id: string; command: string[]; timeoutS: number }
+/** A named check. `image` is the container image that runs `command` in the `docker` sandbox mode. */
+export interface CheckDefinition { id: string; image: string; command: string[]; timeoutS: number }
 
 export interface Manifest {
     projectId: string;
@@ -39,6 +40,7 @@ const schema = z.strictObject({
         contained: prefixList,
     }),
     checks: z.record(z.string().min(1), z.strictObject({
+        image: z.string().min(1),
         command: z.array(z.string()).min(1),
         timeout_s: z.number().int().positive(),
     })),
@@ -64,7 +66,7 @@ export function parseManifest(tomlText: string): Manifest {
     }
     const checks: Record<string, CheckDefinition> = {};
     for (const [id, c] of Object.entries(d.checks)) {
-        checks[id] = { id, command: c.command, timeoutS: c.timeout_s };
+        checks[id] = { id, image: c.image, command: c.command, timeoutS: c.timeout_s };
     }
     return {
         projectId: d.project.id,

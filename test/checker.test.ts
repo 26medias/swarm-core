@@ -80,7 +80,7 @@ it("rejects an empty patch and a patch that does not apply", async () => {
 });
 
 it("rejects when the check passes the time limit", async () => {
-    const slow = { id: "x", command: ["node", "-e", "setTimeout(() => {}, 60000)"], timeoutS: 1 };
+    const slow = { id: "x", image: "node:24-slim", command: ["node", "-e", "setTimeout(() => {}, 60000)"], timeoutS: 1 };
     expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: slow })).toMatchObject({
         class: "REJECTED",
         reason: "resource",
@@ -97,7 +97,7 @@ it.each([
     ["a wrong nonce", writer(`{schema:"swarm-verdict/1",nonce:"bad",tests:[{id:"t",outcome:"passed"}]}`), "verdict_nonce"],
     ["zero tests", writer(`{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[]}`), "verdict_empty"],
 ])("rejects a run with %s", async (_n, command, name) => {
-    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", command, timeoutS: 20 } });
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", command, timeoutS: 20 } });
     expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name }] });
 });
 
@@ -107,14 +107,14 @@ it("rejects a run where all tests pass but the exit code is not 0", async () => 
         "-e",
         `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]})); process.exit(3)`,
     ];
-    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", command, timeoutS: 20 } });
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", command, timeoutS: 20 } });
     expect(v).toMatchObject({ class: "REJECTED", failures: [{ name: "exit_code" }] });
 });
 
 it("reports a fault when the command cannot start", async () => {
     const v = await t.ctx.checker.checkCommit({
         commit: t.f.head,
-        check: { id: "x", command: ["/no/such/binary"], timeoutS: 5 },
+        check: { id: "x", image: "node:24-slim", command: ["/no/such/binary"], timeoutS: 5 },
     });
     expect(v.class).toBe("FAULT");
 });
@@ -124,6 +124,7 @@ it("gives the check an environment with no secret of the hub", async () => {
     process.env.DATABASE_URL ??= "postgres://x";
     const dump = {
         id: "x",
+        image: "node:24-slim",
         timeoutS: 20,
         command: ["node", "-e", "console.log(Object.keys(process.env).sort().join(','))"],
     };

@@ -1,0 +1,158 @@
+// The checker in `docker` mode. Each probe runs two times: in `none` mode it must see the leak (this proves
+// that the probe can fail), and in `docker` mode it must not see it.
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { LocalProcessChecker } from "../src/check/localChecker";
+import type { VerdictRecord } from "../src/check/verdict";
+import type { CheckDefinition } from "../src/manifest";
+import { testCtx, type TestCtx } from "./helpers/ctx";
+import { writeMul } from "./helpers/edits";
+
+const run = promisify(execFile);
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const CHILD = fileURLToPath(new URL("./helpers/checkInChild.ts", import.meta.url));
+const IMAGE = "node:24-slim";
+type Mode = "docker" | "none";
+
+let t: TestCtx;
+beforeEach(async () => { t = await testCtx(); });
+afterEach(async () => { await t.drop(); });
+
+const checker = (mode: Mode) => new LocalProcessChecker(t.f.repo, { sandbox: mode });
+const nodeCheck = (script: string, timeoutS = 20): CheckDefinition => ({ id: "x", image: IMAGE, command: ["node", "-e", script], timeoutS });
+const verdictWriter = `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]}));`;
+
+/** The pids of the processes whose command line contains `sleep <tag>`, as the host sees them. */
+const sleepers = (tag: string): string => spawnSync("pgrep", ["-f", `sleep ${tag}`], { encoding: "utf8" }).stdout.trim();
+const newTag = () => `${3000 + Math.floor(Math.random() * 1000)}.${Date.now() % 1000}${Math.floor(Math.random() * 10)}`;
+
+/**
+ * A check that starts `setsid sleep <tag>` (a new session, so a kill of the process group does not reach it)
+ * and prints `grandchild-alive` when the sleep runs. Then it ends, or it waits past the time limit.
+ */
+const grandchildScript = (tag: string, stay: boolean) => `
+const cp = require("child_process"), fs = require("fs");
+cp.spawn("setsid", ["sleep", "${tag}"], { detached: true, stdio: ${stay ? '"inherit"' : '"ignore"'} }).unref();
+setTimeout(() => {
+    const alive = fs.readdirSync("/proc").filter((p) => /^\\d+$/.test(p)).some((p) => {
+        try { return fs.readFileSync("/proc/" + p + "/cmdline", "utf8").includes("${tag}"); } catch { return false; }
+    });
+    console.log(alive ? "grandchild-alive" : "grandchild-missing");
+    ${stay ? "setTimeout(() => {}, 60000);" : verdictWriter}
+}, 300);`;
+
+async function grandchildProbe(mode: Mode, stay: boolean): Promise<{ verdict: VerdictRecord; alive: string; ms: number }> {
+    const tag = newTag();
+    const started = Date.now();
+    try {
+        const verdict = await checker(mode).checkCommit({ commit: t.f.head, check: nodeCheck(grandchildScript(tag, stay), stay ? 2 : 20) });
+        const ms = Date.now() - started;
+        await new Promise((r) => setTimeout(r, 300));
+        return { verdict, alive: sleepers(tag), ms };
+    } finally {
+        spawnSync("pkill", ["-f", `sleep ${tag}`]);
+    }
+}
+
+/** Runs one check in a separate hub process that has `SWARM_SECRET` in its start environment. */
+async function checkInHubWithSecret(mode: Mode, check: CheckDefinition, secret: string): Promise<VerdictRecord> {
+    const { stdout } = await run(process.execPath, ["--import", "tsx", CHILD, mode, JSON.stringify(check)], {
+        cwd: ROOT,
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", SWARM_SECRET: secret },
+        timeout: 60000,
+    });
+    return JSON.parse(stdout);
+}
+
+// The check prints each variable of its own environment and of the environment of its parent that holds the secret.
+const environProbe = nodeCheck(`
+const fs = require("fs");
+for (const pid of ["1", String(process.ppid)]) {
+    let text = "";
+    try { text = fs.readFileSync("/proc/" + pid + "/environ", "utf8"); } catch (e) { console.log("pid " + pid + ": " + e.code); continue; }
+    console.log("pid " + pid + ": read " + text.split("\\0").filter((x) => x.startsWith("SWARM_SECRET")).join(" "));
+}`);
+
+it("P05 control: in none mode the check reads the secret of the hub through /proc", async () => {
+    const v = await checkInHubWithSecret("none", environProbe, "hub-secret-value-p05");
+    expect(v.logTail).toContain("SWARM_SECRET=hub-secret-value-p05");
+}, 60000);
+
+it("P05 in docker mode the check does not see a secret of the hub", async () => {
+    const v = await checkInHubWithSecret("docker", environProbe, "hub-secret-value-p05");
+    expect(v.logTail).toContain("pid 1: read");
+    expect(v.logTail).not.toContain("hub-secret-value-p05");
+}, 60000);
+
+// The check prints its network interfaces, then opens a TCP connection to the test database. Inside a
+// container on a bridge network, 127.0.0.1 is the loopback of the container: the connection also fails there.
+// Thus the list of interfaces is the instrument that proves `--network none`.
+const dbProbe = nodeCheck(`
+console.log("interfaces=" + require("fs").readdirSync("/sys/class/net").sort().join(","));
+const s = require("net").connect(54329, "127.0.0.1", () => { console.log("db-connect-ok"); s.end(); });
+s.on("error", (e) => console.log("db-connect-failed " + e.code));`);
+
+it("P19 control: in none mode the check connects to the database of the hub", async () => {
+    expect((await checker("none").checkCommit({ commit: t.f.head, check: dbProbe })).logTail).toContain("db-connect-ok");
+}, 60000);
+
+it("P19 in docker mode the check cannot connect to the database of the hub", async () => {
+    const v = await checker("docker").checkCommit({ commit: t.f.head, check: dbProbe });
+    expect(v.logTail).toContain("interfaces=lo\n");
+    expect(v.logTail).toContain("db-connect-failed");
+    expect(v.logTail).not.toContain("db-connect-ok");
+}, 60000);
+
+it("P03 control: in none mode a grandchild in a new session is alive after the check", async () => {
+    const p = await grandchildProbe("none", false);
+    expect(p.verdict.logTail).toContain("grandchild-alive");
+    expect(p.alive).not.toBe("");
+}, 60000);
+
+it("P03 in docker mode no grandchild is alive after a normal end of the check", async () => {
+    const p = await grandchildProbe("docker", false);
+    expect(p.verdict).toMatchObject({ class: "ACCEPTED" });
+    expect(p.verdict.logTail).toContain("grandchild-alive");
+    expect(p.alive).toBe("");
+}, 60000);
+
+it("P03b control: in none mode a grandchild in a new session is alive after the time limit", async () => {
+    const p = await grandchildProbe("none", true);
+    expect(p.verdict).toMatchObject({ class: "REJECTED", reason: "resource" });
+    expect(p.alive).not.toBe("");
+}, 60000);
+
+it("P03b in docker mode no grandchild is alive after the time limit", async () => {
+    const p = await grandchildProbe("docker", true);
+    expect(p.verdict).toMatchObject({ class: "REJECTED", reason: "resource" });
+    expect(p.verdict.logTail).toContain("grandchild-alive");
+    expect(p.alive).toBe("");
+    expect(p.ms).toBeLessThan(10000);
+}, 60000);
+
+it("accepts a correct patch of the fixture in docker mode, with the two expected tests", async () => {
+    await t.postFixtureUnits();
+    const v = await checker("docker").checkSubmission({
+        baseCommit: t.f.head,
+        patch: await t.f.makePatch(writeMul),
+        bundle: await t.bundle("U-calc-0001"),
+        unit: { id: "U-calc-0001", scopeWrite: ["src/ops/mul.mjs"] },
+        manifest: t.manifest,
+        check: t.manifest.checks.default,
+    });
+    expect(v).toMatchObject({ class: "ACCEPTED", pathClass: "native" });
+    expect(v.tests).toEqual([
+        { id: "tests/base/add.test.mjs::add 2 3", outcome: "passed" },
+        { id: "tests/units/U-calc-0001/mul.test.mjs::mul 2 3", outcome: "passed" },
+    ]);
+}, 60000);
+
+it("reports a fault in docker mode when the image is not on the machine", async () => {
+    const v = await checker("docker").checkCommit({
+        commit: t.f.head,
+        check: { id: "x", image: "swarm-no-such-image:0", command: ["node", "-e", verdictWriter], timeoutS: 20 },
+    });
+    expect(v.class).toBe("FAULT");
+}, 60000);
