@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "../errors";
 import type { BuildResult, ChangedPath, RepositoryBackend } from "./repository";
@@ -61,6 +61,15 @@ export async function git(args: string[], opts: { cwd?: string; input?: Buffer |
 
 const text = (buffer: Buffer): string => buffer.toString("utf8").trim();
 
+const COMMIT_ID = /^[0-9a-f]{40}$/;
+
+/** Refuses a value that is not a full commit id. A value such as `--output=x` or `+<id>` must never reach Git. */
+function assertCommit(value: string): void {
+    if (typeof value !== "string" || !COMMIT_ID.test(value)) {
+        throw new DomainError("path", `not a commit id: ${JSON.stringify(String(value).slice(0, 60))}`);
+    }
+}
+
 export class LocalGitRepository implements RepositoryBackend {
     private tail: Promise<unknown> = Promise.resolve();
     private clonePath: string | undefined;
@@ -103,7 +112,7 @@ export class LocalGitRepository implements RepositoryBackend {
         const tmp = await mkdtemp(path.join(this.scratchDir, "wt-"));
         const dir = path.join(tmp, "tree");
         try {
-            await git(["worktree", "add", "--quiet", "--detach", dir, base], { cwd: clone });
+            await git(["worktree", "add", "--quiet", "--detach", "--end-of-options", dir, base], { cwd: clone });
             try {
                 return await work(dir, tmp);
             } finally {
@@ -125,17 +134,19 @@ export class LocalGitRepository implements RepositoryBackend {
         });
     }
 
-    readFile(commit: string, filePath: string): Promise<Buffer | null> {
+    async readFile(commit: string, filePath: string): Promise<Buffer | null> {
+        assertCommit(commit);
         return this.enqueue(async () => {
             const clone = await this.clone();
-            const entry = (await git(["ls-tree", "-z", commit, "--", filePath], { cwd: clone })).toString("utf8");
+            const entry = (await git(["ls-tree", "-z", "--end-of-options", commit, "--", filePath], { cwd: clone })).toString("utf8");
             const match = /^(\d+) (\w+) ([0-9a-f]+)\t([^\0]*)\0/.exec(entry);
             if (!match || match[2] !== "blob" || match[4] !== filePath) return null;
             return git(["cat-file", "blob", match[3]], { cwd: clone });
         });
     }
 
-    buildCommit(base: string, patches: Buffer[], message: string): Promise<BuildResult> {
+    async buildCommit(base: string, patches: Buffer[], message: string): Promise<BuildResult> {
+        assertCommit(base);
         return this.enqueue(() =>
             this.withWorktree(base, async (dir, tmp): Promise<BuildResult> => {
                 for (const [index, patch] of patches.entries()) {
@@ -151,36 +162,50 @@ export class LocalGitRepository implements RepositoryBackend {
         );
     }
 
-    makeAddPatch(base: string, files: { path: string; content: Buffer }[]): Promise<Buffer> {
+    async makeAddPatch(base: string, files: { path: string; content: Buffer }[]): Promise<Buffer> {
+        assertCommit(base);
         return this.enqueue(() =>
             this.withWorktree(base, async (dir) => {
+                const paths: string[] = [];
                 for (const file of files) {
                     const normal = path.posix.normalize(file.path);
                     if (path.posix.isAbsolute(normal) || normal === ".." || normal.startsWith("../") || normal === ".") {
                         throw new DomainError("path", file.path);
                     }
-                    if (await lstat(path.join(dir, normal)).then(() => true, () => false)) {
-                        throw new DomainError("exists", file.path);
+                    // Read the base tree with Git, not with the file system: a symbolic link must not be followed.
+                    const parts = normal.split("/");
+                    for (let n = 1; n <= parts.length; n++) {
+                        const prefix = parts.slice(0, n).join("/");
+                        const entry = text(await git(["ls-tree", "HEAD", "--", prefix], { cwd: dir }));
+                        if (entry === "") break;
+                        if (n === parts.length) throw new DomainError("exists", file.path);
+                        if (!entry.startsWith("040000 tree ")) throw new DomainError("path", `${file.path}: ${prefix} is not a directory`);
                     }
+                    paths.push(normal);
                 }
-                for (const file of files) {
-                    const target = path.join(dir, file.path);
-                    await mkdir(path.dirname(target), { recursive: true });
-                    await writeFile(target, file.content);
+                // No file is written to the file system: a symbolic link in the base tree must not lead a write
+                // out of the worktree. The blobs go to the object store, and then to the index.
+                for (const [index, file] of files.entries()) {
+                    const sha = text(await git(["hash-object", "-w", "--stdin"], { cwd: dir, input: file.content }));
+                    const added = await runGit(["update-index", "--add", "--cacheinfo", `100644,${sha},${paths[index]}`], {
+                        cwd: dir,
+                    });
+                    if (added.code !== 0) throw new DomainError("path", `${file.path}: ${text(added.stderr)}`);
                 }
-                await git(["add", "--", ...files.map((file) => file.path)], { cwd: dir });
                 return git(["diff", "--cached", ...PATCH_ARGS, "HEAD"], { cwd: dir });
             }),
         );
     }
 
-    diffPaths(base: string, commit: string): Promise<ChangedPath[]> {
+    async diffPaths(base: string, commit: string): Promise<ChangedPath[]> {
+        assertCommit(base);
+        assertCommit(commit);
         return this.enqueue(async () => {
             const clone = await this.clone();
-            const raw = (await git(["diff", "--raw", "-z", "--no-renames", base, commit], { cwd: clone }))
+            const raw = (await git(["diff", "--raw", "-z", "--no-renames", "--end-of-options", base, commit], { cwd: clone }))
                 .toString("utf8")
                 .split("\0");
-            const numstat = (await git(["diff", "--numstat", "-z", "--no-renames", base, commit], { cwd: clone }))
+            const numstat = (await git(["diff", "--numstat", "-z", "--no-renames", "--end-of-options", base, commit], { cwd: clone }))
                 .toString("utf8")
                 .split("\0");
             const binary = new Set<string>();
@@ -215,12 +240,13 @@ export class LocalGitRepository implements RepositoryBackend {
         });
     }
 
-    materialize(commit: string, dir: string): Promise<void> {
+    async materialize(commit: string, dir: string): Promise<void> {
+        assertCommit(commit);
         return this.enqueue(async () => {
             const clone = await this.clone();
             await mkdir(dir, { recursive: true });
             // Two child processes joined by a pipe, with no shell.
-            const archive = spawn("git", [...GIT_OPTIONS, "archive", "--format=tar", commit], {
+            const archive = spawn("git", [...GIT_OPTIONS, "archive", "--format=tar", "--end-of-options", commit], {
                 cwd: clone,
                 env: gitEnv(),
                 stdio: ["ignore", "pipe", "pipe"],
@@ -242,17 +268,19 @@ export class LocalGitRepository implements RepositoryBackend {
         });
     }
 
-    pushStaging(commit: string): Promise<void> {
+    async pushStaging(commit: string): Promise<void> {
+        assertCommit(commit);
         return this.enqueue(async () => {
             const clone = await this.clone();
-            await git(["push", "--quiet", "--force", this.barePath, `${commit}:refs/heads/swarm-staging`], { cwd: clone });
+            await git(["push", "--quiet", "--force", "--end-of-options", this.barePath, `${commit}:refs/heads/swarm-staging`], { cwd: clone });
         });
     }
 
-    fastForwardMain(commit: string): Promise<{ ok: true } | { ok: false; reason: "not_fast_forward" }> {
+    async fastForwardMain(commit: string): Promise<{ ok: true } | { ok: false; reason: "not_fast_forward" }> {
+        assertCommit(commit);
         return this.enqueue(async () => {
             const clone = await this.clone();
-            const result = await runGit(["push", "--porcelain", this.barePath, `${commit}:refs/heads/main`], { cwd: clone });
+            const result = await runGit(["push", "--porcelain", "--end-of-options", this.barePath, `${commit}:refs/heads/main`], { cwd: clone });
             if (result.code === 0) return { ok: true } as const;
             if (result.code === 1 && result.stdout.toString("utf8").includes("[rejected]")) {
                 return { ok: false, reason: "not_fast_forward" } as const;
@@ -261,11 +289,12 @@ export class LocalGitRepository implements RepositoryBackend {
         });
     }
 
-    trailersSince(commit: string): Promise<{ commit: string; trailers: Record<string, string> }[]> {
+    async trailersSince(commit: string): Promise<{ commit: string; trailers: Record<string, string> }[]> {
+        assertCommit(commit);
         return this.enqueue(async () => {
             const clone = await this.fetch();
             const log = await git(
-                ["log", "--reverse", "--format=%H%x00%(trailers:only,unfold)%x1e", `${commit}..origin/main`],
+                ["log", "--reverse", "--format=%H%x00%(trailers:only,unfold)%x1e", "--end-of-options", `${commit}..origin/main`],
                 { cwd: clone },
             );
             const out: { commit: string; trailers: Record<string, string> }[] = [];

@@ -5,6 +5,7 @@ import { DomainError } from "./errors";
 import { record } from "./ledger";
 
 const HANDLE = /^[a-z0-9-]{2,39}$/;
+const ROLES: readonly string[] = ["contributor", "owner"];
 const PG_UNIQUE_VIOLATION = "23505";
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -20,6 +21,7 @@ export async function createAccount(
     if (!HANDLE.test(input.handle)) {
         throw new DomainError("handle", "use 2 to 39 characters from a-z, 0-9 and -");
     }
+    if (!ROLES.includes(input.role)) throw new DomainError("role", "use contributor or owner");
     const id = `A-${randomUUID()}`;
     const token = randomBytes(32).toString("hex");
     try {

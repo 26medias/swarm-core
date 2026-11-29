@@ -2,7 +2,7 @@ import { join, next, type Capabilities, type LeaseView, type UnitView, type Work
 import type { VerdictRecord } from "../../src/check/verdict";
 import { withTx } from "../../src/db";
 import { processNextSubmission } from "../../src/intake";
-import { record } from "../../src/ledger";
+import { PROJECTION_TABLES, record } from "../../src/ledger";
 import { storePatchForLease, submit } from "../../src/submit";
 import type { TestAccount, TestCtx } from "./ctx";
 
@@ -86,4 +86,18 @@ export async function acceptedSubmission(
         throw new Error(`expected ACCEPTED for ${s.submission}, got ${JSON.stringify(result)}`);
     }
     return s.submission;
+}
+
+/** The rows of each projection table, in a stable order. */
+export async function projectionRows(t: TestCtx): Promise<Record<string, Record<string, unknown>[]>> {
+    const rows: Record<string, Record<string, unknown>[]> = {};
+    for (const table of PROJECTION_TABLES) {
+        rows[table] = (await t.ctx.db.query(`SELECT * FROM ${table} ORDER BY 1`)).rows;
+    }
+    return rows;
+}
+
+/** Deletes all rows of each projection table. A rebuild must then fill them again. */
+export async function wipeProjections(t: TestCtx): Promise<void> {
+    for (const table of PROJECTION_TABLES) await t.ctx.db.query(`DELETE FROM ${table}`);
 }

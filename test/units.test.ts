@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { rebuildProjections } from "../src/ledger";
 import { postUnit, type UnitSpec } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
+import { projectionRows, wipeProjections } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); });
@@ -58,10 +61,39 @@ it("refuses a bundle file name that leaves the directory, and a second post of a
 it("rebuilds the units projection from the ledger", async () => {
     const { ctx, postFixtureUnits } = t;
     await postFixtureUnits();
-    const read = async () => (await ctx.db.query("SELECT * FROM units ORDER BY id")).rows;
-    const before = await read();
-    expect(before.map((r) => r.id)).toEqual(["U-calc-0001", "U-calc-0002", "U-calc-0003"]);
-    expect(before[2]).toMatchObject({ bundle_sha256: null, expect_on_base: "pass", scope_write: ["src/ops/"] });
+    const before = await projectionRows(t);
+    expect(before.units.map((r) => r.id)).toEqual(["U-calc-0001", "U-calc-0002", "U-calc-0003"]);
+    expect(before.units[2]).toMatchObject({ bundle_sha256: null, expect_on_base: "pass", scope_write: ["src/ops/"] });
+    expect(before.accounts.length).toBe(4);
+    await wipeProjections(t);
+    expect((await projectionRows(t)).units).toEqual([]);
     await rebuildProjections(ctx.db);
-    expect(await read()).toEqual(before);
+    expect(await projectionRows(t)).toEqual(before);
+});
+
+it("does not read a file outside the patch directory, also when the file exists", async () => {
+    const { ctx } = t;
+    await ctx.store.put(Buffer.from("x"));              // makes the directory `patches`
+    await writeFile(path.join(ctx.config.dataDir, "outside.txt"), "secret");
+    expect(await ctx.store.get("../outside.txt")).toBeNull();
+    expect(await ctx.store.get("../".repeat(10) + "etc/passwd")).toBeNull();
+    expect(await ctx.store.get("/etc/passwd")).toBeNull();
+});
+
+it.each([".", "..", "a/b", "a\\b", "a\0b", "", " ", "x".repeat(101), "-n\n"])("refuses the bundle file name %j", async (name) => {
+    const { ctx, owner, unit2, subTest } = t;
+    await expect(postUnit(ctx, owner.id, unit2, [{ name, content: subTest }])).rejects.toMatchObject({ code: "bundle" });
+    expect((await ctx.db.query("SELECT 1 FROM units")).rowCount).toBe(0);
+});
+
+it("accepts a bundle file name with letters, digits, dot, underscore and minus", async () => {
+    const { ctx, owner, unit2, subTest } = t;
+    await postUnit(ctx, owner.id, unit2, [{ name: "sub_1-a.test.mjs", content: subTest }]);
+    expect((await ctx.db.query("SELECT 1 FROM units")).rowCount).toBe(1);
+});
+
+it("refuses a check named like a property of Object.prototype", async () => {
+    const { ctx, owner, unit3 } = t;
+    await expect(postUnit(ctx, owner.id, { ...unit3, check: "toString" }, [])).rejects.toMatchObject({ code: "check" });
+    await expect(postUnit(ctx, owner.id, { ...unit3, check: "__proto__" }, [])).rejects.toMatchObject({ code: "check" });
 });

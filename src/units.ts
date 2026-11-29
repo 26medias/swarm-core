@@ -9,6 +9,7 @@ import { normalizePrefix, scopesOverlap } from "./scope";
 
 const PG_UNIQUE_VIOLATION = "23505";
 const UNIT_ID = /^U-[a-z0-9]+-\d{4}$/;
+const BUNDLE_FILE = /^[A-Za-z0-9._-]{1,100}$/;
 const PRICE = { warmup: 10, solid: 30, hard: 100, open: 300 } as const;
 
 export interface UnitSpec {
@@ -92,7 +93,7 @@ function validate(spec: UnitSpec, manifest: Manifest): string[] {
     if (scopesOverlap(scope, [...manifest.judge, ...manifest.forbidden])) {
         throw new DomainError("scope", "the scope overlaps a judge path or a forbidden path");
     }
-    if (!(spec.check in manifest.checks)) throw new DomainError("check", spec.check);
+    if (!Object.hasOwn(manifest.checks, spec.check)) throw new DomainError("check", spec.check);
     if (spec.parallel !== 1) throw new DomainError("parallel", "this plan allows 1");
     return scope;
 }
@@ -111,7 +112,7 @@ export async function postUnit(
     const manifest = await loadManifestAt(ctx, head);
     const scope = validate(spec, manifest);
     for (const file of bundleFiles) {
-        if (file.name === "" || file.name.includes("/") || file.name.includes("\\") || file.name.includes("..")) {
+        if (!BUNDLE_FILE.test(file.name) || file.name === "." || file.name === "..") {
             throw new DomainError("bundle", `bad file name ${JSON.stringify(file.name)}`);
         }
     }

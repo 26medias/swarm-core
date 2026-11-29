@@ -59,7 +59,7 @@ export function parseManifest(tomlText: string): Manifest {
         throw new Error(`manifest: ${issue.path.join(".") || "(root)"}: ${issue.message}`);
     }
     const d = result.data;
-    if (!(d.regression.check in d.checks)) {
+    if (!Object.hasOwn(d.checks, d.regression.check)) {
         throw new Error(`manifest: regression.check: no check named ${JSON.stringify(d.regression.check)}`);
     }
     const checks: Record<string, CheckDefinition> = {};

@@ -102,3 +102,8 @@ it("does not let a path escape with dot segments, a double slash, or a backslash
 it("accepts a size of exactly MAX_FILE_BYTES", () => {
     expect(staticGuard([add("src/ops/mul.mjs", { size: 524288 })], unit, m)).toMatchObject({ ok: true });
 });
+
+it("refuses a regression check named like a property of Object.prototype", () => {
+    const bad = readFileSync("fixtures/calc/swarm/project.toml", "utf8").replace('check = "default"', 'check = "toString"');
+    expect(() => parseManifest(bad)).toThrow(/regression/);
+});

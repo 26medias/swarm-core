@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { git } from "../src/git/localRepo";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
 import { pushForeignCommit, type FixtureRepo } from "./helpers/repo";
@@ -135,4 +136,93 @@ it("gives correct results when calls come at the same time and the remote moved"
     const newHead = await pushForeignCommit(f); // the next fetch must update a reference
     const heads = await Promise.all(Array.from({ length: 12 }, () => f.repo.headOfMain()));
     expect(new Set(heads)).toEqual(new Set([newHead]));
+});
+
+it("refuses a commit argument that is not 40 hex characters, and creates no file from an option", async () => {
+    const out = join(await mkdtemp(join(tmpdir(), "inject-")), "out");
+    const dir = await mkdtemp(join(tmpdir(), "mat-"));
+    await expect(f.repo.diffPaths(f.head, `--output=${out}`)).rejects.toMatchObject({ code: "path" });
+    await expect(f.repo.diffPaths(`--output=${out}`, f.head)).rejects.toMatchObject({ code: "path" });
+    await expect(f.repo.materialize(`--output=${out}`, dir)).rejects.toMatchObject({ code: "path" });
+    expect(existsSync(out)).toBe(false);
+    for (const bad of ["main", "HEAD", "origin/main", "--all", "+" + f.head, f.head.slice(0, 39), f.head.toUpperCase(), f.head + "\n", ""]) {
+        await expect(f.repo.readFile(bad, "src/ops/add.mjs")).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.buildCommit(bad, [], "t")).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.makeAddPatch(bad, [{ path: "x.txt", content: Buffer.from("x") }])).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.diffPaths(bad, f.head)).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.diffPaths(f.head, bad)).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.materialize(bad, dir)).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.pushStaging(bad)).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.fastForwardMain(bad)).rejects.toMatchObject({ code: "path" });
+        await expect(f.repo.trailersSince(bad)).rejects.toMatchObject({ code: "path" });
+    }
+    await rm(dir, { recursive: true, force: true });
+});
+
+it("does not force-push main when the commit argument starts with a plus sign", async () => {
+    const p1 = await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "a.txt"), "a\n");
+    });
+    const c1 = await f.repo.buildCommit(f.head, [p1], "c1");
+    const p2 = await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "b.txt"), "b\n");
+    });
+    const c2 = await f.repo.buildCommit(f.head, [p2], "c2");
+    if (!c1.ok || !c2.ok) throw new Error("must build");
+    expect(await f.repo.fastForwardMain(c1.commit)).toEqual({ ok: true });
+    await expect(f.repo.fastForwardMain("+" + c2.commit)).rejects.toMatchObject({ code: "path" });
+    expect(await f.repo.headOfMain()).toBe(c1.commit);
+});
+
+it("makes an add patch that does not write through a symbolic link of the base tree", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "outside-"));
+    const dir = await mkdtemp(join(tmpdir(), "link-"));
+    try {
+        await git(["clone", "--quiet", f.barePath, dir]);
+        await symlink(outside, join(dir, "tests/units"));
+        await git(["add", "tests/units"], { cwd: dir });
+        await git(["commit", "--quiet", "-m", "link"], { cwd: dir });
+        await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
+        const head = await f.repo.headOfMain();
+        await expect(
+            f.repo.makeAddPatch(head, [{ path: "tests/units/U-x-0001/a.mjs", content: Buffer.from("pwn\n") }]),
+        ).rejects.toMatchObject({ code: "path" });
+        expect(existsSync(join(outside, "U-x-0001/a.mjs"))).toBe(false);
+        expect(existsSync(join(outside, "U-x-0001"))).toBe(false);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+    }
+});
+
+it("makes an add patch with the right content and mode, also for a file in a new directory", async () => {
+    const patch = await f.repo.makeAddPatch(f.head, [
+        { path: "tests/units/U-x-0001/a.mjs", content: Buffer.from("one\n") },
+        { path: "tests/units/U-x-0001/b.bin", content: Buffer.from([0, 1, 2, 255]) },
+    ]);
+    const built = await f.repo.buildCommit(f.head, [patch], "t");
+    if (!built.ok) throw new Error("patch must apply");
+    expect(await f.repo.diffPaths(f.head, built.commit)).toMatchObject([
+        { path: "tests/units/U-x-0001/a.mjs", status: "A", mode: "100644", size: 4, binary: false },
+        { path: "tests/units/U-x-0001/b.bin", status: "A", mode: "100644", size: 4, binary: true },
+    ]);
+    expect((await f.repo.readFile(built.commit, "tests/units/U-x-0001/a.mjs"))?.toString()).toBe("one\n");
+});
+
+it.each(["../x.txt", "a/../../x.txt", "/etc/x.txt", "..", ".", "tests/../../x.txt"])(
+    "refuses the add-patch path %s with a domain error, and writes no file",
+    async (path) => {
+        const outside = join(f.barePath, "..", "x.txt");
+        await expect(
+            f.repo.makeAddPatch(f.head, [{ path, content: Buffer.from("x") }]),
+        ).rejects.toMatchObject({ code: "path" });
+        expect(existsSync(outside)).toBe(false);
+        expect(existsSync("/etc/x.txt")).toBe(false);
+    },
+);
+
+it("refuses an add-patch path inside the .git directory", async () => {
+    await expect(
+        f.repo.makeAddPatch(f.head, [{ path: ".git/hooks/x", content: Buffer.from("x") }]),
+    ).rejects.toMatchObject({ code: "path" });
 });

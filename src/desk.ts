@@ -87,12 +87,49 @@ const RELEASE_REASONS: readonly string[] = [
     "unit_suspicious",
     "other",
 ] satisfies ReleaseReason[];
+const MAX_TOOLS = 50;
+const MAX_GPUS = 8;
 const MAX_ACTIVE_LEASES = 2;
 const MAX_NOTE_CHARS = 500;
 const RETRY_AFTER_S = 30;
 const RULES =
     "Do the work of a unit only in the work tree. Change only the paths in scopeWrite. Follow workTree.steps.";
 const SYSTEM_ACTOR = "system";
+
+/** Checks the capabilities of a client at run time. They go to the ledger, so each text obeys the name rule. */
+function validateCapabilities(input: unknown): void {
+    const fail = (detail: string): never => {
+        throw new DomainError("capabilities", detail);
+    };
+    const isObject = (value: unknown): value is Record<string, unknown> =>
+        typeof value === "object" && value !== null && !Array.isArray(value);
+    const name = (value: unknown, field: string): void => {
+        if (typeof value !== "string" || !NAME.test(value)) {
+            fail(`${field}: use 1 to 40 characters from A-Z a-z 0-9 space . _ -`);
+        }
+    };
+    const count = (value: unknown, field: string): void => {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+            fail(`${field}: use a finite number that is not negative`);
+        }
+    };
+    if (!isObject(input)) return fail("capabilities must be an object");
+    name(input.os, "os");
+    name(input.arch, "arch");
+    count(input.cpuCores, "cpuCores");
+    count(input.ramGb, "ramGb");
+    count(input.diskFreeGb, "diskFreeGb");
+    count(input.parallel, "parallel");
+    if (!Array.isArray(input.tools) || input.tools.length > MAX_TOOLS) fail(`tools: use a list of at most ${MAX_TOOLS}`);
+    for (const tool of input.tools as unknown[]) name(tool, "tools");
+    if (!Array.isArray(input.gpus) || input.gpus.length > MAX_GPUS) fail(`gpus: use a list of at most ${MAX_GPUS}`);
+    for (const gpu of input.gpus as unknown[]) {
+        if (!isObject(gpu)) return fail("gpus: each entry must be an object");
+        name(gpu.vendor, "gpus.vendor");
+        name(gpu.model, "gpus.model");
+        count(gpu.memoryGb, "gpus.memoryGb");
+    }
+}
 
 export function leaseToken(secret: string, leaseId: string): string {
     return `${leaseId}.${createHmac("sha256", secret).update(leaseId).digest("hex")}`;
@@ -138,6 +175,10 @@ function renewedTime(ctx: Ctx, now: Date, hardDeadline: Date): Date {
 
 /** Records `lease.expired` for the lease when it is active and its time passed. Returns true if it did. */
 async function expireIfDue(ctx: Ctx, tx: pg.PoolClient, lease: Record<string, any>, now: Date): Promise<boolean> {
+    // Read the timer again now that the lease row is locked. A renewal can commit while this call waits
+    // for the lock, and the timer that the first query read is then old.
+    const timer = await tx.query("SELECT expires_at FROM lease_timers WHERE lease = $1", [lease.id]);
+    lease = { ...lease, expires_at: timer.rows[0]?.expires_at ?? null };
     if (lease.state !== "active" || !(lease.expires_at < now)) return false;
     await record(tx, ctx.config.projectId, SYSTEM_ACTOR, { type: "lease.expired", subject: lease.id, data: {} }, now);
     return true;
@@ -282,6 +323,19 @@ export async function join(
 }> {
     if (!NAME.test(input.clientName)) throw new DomainError("clientName", "use 1 to 40 characters from A-Z a-z 0-9 space . _ -");
     if (!NAME.test(input.modelName)) throw new DomainError("modelName", "use 1 to 40 characters from A-Z a-z 0-9 space . _ -");
+    validateCapabilities(input.capabilities);
+    // Only the known fields go to the ledger.
+    const c = input.capabilities;
+    const capabilities: Capabilities = {
+        os: c.os,
+        arch: c.arch,
+        cpuCores: c.cpuCores,
+        ramGb: c.ramGb,
+        diskFreeGb: c.diskFreeGb,
+        gpus: c.gpus.map((gpu) => ({ vendor: gpu.vendor, model: gpu.model, memoryGb: gpu.memoryGb })),
+        tools: [...c.tools],
+        parallel: c.parallel,
+    };
     const session = `SE-${randomUUID()}`;
     return withTx(ctx.db, async (tx) => {
         await record(
@@ -293,7 +347,7 @@ export async function join(
                 subject: session,
                 data: {
                     account: accountId,
-                    capabilities: input.capabilities,
+                    capabilities,
                     clientName: input.clientName,
                     modelName: input.modelName,
                 },
@@ -318,7 +372,7 @@ async function unitReply(
     expiresAt: Date,
 ): Promise<NextReply> {
     const manifest = await loadManifestAt(ctx, lease.baseCommit);
-    const check = manifest.checks[unit.check_id];
+    const check = Object.hasOwn(manifest.checks, unit.check_id) ? manifest.checks[unit.check_id] : undefined;
     if (!check) throw new Error(`manifest: no check named ${JSON.stringify(unit.check_id)} at ${lease.baseCommit}`);
     const leaseUrl = `${ctx.config.hubUrl}/v1/leases/${lease.id}`;
     return {
@@ -396,7 +450,11 @@ export async function next(
             return { kind: "none", retryAfterS: RETRY_AFTER_S, reason: "lease_limit", inbox: await takeInbox(tx, accountId) };
         }
 
-        // (4) The first ready unit, by posting order, whose dependencies landed and whose scope is free.
+        // (4) The first ready unit, by posting order, whose dependencies landed, whose check is in the
+        // manifest at head, and whose scope is free. A unit whose check is not in the manifest waits: it
+        // must not stop the desk for the other units.
+        const head = await ctx.repo.headOfMain();
+        const manifest = await loadManifestAt(ctx, head);
         const held = (await tx.query("SELECT scope_write FROM units WHERE project = $1 AND status = 'held'", [project])).rows;
         const candidates = await tx.query(
             `SELECT u.* FROM units u
@@ -407,7 +465,11 @@ export async function next(
              ORDER BY u.posted_seq`,
             [project],
         );
-        const unit = candidates.rows.find((u) => !held.some((h) => scopesOverlap(u.scope_write, h.scope_write)));
+        const unit = candidates.rows.find(
+            (u) =>
+                Object.hasOwn(manifest.checks, u.check_id) &&
+                !held.some((h) => scopesOverlap(u.scope_write, h.scope_write)),
+        );
         if (!unit) {
             return { kind: "none", retryAfterS: RETRY_AFTER_S, reason: "no_ready_unit", inbox: await takeInbox(tx, accountId) };
         }
@@ -416,7 +478,7 @@ export async function next(
         await ctx.hooks?.beforeGrant?.();
 
         // (6) Grant. The lease time is a rule of the hub, so it goes in the event data.
-        const baseCommit = await ctx.repo.headOfMain();
+        const baseCommit = head;
         const grantedAt = ctx.clock();
         const hardDeadline = new Date(grantedAt.getTime() + unit.time_cap_s * 1000);
         const leaseId = `L-${randomUUID()}`;

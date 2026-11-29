@@ -40,9 +40,14 @@ export async function readEvents(
     return result.rows;
 }
 
-/** In one transaction: empties each projection table, then replays the ledger in seq order. */
+/**
+ * In one transaction: empties each projection table, then replays the ledger in seq order.
+ * The transaction first takes a SHARE lock of the ledger, so no event is recorded during the rebuild
+ * (a call that records an event waits). It also waits for each write to the ledger that is open now.
+ */
 export async function rebuildProjections(db: pg.Pool): Promise<void> {
     await withTx(db, async (tx) => {
+        await tx.query("LOCK TABLE ledger IN SHARE MODE");
         for (const table of PROJECTION_TABLES) {
             await tx.query(`DELETE FROM ${tx.escapeIdentifier(table)}`);
         }

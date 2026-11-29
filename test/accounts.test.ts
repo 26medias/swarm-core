@@ -41,3 +41,21 @@ it("rebuilds the accounts projection from the ledger and keeps the credentials",
     await rebuildProjections(ctx.db);
     expect(await authenticate(ctx, token)).toMatchObject({ handle: "dan", role: "owner" });
 });
+
+it("refuses a role that is not contributor or owner", async () => {
+    const { ctx } = t;
+    await expect(createAccount(ctx, { handle: "yan", role: "admin" as any })).rejects.toMatchObject({ code: "role" });
+    await expect(createAccount(ctx, { handle: "yan", role: undefined as any })).rejects.toMatchObject({ code: "role" });
+    await expect(createAccount(ctx, { handle: "yan", role: "toString" as any })).rejects.toMatchObject({ code: "role" });
+    expect((await ctx.db.query("SELECT 1 FROM accounts WHERE handle = 'yan'")).rowCount).toBe(0);
+    expect((await ctx.db.query("SELECT 1 FROM credentials")).rowCount).toBe(4);                  // the 4 accounts of the fixture only
+});
+
+it("stores the role of each account, and keeps it after a rebuild", async () => {
+    const { ctx, owner, ann } = t;
+    expect(await authenticate(ctx, owner.token)).toMatchObject({ role: "owner" });
+    expect(await authenticate(ctx, ann.token)).toMatchObject({ role: "contributor" });
+    await rebuildProjections(ctx.db);
+    expect(await authenticate(ctx, owner.token)).toMatchObject({ role: "owner" });
+    expect(await authenticate(ctx, ann.token)).toMatchObject({ role: "contributor" });
+});
