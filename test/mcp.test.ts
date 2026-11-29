@@ -43,7 +43,7 @@ it("joins, takes a unit, gets the bundle, uploads a patch, and submits, all thro
     const n = await call(client, "swarm_next", { session: j.session });
     expect(n.unit.id).toBe("U-calc-0001");
     expect(n.workTree.steps).toHaveLength(8);
-    expect(n.workTree.steps[0]).toBe(`git clone ${f.barePath} U-calc-0001 && cd U-calc-0001 && git checkout --detach ${f.head}`);
+    expect(n.workTree.steps[0]).toBe(`git clone ${f.barePath} U-calc-0001-1 && cd U-calc-0001-1 && git checkout --detach ${f.head}`);
     expect(n.workTree.steps[6]).toContain(n.workTree.uploadUrl);
     expect(n.workTree.steps[6]).toContain(n.lease.token);
 
@@ -105,7 +105,7 @@ it("reads a file at the base commit and refuses a path that leaves the tree", as
     }
 });
 
-const stepsInput = { unitId: "U-calc-0001", repositoryUrl: "/r.git", baseCommit: "abc", bundleUrl: null,
+const stepsInput = { unitId: "U-calc-0001", leaseSeq: 1, repositoryUrl: "/r.git", baseCommit: "abc", bundleUrl: null,
     uploadUrl: "http://h/v1/leases/L-1/patch", leaseToken: "L-1.ff", checkCommand: ["node", "swarm/check.mjs"] };
 
 it("gives line 4 the word skip for a unit with no bundle", () => {
@@ -115,10 +115,19 @@ it("gives line 4 the word skip for a unit with no bundle", () => {
     expect(steps[5]).toBe("SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json node swarm/check.mjs");
 });
 
-it("clones into a directory with the name of the unit", () => {
+it("clones into a directory with the name of the unit and the seq of the lease", () => {
     expect(workTreeSteps(stepsInput)[0]).toBe(
-        "git clone /r.git U-calc-0001 && cd U-calc-0001 && git checkout --detach abc",
+        "git clone /r.git U-calc-0001-1 && cd U-calc-0001-1 && git checkout --detach abc",
     );
+    expect(workTreeSteps({ ...stepsInput, leaseSeq: 12 })[0]).toBe(
+        "git clone /r.git U-calc-0001-12 && cd U-calc-0001-12 && git checkout --detach abc",
+    );
+});
+
+it("refuses a lease seq that is not a positive whole number", () => {
+    for (const leaseSeq of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "1" as unknown as number, undefined as unknown as number]) {
+        expect(() => workTreeSteps({ ...stepsInput, leaseSeq }), String(leaseSeq)).toThrow("lease seq");
+    }
 });
 
 it("refuses a unit id that is not safe in a shell line", () => {

@@ -56,21 +56,28 @@ async function bash(line: string, cwd: string, allowFailure = false): Promise<st
     }
 }
 
+/** The work directory that line 1 clones into and enters (`<unit id>-<lease seq>`). */
+function workDirOf(line1: string): string {
+    const found = /^git clone \S+ (\S+) && cd (\S+) && /.exec(line1);
+    if (!found || found[1] !== found[2]) throw new Error(`line 1 has no clone directory: ${line1}`);
+    return found[1];
+}
+
 /**
  * Does the steps of a `swarm_next` reply as an agent does, with the exact text of lines 1, 2, 4, 6, and 7.
  * `edit` plays step 5. A failed local check (line 6) is not an error: the agent still has the verdict file.
- * The agent works in `<dir>/<unit id>`. `dir` is a new temporary directory, or the `parent` that the caller
- * gives: an agent that takes a second unit keeps its parent directory.
+ * The agent works in `<dir>/<the directory of line 1>`. `dir` is a new temporary directory, or the `parent`
+ * that the caller gives: an agent that takes a second unit keeps its parent directory.
  */
 export async function followSteps(
     n: { unit: { id: string }; lease: unknown; workTree: { steps: string[] } },
     edit: (workDir: string) => Promise<void>,
     parent?: string,
-): Promise<{ dir: string; head: string; localVerdict: any; patchSha256: string }> {
+): Promise<{ dir: string; work: string; head: string; localVerdict: any; patchSha256: string }> {
     const steps = n.workTree.steps;
     const dir = parent ?? (await mkdtemp(path.join(tmpdir(), "swarm-e2e-")));
     workDirs.add(dir);
-    const work = path.join(dir, n.unit.id);
+    const work = path.join(dir, workDirOf(steps[0]));
     try {
         await bash(steps[0], dir);
         await bash(steps[1], work);
@@ -83,7 +90,7 @@ export async function followSteps(
         await bash(steps[5], work, true);
         const localVerdict = JSON.parse(await readFile(path.join(work, ".swarm/verdict.json"), "utf8"));
         const upload = JSON.parse(await bash(steps[6], work));
-        return { dir, head, localVerdict, patchSha256: upload.patch_sha256 };
+        return { dir, work, head, localVerdict, patchSha256: upload.patch_sha256 };
     } catch (error) {
         await rm(parent === undefined ? dir : work, { recursive: true, force: true });
         throw error;

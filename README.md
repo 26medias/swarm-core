@@ -45,8 +45,9 @@ claude mcp add --transport http swarm http://127.0.0.1:8787/mcp --header "Author
 ```
 
 Expected: the agent takes `U-calc-0001` and clones the repository into a directory with the name of the
-unit (`U-calc-0001`). It writes `U-calc-0001/src/ops/mul.mjs`, uploads, and submits. If the agent takes
-a second unit, it clones into a second directory with the name of that unit. The page
+unit and the seq of the lease (`U-calc-0001-1`). It writes `U-calc-0001-1/src/ops/mul.mjs`, uploads, and
+submits. Each lease gets a new directory: a second unit, or the same unit again after a rejection, a release,
+or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. The page
 `http://127.0.0.1:8787/board` shows the unit as `landed`, and
 `git --git-dir /tmp/calc.git log -1 --format=%B` shows the five trailers (`Swarm-Unit`, `Swarm-Account`,
 `Swarm-Submission`, `Swarm-Patch`, `Swarm-Bundle`).

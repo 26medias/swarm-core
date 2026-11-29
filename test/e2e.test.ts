@@ -1,4 +1,4 @@
-import { readdir, writeFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config";
@@ -128,8 +128,42 @@ describe("end to end", () => {
             expect([n1.unit.id, n2.unit.id]).toEqual(["U-calc-0001", "U-calc-0002"]);
             const w2 = await followSteps(n2, sub, w1.dir); // the same parent directory: no collision
             expect(w2.dir).toBe(w1.dir);
-            expect((await readdir(w1.dir)).sort()).toEqual(["U-calc-0001", "U-calc-0002"]);
+            expect((await readdir(w1.dir)).sort()).toEqual(["U-calc-0001-1", "U-calc-0002-1"]);
             const s2 = await submit(n2, w2);
+            expect(await workerTick(ctx)).toMatchObject({ intake: "checked", lander: "landed" });
+            expect(await submissionState(hub.t, s2.submission)).toBe("landed");
+        } finally {
+            await hub.close();
+        }
+    });
+
+    it("lets one agent take the same unit again after a rejection, in the same parent directory (I2)", async () => {
+        const hub = await startHub();
+        try {
+            const { ctx, ann } = hub.t;
+            await hub.t.postFixtureUnits();
+            const client = await connect(hub.url, ann.token);
+            const j = await call(client, "swarm_join", joinArgs);
+            const submit = async (n: any, w: { patchSha256: string }, local: string) =>
+                call(client, "swarm_submit", {
+                    lease: n.lease.token,
+                    patch_sha256: w.patchSha256,
+                    base_commit: n.workTree.baseCommit,
+                    local_check: local,
+                });
+
+            const n1 = await call(client, "swarm_next", { session: j.session });
+            const w1 = await followSteps(n1, mulWrong);
+            await submit(n1, w1, "failed");
+            expect(await workerTick(ctx)).toMatchObject({ intake: "checked", lander: "idle" });
+
+            const n2 = await call(client, "swarm_next", { session: j.session });
+            expect(n2.unit.id).toBe(n1.unit.id);                    // the same unit, on a second lease
+            const w2 = await followSteps(n2, mul, w1.dir);          // the same parent directory: no collision
+            expect(w2.work).not.toBe(w1.work);
+            expect((await readdir(w1.dir)).sort()).toEqual(["U-calc-0001-1", "U-calc-0001-2"]);
+            expect(await readFile(join(w1.work, "src/ops/mul.mjs"), "utf8")).toContain("a + b");   // the first directory stays
+            const s2 = await submit(n2, w2, "passed");
             expect(await workerTick(ctx)).toMatchObject({ intake: "checked", lander: "landed" });
             expect(await submissionState(hub.t, s2.submission)).toBe("landed");
         } finally {

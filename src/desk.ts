@@ -407,6 +407,7 @@ async function unitReply(
             uploadUrl,
             steps: workTreeSteps({
                 unitId: unit.id,
+                leaseSeq: lease.seq,
                 repositoryUrl,
                 baseCommit: lease.baseCommit,
                 bundleUrl,
