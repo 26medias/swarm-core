@@ -68,7 +68,9 @@ it("escapes a value inside an attribute and shows no log tail", async () => {
     const { ctx, ann } = t;
     const s = await acceptedSubmission(t, ann, writeMul);
     await ctx.db.query("UPDATE units SET status = $1 WHERE id = 'U-calc-0002'", [`x"><b>`]);
-    await ctx.db.query("UPDATE verdicts SET log_tail = 'LOG-TAIL-TEXT' WHERE submission = $1", [s]);
+    // The log tail of a check is in the operational table check_logs, next to the real verdict of the submission.
+    const logs = await ctx.db.query("UPDATE check_logs SET log_tail = 'LOG-TAIL-TEXT' WHERE submission = $1", [s]);
+    expect(logs.rowCount).toBe(1);
     const html = await renderBoard(ctx);
     expect(html).toContain(`data-status="x&quot;&gt;&lt;b&gt;"`);
     expect(html).not.toContain(`<b>`);
