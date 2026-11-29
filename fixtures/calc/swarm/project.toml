@@ -11,6 +11,7 @@ protected = []
 contained = []
 
 [checks.default]
+image = "node:24-slim"
 command = ["node", "swarm/check.mjs"]
 timeout_s = 120
 

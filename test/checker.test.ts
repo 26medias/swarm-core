@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -8,6 +9,7 @@ import type { SubmissionCheckRequest } from "../src/check/checker";
 import { cleanLog } from "../src/check/verdict";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
 import { testCtx, type TestCtx } from "./helpers/ctx";
+import { withPrivateTmp } from "./helpers/tmp";
 
 let t: TestCtx;
 let bundle1: Buffer | null;
@@ -80,7 +82,7 @@ it("rejects an empty patch and a patch that does not apply", async () => {
 });
 
 it("rejects when the check passes the time limit", async () => {
-    const slow = { id: "x", command: ["node", "-e", "setTimeout(() => {}, 60000)"], timeoutS: 1 };
+    const slow = { id: "x", image: "node:24-slim", command: ["node", "-e", "setTimeout(() => {}, 60000)"], timeoutS: 1 };
     expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: slow })).toMatchObject({
         class: "REJECTED",
         reason: "resource",
@@ -97,7 +99,7 @@ it.each([
     ["a wrong nonce", writer(`{schema:"swarm-verdict/1",nonce:"bad",tests:[{id:"t",outcome:"passed"}]}`), "verdict_nonce"],
     ["zero tests", writer(`{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[]}`), "verdict_empty"],
 ])("rejects a run with %s", async (_n, command, name) => {
-    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", command, timeoutS: 20 } });
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", command, timeoutS: 20 } });
     expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name }] });
 });
 
@@ -107,14 +109,14 @@ it("rejects a run where all tests pass but the exit code is not 0", async () => 
         "-e",
         `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]})); process.exit(3)`,
     ];
-    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", command, timeoutS: 20 } });
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", command, timeoutS: 20 } });
     expect(v).toMatchObject({ class: "REJECTED", failures: [{ name: "exit_code" }] });
 });
 
 it("reports a fault when the command cannot start", async () => {
     const v = await t.ctx.checker.checkCommit({
         commit: t.f.head,
-        check: { id: "x", command: ["/no/such/binary"], timeoutS: 5 },
+        check: { id: "x", image: "node:24-slim", command: ["/no/such/binary"], timeoutS: 5 },
     });
     expect(v.class).toBe("FAULT");
 });
@@ -124,6 +126,7 @@ it("gives the check an environment with no secret of the hub", async () => {
     process.env.DATABASE_URL ??= "postgres://x";
     const dump = {
         id: "x",
+        image: "node:24-slim",
         timeoutS: 20,
         command: ["node", "-e", "console.log(Object.keys(process.env).sort().join(','))"],
     };
@@ -134,4 +137,46 @@ it("gives the check an environment with no secret of the hub", async () => {
 it("removes control characters from the log tail and limits its length", () => {
     expect(cleanLog("a\u001b[31mb\u0000c\nd")).toBe("a[31mbc\nd");
     expect(cleanLog("x".repeat(5000)).length).toBe(4000);
+});
+
+const passedVerdict = `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]}));`;
+
+it("removes its temporary directories after a check", async () => {
+    const check = { id: "x", image: "node:24-slim", command: ["node", "-e", passedVerdict], timeoutS: 20 };
+    const { result, left } = await withPrivateTmp(() => t.ctx.checker.checkCommit({ commit: t.f.head, check }));
+    expect(result.class).toBe("ACCEPTED");
+    expect(left).toEqual([]);
+});
+
+it("returns the verdict and removes its directories when the check makes a directory with mode 000", async () => {
+    const script = `const fs = require("fs"); fs.mkdirSync("d"); fs.writeFileSync("d/f", "x"); fs.chmodSync("d", 0); ${passedVerdict}`;
+    const check = { id: "x", image: "node:24-slim", command: ["node", "-e", script], timeoutS: 20 };
+    const { result, left } = await withPrivateTmp(() => t.ctx.checker.checkCommit({ commit: t.f.head, check }));
+    expect(result.class).toBe("ACCEPTED");
+    expect(left).toEqual([]);
+});
+
+it("rejects a verdict in which no test passed, and accepts passed tests with skipped tests", async () => {
+    const run = (tests: string) => t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", timeoutS: 20,
+        command: writer(`{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:${tests}}`) } });
+    expect(await run(`[{id:"a",outcome:"skipped"},{id:"b",outcome:"skipped"}]`))
+        .toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_no_passed" }] });
+    expect(await run(`[{id:"a",outcome:"passed"},{id:"b",outcome:"skipped"}]`)).toMatchObject({ class: "ACCEPTED", failures: [] });
+});
+
+it("kills a background process of the check that stays in its process group", async () => {
+    const tag = `${4000 + Math.floor(Math.random() * 1000)}.${Date.now() % 1000}`;
+    const script = `require("child_process").spawn("sleep", ["${tag}"], { stdio: "ignore" }).unref(); ${passedVerdict}`;
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", image: "node:24-slim", command: ["node", "-e", script], timeoutS: 20 } });
+    await new Promise((r) => setTimeout(r, 300));
+    const alive = spawnSync("pgrep", ["-f", `sleep ${tag}`], { encoding: "utf8" }).stdout.trim();
+    if (alive) spawnSync("pkill", ["-f", `sleep ${tag}`]);
+    expect(v.class).toBe("ACCEPTED");
+    expect(alive).toBe("");
+});
+
+it("keeps the end of a long log", () => {
+    const tail = cleanLog("a".repeat(4500) + "END");
+    expect(tail).toHaveLength(4000);
+    expect(tail.endsWith("END")).toBe(true);
 });

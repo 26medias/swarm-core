@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { CheckerBackend } from "../src/check/checker";
 import { processNextSubmission, requeueStuck } from "../src/intake";
@@ -6,6 +9,8 @@ import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
 import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
+import { pushCommitWith } from "./helpers/repo";
+import { withPrivateTmp } from "./helpers/tmp";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
@@ -61,3 +66,119 @@ it("puts a submission back after a fault, 2 times at most", async () => {
     expect(await submissionState(t, s.submission)).toBe("queued");
     expect(await unitStatus(t, "U-calc-0001")).toBe("held");
 });
+
+it("keeps the log tail out of the ledger and gives it to the author", async () => {
+    const { ctx, f, ann } = t;
+    const marker = `log-marker-${randomUUID()}`;
+    const noisy: CheckerBackend = {
+        checkSubmission: async (req) => ({ ...(await ctx.checker.checkSubmission(req)), logTail: `before ${marker} after` }),
+        checkCommit: (req) => ctx.checker.checkCommit(req),
+    };
+    const s = await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));
+    expect(await processNextSubmission({ ...ctx, checker: noisy })).toMatchObject({ kind: "checked", verdict: "REJECTED" });
+    const ledger = (await ctx.db.query("SELECT data::text AS d FROM ledger ORDER BY seq")).rows.map((r) => r.d).join("\n");
+    expect(ledger).not.toContain(marker);
+    expect(ledger).not.toContain("logTail");
+    const tail = async () => (await status(ctx, ann.id, s.session, {})).submissions[0].verdict?.logTail;
+    expect(await tail()).toBe(`before ${marker} after`);
+    await rebuildProjections(ctx.db);
+    expect(await tail()).toBe(`before ${marker} after`);
+});
+
+const faultCount = async (id: string): Promise<number> =>
+    (await t.ctx.db.query("SELECT fault_count FROM submissions WHERE id = $1", [id])).rows[0].fault_count;
+
+it("records a verdict for a patch whose code makes a directory with mode 000", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/mul.mjs"),
+            `import fs from "node:fs"; try { fs.mkdirSync("d"); fs.writeFileSync("d/f", "x"); fs.chmodSync("d", 0); } catch {}\nexport default (a, b) => a * b;\n`);
+    }));
+    const { result } = await withPrivateTmp(() => processNextSubmission(ctx));
+    expect(result).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+    expect(await submissionState(t, s.submission)).toBe("accepted");
+});
+
+it("counts an exception of the checker as a fault", async () => {
+    const { ctx, f, ann } = t;
+    const throwing: CheckerBackend = {
+        checkSubmission: async () => { throw new Error("git broke"); },
+        checkCommit: async () => FAULT,
+    };
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "fault", submission: s.submission });
+    expect(await submissionState(t, s.submission)).toBe("queued");
+    expect(await faultCount(s.submission)).toBe(1);
+    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "idle" });
+    expect(await faultCount(s.submission)).toBe(2);
+});
+
+it("does not record an old result after the submission was requeued and taken again", async () => {
+    const { ctx, f, ann, advance } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const gated = (gate: Promise<void>, verdict?: "REJECTED"): CheckerBackend => ({
+        checkSubmission: async (req) => {
+            await gate;
+            const v = await ctx.checker.checkSubmission(req);
+            return verdict ? { ...v, class: verdict, reason: "test_failed" } : v;
+        },
+        checkCommit: (req) => ctx.checker.checkCommit(req),
+    });
+    let release1!: () => void;
+    let release2!: () => void;
+    const gate1 = new Promise<void>((r) => { release1 = r; });
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    const first = processNextSubmission({ ...ctx, checker: gated(gate1, "REJECTED") });   // worker 1: the hub thinks it is dead
+    await expect.poll(() => submissionState(t, s.submission)).toBe("checking");
+    advance(601);
+    expect(await requeueStuck(ctx, 600)).toBe(1);
+    const second = processNextSubmission({ ...ctx, checker: gated(gate2) });              // worker 2 takes it again
+    await expect.poll(() => submissionState(t, s.submission)).toBe("checking");
+    release1();
+    expect(await first).toEqual({ kind: "idle" });
+    release2();
+    expect(await second).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(1);
+});
+
+it("gives two different submissions to two workers that claim at the same instant", async () => {
+    const { ctx, f, ann, bob } = t;
+    const a = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const b = await submitPatch(t, bob, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n");
+    }));
+    const results = await Promise.all([processNextSubmission(ctx), processNextSubmission(ctx)]);
+    expect(results.map((r) => ("submission" in r ? r.submission : "idle")).sort()).toEqual([a.submission, b.submission].sort());
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(2);
+});
+
+it("checks a submission with the manifest of its base, not of the head of main", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    // The head of main now has a check that writes no verdict file.
+    const manifest = (await ctx.repo.readFile(f.head, "swarm/project.toml"))!.toString()
+        .replace('command = ["node", "swarm/check.mjs"]', 'command = ["node", "-e", "0"]');
+    await pushCommitWith(f, "swarm/project.toml", manifest, "owner changes the check");
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+});
+
+it("does not wait for a submission that another session holds locked, and takes the next one", async () => {
+    const { ctx, f, ann, bob } = t;
+    const a = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const b = await submitPatch(t, bob, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n");
+    }));
+    const holder = await ctx.db.connect();
+    try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM submissions WHERE id = $1 FOR UPDATE", [a.submission]);
+        const claim = processNextSubmission(ctx);
+        const first = await Promise.race([claim, new Promise((r) => setTimeout(() => r("waits"), 5000))]);
+        await holder.query("ROLLBACK");
+        await claim;
+        expect(first).toMatchObject({ kind: "checked", submission: b.submission });
+    } finally {
+        holder.release();
+    }
+}, 60000);

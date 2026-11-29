@@ -4,6 +4,7 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { record } from "./ledger";
 import { loadManifestAt } from "./units";
+import { recordVerdict } from "./verdicts";
 
 const SYSTEM_ACTOR = "system";
 /** A submission with this many faults stays in `queued`, and the intake skips it. */
@@ -21,6 +22,8 @@ interface Claimed {
     patchSha256: string;
     baseCommit: string;
     faultCount: number;
+    /** The seq of the `submission.checking` event of this claim. */
+    checkingSeq: number;
 }
 
 /**
@@ -40,7 +43,7 @@ async function claimNext(ctx: Ctx): Promise<Claimed | null> {
         );
         if (!found.rowCount) return null;
         const row = found.rows[0];
-        await record(
+        const checkingSeq = await record(
             tx,
             ctx.config.projectId,
             SYSTEM_ACTOR,
@@ -54,9 +57,20 @@ async function claimNext(ctx: Ctx): Promise<Claimed | null> {
             patchSha256: row.patch_sha256,
             baseCommit: row.base_commit,
             faultCount: row.fault_count,
+            checkingSeq,
         };
     });
 }
+
+/** A `FAULT` for an exception of the check: the machine failed, not the patch. */
+const exceptionFault = (): VerdictRecord => ({
+    class: "FAULT",
+    failures: [],
+    tests: [],
+    logTail: "",
+    runner: "intake",
+    durationMs: 0,
+});
 
 /** Runs the check of a claimed submission. It holds no transaction. */
 async function runCheck(ctx: Ctx, claimed: Claimed): Promise<VerdictRecord> {
@@ -68,7 +82,7 @@ async function runCheck(ctx: Ctx, claimed: Claimed): Promise<VerdictRecord> {
     const bundle = unit.bundle_sha256 ? await ctx.store.get(unit.bundle_sha256) : null;
     if (unit.bundle_sha256 && bundle === null) throw new Error(`intake: bundle ${unit.bundle_sha256} is not in the store`);
     const manifest = await loadManifestAt(ctx, claimed.baseCommit);
-    const check = manifest.checks[unit.check_id];
+    const check = Object.hasOwn(manifest.checks, unit.check_id) ? manifest.checks[unit.check_id] : undefined;
     if (!check) throw new Error(`intake: check ${unit.check_id} is not in the manifest at ${claimed.baseCommit}`);
     return ctx.checker.checkSubmission({
         baseCommit: claimed.baseCommit,
@@ -80,10 +94,13 @@ async function runCheck(ctx: Ctx, claimed: Claimed): Promise<VerdictRecord> {
     });
 }
 
-/** Locks the row of the submission. Returns false when it is no longer in `checking`. */
-async function stillChecking(tx: pg.PoolClient, id: string): Promise<boolean> {
-    const row = await tx.query("SELECT state FROM submissions WHERE id = $1 FOR UPDATE", [id]);
-    return row.rows[0]?.state === "checking";
+/**
+ * Locks the row of the submission. Returns true only when the `submission.checking` event of this claim is
+ * still the newest state event of the submission: the state is `checking`, and no later claim took it.
+ */
+async function stillChecking(tx: pg.PoolClient, claimed: Claimed): Promise<boolean> {
+    const row = await tx.query("SELECT state, checking_seq FROM submissions WHERE id = $1 FOR UPDATE", [claimed.id]);
+    return row.rows[0]?.state === "checking" && row.rows[0].checking_seq === claimed.checkingSeq;
 }
 
 /**
@@ -93,11 +110,20 @@ async function stillChecking(tx: pg.PoolClient, id: string): Promise<boolean> {
 export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
     const claimed = await claimNext(ctx);
     if (!claimed) return { kind: "idle" };
-    const result = await runCheck(ctx, claimed);
+    let result: VerdictRecord;
+    try {
+        result = await runCheck(ctx, claimed);
+    } catch (error) {
+        // An exception counts as a fault, so the fault rule ends the retries.
+        process.stderr.write(
+            `intake: the check of ${claimed.id} failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        result = exceptionFault();
+    }
 
     if (result.class === "FAULT") {
         const requeued = await withTx(ctx.db, async (tx) => {
-            if (!(await stillChecking(tx, claimed.id))) return false;
+            if (!(await stillChecking(tx, claimed))) return false;
             await record(
                 tx,
                 ctx.config.projectId,
@@ -116,27 +142,8 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
     const verdict = result.class;
     const recorded = await withTx(ctx.db, async (tx) => {
         // A requeue may have taken the submission while the check ran. Then this result is old.
-        if (!(await stillChecking(tx, claimed.id))) return false;
-        const at = ctx.clock();
-        await record(
-            tx,
-            ctx.config.projectId,
-            SYSTEM_ACTOR,
-            { type: "verdict.recorded", subject: claimed.id, data: { ...result, class: verdict } },
-            at,
-        );
-        // The inbox is not a projection: the log tail stays in `verdicts` and is not copied here.
-        await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
-            claimed.account,
-            JSON.stringify({
-                unit: claimed.unit,
-                submission: claimed.id,
-                class: verdict,
-                reason: result.reason ?? null,
-                guardCode: result.guardCode ?? null,
-                failures: result.failures,
-            }),
-        ]);
+        if (!(await stillChecking(tx, claimed))) return false;
+        await recordVerdict(ctx, tx, claimed, { ...result, class: verdict });
         return true;
     });
     return recorded ? { kind: "checked", submission: claimed.id, verdict } : { kind: "idle" };

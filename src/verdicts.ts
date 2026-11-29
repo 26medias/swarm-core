@@ -1,0 +1,40 @@
+import type pg from "pg";
+import type { VerdictRecord } from "./check/verdict";
+import type { Ctx } from "./ctx";
+import { record } from "./ledger";
+
+const SYSTEM_ACTOR = "system";
+
+/**
+ * Records a verdict on a submission and tells the author. Call it inside a transaction. The ledger event has
+ * no log tail: the log tail is output of the project code, so it goes to the operational table `check_logs`.
+ * The inbox is not a projection either: a rebuild touches neither table. Returns the seq of the event.
+ */
+export async function recordVerdict(
+    ctx: Ctx,
+    tx: pg.PoolClient,
+    sub: { id: string; unit: string; account: string },
+    verdict: VerdictRecord & { class: "ACCEPTED" | "REJECTED" },
+): Promise<number> {
+    const { logTail, ...data } = verdict;
+    const seq = await record(
+        tx,
+        ctx.config.projectId,
+        SYSTEM_ACTOR,
+        { type: "verdict.recorded", subject: sub.id, data },
+        ctx.clock(),
+    );
+    await tx.query("INSERT INTO check_logs (verdict_seq, submission, log_tail) VALUES ($1, $2, $3)", [seq, sub.id, logTail]);
+    await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
+        sub.account,
+        JSON.stringify({
+            unit: sub.unit,
+            submission: sub.id,
+            class: verdict.class,
+            reason: verdict.reason ?? null,
+            guardCode: verdict.guardCode ?? null,
+            failures: verdict.failures,
+        }),
+    ]);
+    return seq;
+}

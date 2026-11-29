@@ -14,7 +14,7 @@ const add = (path: string, over: Partial<ChangedPath> = {}): ChangedPath =>
 it("parses the fixture manifest", () => {
     expect(m.projectId).toBe("calc");
     expect(m.judgeRoot).toBe("tests");
-    expect(m.checks.default).toEqual({ id: "default", command: ["node", "swarm/check.mjs"], timeoutS: 120 });
+    expect(m.checks.default).toEqual({ id: "default", image: "node:24-slim", command: ["node", "swarm/check.mjs"], timeoutS: 120 });
     expect(m.regressionCheck).toBe("default");
     expect(m.public).toBe(false);
 });

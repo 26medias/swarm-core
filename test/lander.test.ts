@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { processNextSubmission } from "../src/intake";
@@ -6,13 +6,19 @@ import { landerState, landNext } from "../src/lander";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
-import { alwaysRejects, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
-import { pushForeignCommit } from "./helpers/repo";
-import { acceptedSubmission, submissionState, unitStatus } from "./helpers/scenario";
+import { alwaysRejects, bundleFailsOnce, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
+import { pushCommitWith, pushForeignCommit } from "./helpers/repo";
+import type { CheckerBackend } from "../src/check/checker";
+import { acceptedSubmission, FAULT, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
 afterEach(async () => { await t.drop(); });
+
+const pushCommit = (file: string, content: string, message: string) => pushCommitWith(t.f, file, content, message);
+
+const patchOf = async (submission: string): Promise<string> =>
+    (await t.ctx.db.query("SELECT patch_sha256 FROM submissions WHERE id = $1", [submission])).rows[0].patch_sha256;
 
 const breakAddWhenMulExists = async (dir: string) => {
     await writeFile(join(dir, "src/ops/add.mjs"),
@@ -50,6 +56,7 @@ it("rejects with reason interaction when a patch breaks landed work only on the 
         const s6 = await acceptedSubmission(u, u.bob, breakAddWhenMulExists);     // unit 6; it passes on the old base
         expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });
         expect(await landNext(u.ctx)).toEqual({ kind: "rejected", submission: s6 });
+        expect(await landNext(u.ctx)).toEqual({ kind: "idle" });              // a rejected submission does not land
         expect((await u.ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s6])).rows[0])
             .toEqual({ class: "REJECTED", reason: "interaction" });
         expect(await unitStatus(u, "U-calc-0006")).toBe("ready");
@@ -112,4 +119,118 @@ it("stops and blames no patch when the head alone fails the regression check", a
     expect(await landNext({ ...ctx, checker: alwaysRejects(ctx.checker) })).toEqual({ kind: "stopped", cause: "base_fails" });
     expect(await submissionState(t, s)).toBe("accepted");
     expect(await ctx.repo.headOfMain()).toBe(f.head);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "base_fails" });     // the stop is recorded
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+it("lands one submission one time when two passes run at the same instant", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const results = await Promise.all([landNext(ctx), landNext(ctx)]);
+    expect(results.map((r) => r.kind).sort()).toEqual(["idle", "landed"]);
+    const count = async (sql: string, args: unknown[] = []) => (await ctx.db.query(sql, args)).rows[0].n;
+    expect(await count("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed' AND subject = $1", [s])).toBe(1);
+    expect(await count("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landing_aborted'")).toBe(0);
+    expect(await count("SELECT count(*) AS n FROM inbox WHERE kind = 'landed'")).toBe(1);
+    expect(await ctx.repo.trailersSince(t.f.head)).toHaveLength(1);
+});
+
+it("stops when a foreign commit copies the trailers of a landed submission", async () => {
+    const { ctx, ann } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s1 });
+    await pushCommit("src/ops/add.mjs", "export default (a, b) => a - b;\n",
+        `edit\n\nSwarm-Submission: ${s1}\nSwarm-Patch: ${await patchOf(s1)}`);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await landerState(ctx)).toMatchObject({ stopped: true, cause: "foreign_commit" });
+});
+
+it("stops on a copied Swarm-Submission trailer with no Swarm-Patch that adds the bundle file of another unit", async () => {
+    const { ctx, ann } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);                  // unit 1
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed" });
+    await pushCommit("tests/units/U-calc-0002/sub.test.mjs", "export const tests = {};\n", `fixture\n\nSwarm-Submission: ${s1}`);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed'")).rows[0].n).toBe(1);
+});
+
+it.each([
+    ["names a queued submission", "queued"],
+    ["has a Swarm-Patch that is not the patch of the submission", "wrong_patch"],
+])("stops on a commit whose trailer %s, and does not mark the submission landed", async (_n, kind) => {
+    const { ctx, f, ann } = t;
+    await landerState(ctx);                     // the lander now knows the head
+    const s = kind === "queued"
+        ? (await submitPatch(t, ann, await f.makePatch(writeMul))).submission
+        : await acceptedSubmission(t, ann, writeMul);
+    const patch = kind === "queued" ? await patchOf(s) : "0".repeat(64);
+    await pushCommit("src/ops/mul.mjs", "export default (a, b) => a * b;\n", `copy\n\nSwarm-Submission: ${s}\nSwarm-Patch: ${patch}`);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await submissionState(t, s)).toBe(kind === "queued" ? "queued" : "accepted");
+    expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed'")).rows[0].n).toBe(0);
+});
+
+it("stops when the regression run faults on the staging commit and on the head alone", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const faulty: CheckerBackend = { checkSubmission: async () => FAULT, checkCommit: async () => FAULT };
+    expect(await landNext({ ...ctx, checker: faulty })).toEqual({ kind: "stopped", cause: "base_fails" });
+    expect(await landNext({ ...ctx, checker: faulty })).toEqual({ kind: "stopped", cause: "base_fails" });
+    expect(await submissionState(t, s)).toBe("accepted");
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+it("rejects with reason resource when the regression run faults only with the patch", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const faultsWithPatch: CheckerBackend = {
+        checkSubmission: (req) => ctx.checker.checkSubmission(req),
+        checkCommit: async (req) => (req.commit === f.head ? ctx.checker.checkCommit(req) : FAULT),
+    };
+    expect(await landNext({ ...ctx, checker: faultsWithPatch })).toEqual({ kind: "rejected", submission: s });
+    expect((await ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s])).rows[0])
+        .toEqual({ class: "REJECTED", reason: "resource" });
+    expect(await submissionState(t, s)).toBe("rejected");
+    expect(await landNext(ctx)).toEqual({ kind: "idle" });
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+const lastVerdict = async (submission: string) =>
+    (await t.ctx.db.query("SELECT class, reason, failures FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [submission])).rows[0];
+
+it("rejects with reason interaction when the bundle does not apply on the new head", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext({ ...ctx, repo: bundleFailsOnce(ctx.repo) })).toEqual({ kind: "rejected", submission: s });
+    expect(await lastVerdict(s)).toEqual({ class: "REJECTED", reason: "interaction", failures: [{ name: "bundle_conflict" }] });
+    expect(await submissionState(t, s)).toBe("rejected");
+    expect(await unitStatus(t, "U-calc-0001")).toBe("ready");
+});
+
+it.each([
+    ["the patch is not in the store", "patch"],
+    ["the bundle is not in the store", "bundle"],
+    ["the unit names a check that the manifest does not have", "check"],
+])("rejects a submission when %s, and lands the next one", async (_n, broken) => {
+    const { ctx, ann, bob } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);                  // unit 1
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
+    const unit = (await ctx.db.query("SELECT bundle_sha256 FROM units WHERE id = 'U-calc-0001'")).rows[0];
+    if (broken === "patch") await rm(join(ctx.config.dataDir, "patches", await patchOf(s1)));
+    if (broken === "bundle") await rm(join(ctx.config.dataDir, "patches", unit.bundle_sha256));
+    if (broken === "check") await ctx.db.query("UPDATE units SET check_id = 'constructor' WHERE id = 'U-calc-0001'");
+    expect(await landNext(ctx)).toEqual({ kind: "rejected", submission: s1 });
+    expect(await lastVerdict(s1)).toEqual({ class: "REJECTED", reason: "resource", failures: [{ name: "lander_input" }] });
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s2 });
+});
+
+it("sends a patch back with the new head as its base when main moved", async () => {
+    const { ctx, f, ann, bob } = t;
+    await acceptedSubmission(t, ann, writeMul);                                // unit 1
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed" });
+    const head = await ctx.repo.headOfMain();
+    expect(head).not.toBe(f.head);
+    expect(await landNext({ ...ctx, repo: failsToApplyOnce(ctx.repo) })).toEqual({ kind: "requeued", submission: s2 });
+    expect((await ctx.db.query("SELECT base_commit FROM submissions WHERE id = $1", [s2])).rows[0].base_commit).toBe(head);
 });

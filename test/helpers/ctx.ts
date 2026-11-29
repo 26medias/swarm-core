@@ -80,7 +80,7 @@ export async function testCtx(): Promise<TestCtx> {
         clock: () => new Date(now),
         repo: f.repo,
         store: new PatchStore(path.join(dataDir, "patches"), 1048576),
-        checker: new LocalProcessChecker(f.repo),
+        checker: new LocalProcessChecker(f.repo, { sandbox: "none" }),
     };
     const drop = async () => {
         try {

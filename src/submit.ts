@@ -131,7 +131,7 @@ function toVerdict(row: Record<string, any>): VerdictRecord {
         ...(row.v_guard_code ? { guardCode: row.v_guard_code } : {}),
         failures: row.v_failures,
         tests: row.v_tests,
-        logTail: row.v_log_tail,
+        logTail: row.v_log_tail ?? "",
         runner: row.v_runner,
         durationMs: row.v_duration_ms,
         ...(row.v_path_class ? { pathClass: row.v_path_class } : {}),
@@ -154,13 +154,15 @@ export async function status(
         const rows = await tx.query(
             `SELECT s.id, s.unit, s.state,
                     v.class AS v_class, v.reason AS v_reason, v.guard_code AS v_guard_code,
-                    v.failures AS v_failures, v.tests AS v_tests, v.log_tail AS v_log_tail,
+                    v.failures AS v_failures, v.tests AS v_tests, c.log_tail AS v_log_tail,
                     v.runner AS v_runner, v.duration_ms AS v_duration_ms,
                     v.path_class AS v_path_class
              FROM submissions s
              LEFT JOIN LATERAL (
                  SELECT * FROM verdicts WHERE submission = s.id ORDER BY created_seq DESC LIMIT 1
              ) v ON true
+             -- The log tail is not in the ledger: it is in the operational table check_logs.
+             LEFT JOIN check_logs c ON c.verdict_seq = v.created_seq
              WHERE s.account = $1 AND ($2::text IS NULL OR s.id = $2)
              ORDER BY s.created_seq DESC
              LIMIT $3`,
