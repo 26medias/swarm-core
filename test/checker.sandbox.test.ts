@@ -29,31 +29,53 @@ const sleepers = (tag: string): string => spawnSync("pgrep", ["-f", `sleep ${tag
 const newTag = () => `${3000 + Math.floor(Math.random() * 1000)}.${Date.now() % 1000}${Math.floor(Math.random() * 10)}`;
 
 /**
- * A check that starts `setsid sleep <tag>` (a new session, so a kill of the process group does not reach it)
- * and prints `grandchild-alive` when the sleep runs. Then it ends, or it waits past the time limit.
+ * A check that starts `setsid sleep <tag>` (a new session, so a kill of the process group does not reach it).
+ * It polls /proc until it sees the sleep, prints `grandchild-alive`, and then it ends, or it waits past the
+ * time limit. The match is the exact command line of the sleep: the command line of the check itself holds
+ * the tag too, and it must not count.
  */
 const grandchildScript = (tag: string, stay: boolean) => `
 const cp = require("child_process"), fs = require("fs");
 cp.spawn("setsid", ["sleep", "${tag}"], { detached: true, stdio: ${stay ? '"inherit"' : '"ignore"'} }).unref();
-setTimeout(() => {
-    const alive = fs.readdirSync("/proc").filter((p) => /^\\d+$/.test(p)).some((p) => {
-        try { return fs.readFileSync("/proc/" + p + "/cmdline", "utf8").includes("${tag}"); } catch { return false; }
-    });
+const isSleeper = (p) => {
+    try { return fs.readFileSync("/proc/" + p + "/cmdline", "utf8") === "sleep\\x00${tag}\\x00"; } catch { return false; }
+};
+const seen = () => fs.readdirSync("/proc").filter((p) => /^\\d+$/.test(p)).some(isSleeper);
+const until = Date.now() + 10000;
+const poll = setInterval(() => {
+    const alive = seen();
+    if (!alive && Date.now() < until) return;
+    clearInterval(poll);
     console.log(alive ? "grandchild-alive" : "grandchild-missing");
     ${stay ? "setTimeout(() => {}, 60000);" : verdictWriter}
-}, 300);`;
+}, 50);`;
 
-async function grandchildProbe(mode: Mode, stay: boolean): Promise<{ verdict: VerdictRecord; alive: string; ms: number }> {
-    const tag = newTag();
-    const started = Date.now();
-    try {
-        const verdict = await checker(mode).checkCommit({ commit: t.f.head, check: nodeCheck(grandchildScript(tag, stay), stay ? 2 : 20) });
-        const ms = Date.now() - started;
-        await new Promise((r) => setTimeout(r, 300));
-        return { verdict, alive: sleepers(tag), ms };
-    } finally {
-        spawnSync("pkill", ["-f", `sleep ${tag}`]);
+/** The time limits (seconds) of a probe that waits for its limit. A slow start of the check needs a longer one. */
+const STAY_LIMITS_S = [3, 6, 12, 24];
+
+type Probe = { verdict: VerdictRecord; alive: string; ms: number; limitS: number };
+
+/**
+ * One probe. A probe that waits for its limit counts only when the check reached its marker before the limit:
+ * under load the container can start after a short limit, and then the probe proves nothing. In that case the
+ * probe runs again with a longer limit. Thus the result does not depend on how fast the machine is.
+ */
+async function grandchildProbe(mode: Mode, stay: boolean): Promise<Probe> {
+    let last!: Probe;
+    for (const limitS of stay ? STAY_LIMITS_S : [20]) {
+        const tag = newTag();
+        const started = Date.now();
+        try {
+            const verdict = await checker(mode).checkCommit({ commit: t.f.head, check: nodeCheck(grandchildScript(tag, stay), limitS) });
+            const ms = Date.now() - started;
+            await new Promise((r) => setTimeout(r, 300));
+            last = { verdict, alive: sleepers(tag), ms, limitS };
+        } finally {
+            spawnSync("pkill", ["-f", `sleep ${tag}`]);
+        }
+        if (last.verdict.logTail.includes("grandchild-alive")) break;
     }
+    return last;
 }
 
 /** Runs one check in a separate hub process that has `SWARM_SECRET` in its start environment. */
@@ -129,7 +151,7 @@ it("P03b in docker mode no grandchild is alive after the time limit", async () =
     expect(p.verdict).toMatchObject({ class: "REJECTED", reason: "resource" });
     expect(p.verdict.logTail).toContain("grandchild-alive");
     expect(p.alive).toBe("");
-    expect(p.ms).toBeLessThan(10000);
+    expect(p.ms).toBeLessThan(p.limitS * 1000 + 8000);   // the kill ends the run at the limit, not at the 60 s wait of the check
 }, 60000);
 
 it("accepts a correct patch of the fixture in docker mode, with the two expected tests", async () => {
