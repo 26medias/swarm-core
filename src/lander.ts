@@ -4,6 +4,7 @@ import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
 import { record } from "./ledger";
 import { loadManifestAt } from "./units";
+import { recordVerdict } from "./verdicts";
 
 const SYSTEM_ACTOR = "system";
 
@@ -192,24 +193,7 @@ export async function landNext(ctx: Ctx): Promise<LandResult> {
             return { kind: "stopped", cause: "base_fails" };
         }
         // The head passes and the head with this patch fails: the patch breaks landed work.
-        await withTx(ctx.db, async (tx) => {
-            await rec(ctx, tx, {
-                type: "verdict.recorded",
-                subject: sub.id,
-                data: { ...result, class: "REJECTED", reason: "interaction" },
-            });
-            await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
-                sub.account,
-                JSON.stringify({
-                    unit: sub.unit,
-                    submission: sub.id,
-                    class: "REJECTED",
-                    reason: "interaction",
-                    guardCode: result.guardCode ?? null,
-                    failures: result.failures,
-                }),
-            ]);
-        });
+        await withTx(ctx.db, (tx) => recordVerdict(ctx, tx, sub, { ...result, class: "REJECTED", reason: "interaction" }));
         return { kind: "rejected", submission: sub.id };
     }
 

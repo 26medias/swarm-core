@@ -4,6 +4,7 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { record } from "./ledger";
 import { loadManifestAt } from "./units";
+import { recordVerdict } from "./verdicts";
 
 const SYSTEM_ACTOR = "system";
 /** A submission with this many faults stays in `queued`, and the intake skips it. */
@@ -117,26 +118,7 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
     const recorded = await withTx(ctx.db, async (tx) => {
         // A requeue may have taken the submission while the check ran. Then this result is old.
         if (!(await stillChecking(tx, claimed.id))) return false;
-        const at = ctx.clock();
-        await record(
-            tx,
-            ctx.config.projectId,
-            SYSTEM_ACTOR,
-            { type: "verdict.recorded", subject: claimed.id, data: { ...result, class: verdict } },
-            at,
-        );
-        // The inbox is not a projection: the log tail stays in `verdicts` and is not copied here.
-        await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
-            claimed.account,
-            JSON.stringify({
-                unit: claimed.unit,
-                submission: claimed.id,
-                class: verdict,
-                reason: result.reason ?? null,
-                guardCode: result.guardCode ?? null,
-                failures: result.failures,
-            }),
-        ]);
+        await recordVerdict(ctx, tx, claimed, { ...result, class: verdict });
         return true;
     });
     return recorded ? { kind: "checked", submission: claimed.id, verdict } : { kind: "idle" };

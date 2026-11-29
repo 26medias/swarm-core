@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { CheckerBackend } from "../src/check/checker";
 import { processNextSubmission, requeueStuck } from "../src/intake";
@@ -60,4 +61,22 @@ it("puts a submission back after a fault, 2 times at most", async () => {
     expect(await processNextSubmission(c2)).toEqual({ kind: "idle" });
     expect(await submissionState(t, s.submission)).toBe("queued");
     expect(await unitStatus(t, "U-calc-0001")).toBe("held");
+});
+
+it("keeps the log tail out of the ledger and gives it to the author", async () => {
+    const { ctx, f, ann } = t;
+    const marker = `log-marker-${randomUUID()}`;
+    const noisy: CheckerBackend = {
+        checkSubmission: async (req) => ({ ...(await ctx.checker.checkSubmission(req)), logTail: `before ${marker} after` }),
+        checkCommit: (req) => ctx.checker.checkCommit(req),
+    };
+    const s = await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));
+    expect(await processNextSubmission({ ...ctx, checker: noisy })).toMatchObject({ kind: "checked", verdict: "REJECTED" });
+    const ledger = (await ctx.db.query("SELECT data::text AS d FROM ledger ORDER BY seq")).rows.map((r) => r.d).join("\n");
+    expect(ledger).not.toContain(marker);
+    expect(ledger).not.toContain("logTail");
+    const tail = async () => (await status(ctx, ann.id, s.session, {})).submissions[0].verdict?.logTail;
+    expect(await tail()).toBe(`before ${marker} after`);
+    await rebuildProjections(ctx.db);
+    expect(await tail()).toBe(`before ${marker} after`);
 });

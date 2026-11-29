@@ -66,7 +66,8 @@ export type LedgerEvent =
     | {
         type: "verdict.recorded";
         subject: string;
-        data: Omit<VerdictRecord, "class"> & { class: "ACCEPTED" | "REJECTED" };
+        /** No log tail: it is output of the project code. It goes to the operational table `check_logs`. */
+        data: Omit<VerdictRecord, "class" | "logTail"> & { class: "ACCEPTED" | "REJECTED" };
     }
     | {
         type: "submission.requeued";
@@ -214,9 +215,9 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
         case "verdict.recorded": {
             const data = event.data as Extract<LedgerEvent, { type: "verdict.recorded" }>["data"];
             await tx.query(
-                `INSERT INTO verdicts (submission, class, reason, guard_code, failures, tests, log_tail, runner,
+                `INSERT INTO verdicts (submission, class, reason, guard_code, failures, tests, runner,
                                        duration_ms, path_class, created_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
                 [
                     event.subject,
                     data.class,
@@ -224,7 +225,6 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     data.guardCode ?? null,
                     JSON.stringify(data.failures),
                     JSON.stringify(data.tests),
-                    data.logTail,
                     data.runner,
                     data.durationMs,
                     data.pathClass ?? null,
