@@ -50,8 +50,19 @@ function rec(ctx: Ctx, tx: pg.PoolClient, event: LedgerEvent): Promise<number> {
     return record(tx, ctx.config.projectId, SYSTEM_ACTOR, event, ctx.clock());
 }
 
-/** Writes `landed` for a submission and its unit, and tells the author. Call it inside a transaction. */
-async function recordLanded(ctx: Ctx, tx: pg.PoolClient, row: { id: string; unit: string; account: string }, commit: string) {
+/**
+ * Writes `landed` for a submission and its unit, and tells the author. Call it inside a transaction. It locks
+ * the row of the submission, and records nothing when the submission is already `landed`. Returns true when
+ * it recorded.
+ */
+async function recordLanded(
+    ctx: Ctx,
+    tx: pg.PoolClient,
+    row: { id: string; unit: string; account: string },
+    commit: string,
+): Promise<boolean> {
+    const locked = await tx.query("SELECT state FROM submissions WHERE id = $1 FOR UPDATE", [row.id]);
+    if (!locked.rowCount || locked.rows[0].state === "landed") return false;
     await rec(ctx, tx, { type: "submission.landed", subject: row.id, data: { commit } });
     await rec(ctx, tx, { type: "unit.landed", subject: row.unit, data: { submission: row.id, commit } });
     // The inbox is not a projection: a rebuild does not touch it.
@@ -59,6 +70,7 @@ async function recordLanded(ctx: Ctx, tx: pg.PoolClient, row: { id: string; unit
         row.account,
         JSON.stringify({ unit: row.unit, submission: row.id, commit }),
     ]);
+    return true;
 }
 
 async function stop(ctx: Ctx, tx: pg.PoolClient, cause: StopCause, commit: string): Promise<void> {
@@ -106,8 +118,38 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
 
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
-/** Lands the oldest accepted submission (a batch of 1). See spec 12.2. */
+/**
+ * The key of the advisory lock of the lander. Advisory locks are for the whole database. The schema is in the
+ * key, so two hubs (or two test files) in two schemas of one database do not block each other.
+ */
+const LANDER_LOCK = "hashtext('swarm.lander:' || current_schema() || ':' || $1)";
+
+/**
+ * Lands the oldest accepted submission (a batch of 1). See spec 12.2. One pass at a time: the pass holds a
+ * session-level advisory lock on one client of the pool. A pass that cannot get the lock returns `idle`.
+ */
 export async function landNext(ctx: Ctx): Promise<LandResult> {
+    const client = await ctx.db.connect();
+    let locked = false;
+    let broken = false;
+    try {
+        const got = await client.query(`SELECT pg_try_advisory_lock(${LANDER_LOCK}) AS ok`, [ctx.config.projectId]);
+        locked = got.rows[0].ok === true;
+        if (!locked) return { kind: "idle" };
+        return await landPass(ctx);
+    } finally {
+        if (locked) {
+            try {
+                await client.query(`SELECT pg_advisory_unlock(${LANDER_LOCK})`, [ctx.config.projectId]);
+            } catch {
+                broken = true; // The session ends with the destroyed client, and the lock ends with it.
+            }
+        }
+        client.release(broken);
+    }
+}
+
+async function landPass(ctx: Ctx): Promise<LandResult> {
     await reconcile(ctx);
     const state = await loadState(ctx);
     if (state.stopped) return { kind: "stopped", cause: state.cause as StopCause };

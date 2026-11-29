@@ -113,3 +113,15 @@ it("stops and blames no patch when the head alone fails the regression check", a
     expect(await submissionState(t, s)).toBe("accepted");
     expect(await ctx.repo.headOfMain()).toBe(f.head);
 });
+
+it("lands one submission one time when two passes run at the same instant", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const results = await Promise.all([landNext(ctx), landNext(ctx)]);
+    expect(results.map((r) => r.kind).sort()).toEqual(["idle", "landed"]);
+    const count = async (sql: string, args: unknown[] = []) => (await ctx.db.query(sql, args)).rows[0].n;
+    expect(await count("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed' AND subject = $1", [s])).toBe(1);
+    expect(await count("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landing_aborted'")).toBe(0);
+    expect(await count("SELECT count(*) AS n FROM inbox WHERE kind = 'landed'")).toBe(1);
+    expect(await ctx.repo.trailersSince(t.f.head)).toHaveLength(1);
+});
