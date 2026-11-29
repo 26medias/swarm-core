@@ -6,7 +6,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createAccount } from "./accounts";
-import { buildCtx, loadConfig } from "./config";
+import { removeHubChecks } from "./check/localChecker";
+import { buildCtx, hubIdOf, loadConfig } from "./config";
 import type { Ctx } from "./ctx";
 import { migrate } from "./db";
 import { createApp } from "./http/app";
@@ -62,9 +63,17 @@ async function runServe(ctx: Ctx): Promise<string> {
         server.once("error", reject);
     });
     const abort = new AbortController();
-    const stop = () => abort.abort();
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    let signals = 0;
+    // The first signal stops the worker after its pass. The hub kills the check containers that run now, so the
+    // pass does not wait for the time limit of a check. A second signal kills them again, and the hub exits.
+    const stop = () => {
+        signals += 1;
+        abort.abort();
+        const killed = ctx.checker.stop?.() ?? Promise.resolve();
+        if (signals > 1) void killed.finally(() => process.exit(1));
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
     try {
         console.log(`swarm core hub listening on http://127.0.0.1:${(server.address() as AddressInfo).port}`);
         await runWorker(ctx, { intervalMs: WORKER_INTERVAL_MS, signal: abort.signal });
@@ -122,11 +131,15 @@ export async function runCli(argv: string[], ctx: Ctx): Promise<string> {
 async function main(argv: string[]): Promise<void> {
     const serving = argv[0] === "serve";
     const scratchName = serving ? "scratch-hub" : `scratch-cli-${process.pid}`;
-    const { dataDir } = loadConfig(process.env);
+    const { dataDir, databaseUrl } = loadConfig(process.env);
     const scratch = path.join(dataDir, scratchName);
     // One hub serves a data directory. `serve` takes the lock before it removes anything in the directory.
     const lock = serving ? await takeHubLock(dataDir) : null;
+    // A forced exit (a second signal) does not run the `finally` below.
+    if (lock) process.once("exit", () => lock.releaseSync());
     try {
+        // The check containers of an earlier run of this hub that stopped with no clean-up.
+        if (serving) await removeHubChecks(hubIdOf(dataDir, databaseUrl));
         // A stop with no clean-up leaves a clone here, and a new clone cannot use that directory.
         await rm(scratch, { recursive: true, force: true });
         const ctx = await buildCtx(process.env, scratchName);

@@ -1,15 +1,17 @@
 // The command line of the hub, run as real processes on the schema of the test context.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { LocalProcessChecker } from "../src/check/localChecker";
-import { buildCtx } from "../src/config";
+import { buildCtx, hubIdOf } from "../src/config";
 import { git } from "../src/git/localRepo";
 import { hubEnv, killAll, startCli, stopCli } from "./helpers/cli";
 import { testCtx, type TestCtx } from "./helpers/ctx";
+import { submitPatch } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); });
@@ -90,6 +92,55 @@ it("serve listens on 127.0.0.1 only, and warns for the sandbox none (I6, W25, W2
     expect(await tryConnect("127.0.0.2", port!)).toBe("ECONNREFUSED");
     expect(await stopCli(hub)).toBe(0);
 }, 120000);
+
+it("serve removes the check containers of its own hub at the start, and not those of another hub (I5 b)", async () => {
+    const env = await hubEnv(t, { SWARM_CHECK_SANDBOX: "docker" });
+    // The hub id: a hash of the absolute data directory and the database URL (no secret in a label).
+    const hubId = createHash("sha256").update(`${path.resolve(env.SWARM_DATA_DIR)}\n${env.DATABASE_URL}`).digest("hex").slice(0, 16);
+    const tag = Math.floor(Math.random() * 1e9).toString(16);
+    const mine = `swarm-test-mine-${tag}`, other = `swarm-test-other-${tag}`;
+    const start = (name: string, hub: string) => spawnSync("docker", ["run", "-d", "--rm", "--network", "none", "--name", name,
+        "--label", "swarm-core.check=1", "--label", `swarm-core.hub=${hub}`, "node:24-slim", "sleep", "600"], { encoding: "utf8" });
+    const exists = (name: string) => spawnSync("docker", ["ps", "-aq", "--filter", `name=^${name}$`], { encoding: "utf8" }).stdout.trim() !== "";
+    try {
+        expect(start(mine, hubId).status).toBe(0);
+        expect(start(other, `other-${hubId}`).status).toBe(0);
+        const hub = startCli(["serve"], env);
+        expect(await hub.ready, hub.stderr()).not.toBeNull();
+        expect(exists(mine), "the container of this hub is removed").toBe(false);
+        expect(exists(other), "the container of another hub stays").toBe(true);
+        expect(hub.stderr()).not.toContain("WARNING");
+        expect(await stopCli(hub)).toBe(0);
+    } finally {
+        spawnSync("docker", ["rm", "-f", mine, other]);
+    }
+}, 120000);
+
+it("serve kills the running check container at SIGTERM, and the submission goes back to queued (I5 c)", async () => {
+    // The hub uses the patch store of the test context, so it finds the patch and the bundle.
+    const env = await hubEnv(t, { SWARM_CHECK_SANDBOX: "docker", SWARM_DATA_DIR: t.ctx.config.dataDir });
+    const hubId = hubIdOf(env.SWARM_DATA_DIR, env.DATABASE_URL);
+    await t.postFixtureUnits();
+    // mul never returns, so the check runs until its time limit (timeout_s = 120 in the fixture manifest).
+    const hang = async (dir: string) => { await writeFile(path.join(dir, "src/ops/mul.mjs"), "export default () => { for (;;) {} };\n"); };
+    const s = await submitPatch(t, t.ann, await t.f.makePatch(hang));
+    const ids = () => spawnSync("docker", ["ps", "-aq", "--filter", "label=swarm-core.check=1", "--filter", `label=swarm-core.hub=${hubId}`], { encoding: "utf8" })
+        .stdout.split("\n").filter((x) => x !== "");
+    const hub = startCli(["serve"], env);
+    try {
+        expect(await hub.ready, hub.stderr()).not.toBeNull();
+        const until = Date.now() + 60000;
+        while (ids().length === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+        expect(ids(), "the check container runs").toHaveLength(1);
+        // With no kill, the stop waits for the time limit of the check (120 s), and stopCli fails after 60 s.
+        expect(await stopCli(hub)).toBe(0);
+        expect(ids(), "no check container stays").toEqual([]);
+        const row = (await t.ctx.db.query("SELECT state, fault_count FROM submissions WHERE id = $1", [s.submission])).rows[0];
+        expect(row).toEqual({ state: "queued", fault_count: 0 });
+    } finally {
+        for (const id of ids()) spawnSync("docker", ["rm", "-f", id]);
+    }
+}, 180000);
 
 it("buildCtx gives the checker the sandbox of SWARM_CHECK_SANDBOX (I6, W28)", async () => {
     const env = await hubEnv(t);

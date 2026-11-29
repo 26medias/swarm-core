@@ -23,6 +23,14 @@ This limit is soft: between two measures a check can write more (one interval of
 check deletes while it keeps the file open is not seen either. A hard quota on the data directory and on the
 temporary directory of the hub is a decision of the deployment.
 
+Each check container has two labels: `swarm-core.check=1` and `swarm-core.hub=<hub id>`. The hub id is a
+hash of the absolute data directory and the database URL, so it is stable for one hub and holds no secret.
+At SIGINT or SIGTERM the hub kills its running check containers before it exits; a second signal kills them
+again and the hub exits at once. A check that the stop ends is not a verdict: its submission goes back to
+`queued`. When the hub dies with no clean-up (for example SIGKILL), its containers can stay. The next
+`serve` with the same data directory and database removes them at the start, after it takes the lock. It does
+not touch a container of another hub. A container has no time limit of its own: only the hub kills it.
+
 To run the checks with no sandbox, set `SWARM_CHECK_SANDBOX=none`. Use this only for tests on your own
 machine. The code of the project then runs as a process of the hub, with no isolation. The `serve` command
 writes a warning when this setting is on.

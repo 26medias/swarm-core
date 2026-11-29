@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { CheckerBackend } from "../src/check/checker";
+import { CheckerStopped } from "../src/check/localChecker";
 import { processNextSubmission, requeueStuck } from "../src/intake";
 import { rebuildProjections } from "../src/ledger";
 import { status } from "../src/submit";
@@ -182,3 +183,18 @@ it("does not wait for a submission that another session holds locked, and takes 
         holder.release();
     }
 }, 60000);
+
+it("puts the submission back in queued with no fault when the hub stops during the check (I5 c)", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const stopping: CheckerBackend = {
+        checkSubmission: async () => { throw new CheckerStopped(); },
+        checkCommit: async () => { throw new CheckerStopped(); },
+    };
+    expect(await processNextSubmission({ ...ctx, checker: stopping })).toEqual({ kind: "idle" });
+    const row = (await ctx.db.query("SELECT state, fault_count FROM submissions WHERE id = $1", [s.submission])).rows[0];
+    expect(row).toEqual({ state: "queued", fault_count: 0 });
+    const last = (await ctx.db.query("SELECT type, data FROM ledger WHERE subject = $1 ORDER BY seq DESC LIMIT 1", [s.submission])).rows[0];
+    expect(last).toEqual({ type: "submission.requeued", data: { cause: "restart" } });
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+});

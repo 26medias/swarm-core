@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { CheckerStopped } from "./check/localChecker";
 import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
@@ -114,6 +115,21 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
     try {
         result = await runCheck(ctx, claimed);
     } catch (error) {
+        if (error instanceof CheckerStopped) {
+            // The hub stops, and the check did not finish. This is not a fault of the submission: it goes back
+            // in `queued` with the cause `restart` (no change of `fault_count`), as after a stop of the hub.
+            await withTx(ctx.db, async (tx) => {
+                if (!(await stillChecking(tx, claimed))) return;
+                await record(
+                    tx,
+                    ctx.config.projectId,
+                    SYSTEM_ACTOR,
+                    { type: "submission.requeued", subject: claimed.id, data: { cause: "restart" } },
+                    ctx.clock(),
+                );
+            });
+            return { kind: "idle" };
+        }
         // An exception counts as a fault, so the fault rule ends the retries.
         process.stderr.write(
             `intake: the check of ${claimed.id} failed: ${error instanceof Error ? error.message : String(error)}\n`,

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { LocalProcessChecker, type SandboxMode } from "./check/localChecker";
 import type { Config, Ctx } from "./ctx";
@@ -51,6 +52,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: stri
 }
 
 /**
+ * The id of a hub: a hash of the absolute data directory and the database URL. It is stable for one hub, and it
+ * goes into the label `swarm-core.hub` of each check container. The hash keeps a password of the URL out of
+ * the label.
+ */
+export function hubIdOf(dataDir: string, databaseUrl: string): string {
+    return createHash("sha256").update(`${path.resolve(dataDir)}\n${databaseUrl}`).digest("hex").slice(0, 16);
+}
+
+/**
  * Makes the context of a process. The scratch clone of the repository is `<dataDir>/<scratchName>`:
  * two processes must never use one scratch directory at the same time.
  */
@@ -65,7 +75,7 @@ export async function buildCtx(env: NodeJS.ProcessEnv, scratchName: string): Pro
             clock: () => new Date(),
             repo,
             store: new PatchStore(path.join(config.dataDir, "patches"), config.maxPatchBytes),
-            checker: new LocalProcessChecker(repo, { sandbox }),
+            checker: new LocalProcessChecker(repo, { sandbox, hubId: hubIdOf(config.dataDir, databaseUrl) }),
         };
         ctx.config.projectId = (await loadManifestAt(ctx, await repo.headOfMain())).projectId;
         return ctx;

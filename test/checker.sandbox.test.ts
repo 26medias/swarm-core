@@ -4,7 +4,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { LocalProcessChecker } from "../src/check/localChecker";
+import { CheckerStopped, LocalProcessChecker, removeHubChecks } from "../src/check/localChecker";
 import type { VerdictRecord } from "../src/check/verdict";
 import type { CheckDefinition } from "../src/manifest";
 import { testCtx, type TestCtx } from "./helpers/ctx";
@@ -208,4 +208,51 @@ describe("the disk watchdog of a check (I4)", () => {
         expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
         expect(left).toEqual([]);
     }, 60000);
+});
+
+describe("the labels of a check container (I5)", () => {
+    const sh = (script: string, timeoutS: number): CheckDefinition => ({ id: "x", image: IMAGE, command: ["sh", "-c", script], timeoutS });
+    const idsWith = (hub: string): string[] =>
+        spawnSync("docker", ["ps", "-aq", "--filter", "label=swarm-core.check=1", "--filter", `label=swarm-core.hub=${hub}`], { encoding: "utf8" })
+            .stdout.split("\n").filter((x) => x !== "");
+    /** Waits until a container with the labels of the hub exists. */
+    const waitForContainer = async (hub: string): Promise<string[]> => {
+        const until = Date.now() + 60000;
+        while (Date.now() < until) {
+            const ids = idsWith(hub);
+            if (ids.length > 0) return ids;
+            await new Promise((r) => setTimeout(r, 200));
+        }
+        return [];
+    };
+    const newHub = () => `test-${Date.now().toString(16)}-${Math.floor(Math.random() * 1e9).toString(16)}`;
+
+    it("labels each check container with swarm-core.check=1 and the hub id, and removes only the containers of its hub", async () => {
+        const hub = newHub(), other = newHub();
+        const otherName = `swarm-test-other-hub-${other}`;
+        spawnSync("docker", ["run", "-d", "--rm", "--network", "none", "--name", otherName, "--label", "swarm-core.check=1",
+            "--label", `swarm-core.hub=${other}`, IMAGE, "sleep", "600"]);
+        try {
+            const running = new LocalProcessChecker(t.f.repo, { sandbox: "docker", hubId: hub }).checkCommit({ commit: t.f.head, check: sh("sleep 600", 600) });
+            expect(await waitForContainer(hub)).toHaveLength(1);
+            expect(await removeHubChecks(hub)).toBe(1);
+            await running;                                    // the run ends when its container goes
+            expect(idsWith(hub)).toEqual([]);
+            expect(idsWith(other), "the container of another hub stays").toHaveLength(1);
+        } finally {
+            spawnSync("docker", ["rm", "-f", otherName]);
+        }
+    }, 120000);
+
+    it("kills its running containers at stop, and the check gives CheckerStopped (I5 c)", async () => {
+        const hub = newHub();
+        const checker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", hubId: hub });
+        const running = checker.checkCommit({ commit: t.f.head, check: sh("sleep 600", 600) });
+        const outcome = running.then(() => "returned", (error) => (error instanceof CheckerStopped ? "stopped" : String(error)));
+        expect(await waitForContainer(hub)).toHaveLength(1);
+        await checker.stop();
+        expect(await outcome).toBe("stopped");
+        expect(idsWith(hub)).toEqual([]);
+        await expect(checker.checkCommit({ commit: t.f.head, check: sh("true", 20) })).rejects.toBeInstanceOf(CheckerStopped);
+    }, 120000);
 });

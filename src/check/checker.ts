@@ -13,4 +13,6 @@ export interface SubmissionCheckRequest {
 export interface CheckerBackend {
     checkSubmission(req: SubmissionCheckRequest): Promise<VerdictRecord>;
     checkCommit(req: { commit: string; check: CheckDefinition }): Promise<VerdictRecord>;
+    /** For a stop of the hub: ends the checks that run now. A checker with nothing to kill has no `stop`. */
+    stop?(): Promise<void>;
 }

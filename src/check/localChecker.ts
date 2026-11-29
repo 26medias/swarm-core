@@ -46,6 +46,48 @@ export const DEFAULT_DISK_LIMITS: DiskLimits = {
     intervalMs: 250,
 };
 
+/**
+ * The error of a check that the hub stopped (see `LocalProcessChecker.stop`). It is not a verdict: the intake
+ * puts the submission back in `queued`, and the lander leaves its submission for the next hub.
+ */
+export class CheckerStopped extends Error {
+    constructor() {
+        super("the hub stops: the check did not finish");
+        this.name = "CheckerStopped";
+    }
+}
+
+/** The labels of each check container. `removeHubChecks` finds the containers of one hub with them. */
+const CHECK_LABEL = "swarm-core.check=1";
+const hubLabel = (hubId: string) => `swarm-core.hub=${hubId}`;
+
+/**
+ * Removes each container (running or not) with the label `swarm-core.check=1` and the label of the hub id.
+ * A container of another hub stays. Returns how many it removed. An error of Docker gives 0.
+ */
+export async function removeHubChecks(hubId: string): Promise<number> {
+    let ids: string[];
+    try {
+        const { stdout } = await execFileP("docker", ["ps", "-aq", "--filter", `label=${CHECK_LABEL}`, "--filter", `label=${hubLabel(hubId)}`], {
+            timeout: DOCKER_CALL_MS,
+        });
+        ids = stdout.split("\n").filter((id) => id !== "");
+    } catch {
+        return 0; // no Docker on this machine, or Docker does not answer
+    }
+    if (ids.length > 0) await dockerQuiet(["rm", "-f", ...ids]);
+    return ids.length;
+}
+
+/** What `runInDocker` needs from its checker. */
+interface DockerRunner {
+    hubId: string;
+    disk: DiskLimits;
+    /** The names of the containers that run now. */
+    running: Set<string>;
+    stopping(): boolean;
+}
+
 interface RunResult {
     started: boolean;
     startError?: string;
@@ -232,13 +274,16 @@ async function runInDocker(
     work: string,
     out: string,
     nonce: string,
-    limits: DiskLimits,
+    runner: DockerRunner,
 ): Promise<RunResult> {
+    if (runner.stopping()) throw new CheckerStopped();
     const name = `swarm-check-${randomBytes(8).toString("hex")}`;
+    const limits = runner.disk;
     const uid = process.getuid?.() ?? 0;
     const gid = process.getgid?.() ?? 0;
     const args = [
         "run", "--rm", "--pull", "never", "--name", name,
+        "--label", CHECK_LABEL, "--label", hubLabel(runner.hubId),
         "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "256", "--memory", "1g", "--cpus", "2",
         "--read-only", "--tmpfs", "/tmp:rw,size=256m", "--user", `${uid}:${gid}`,
@@ -246,6 +291,7 @@ async function runInDocker(
         "-e", `SWARM_NONCE=${nonce}`, "-e", "SWARM_VERDICT_FILE=/verdict/verdict.json", "-e", "HOME=/tmp",
         check.image, ...check.command,
     ];
+    runner.running.add(name);
     try {
         const workBefore = await diskUse(work);
         const watch = watchDisk(work, out, workBefore, limits, () => dockerQuiet(["kill", name]));
@@ -258,6 +304,8 @@ async function runInDocker(
         } finally {
             diskLimit = await watch.stop();
         }
+        // The hub stopped the container: the result says nothing about the patch.
+        if (runner.stopping()) throw new CheckerStopped();
         if (diskLimit) return { ...run, diskLimit: true };
         if (run.started && !run.timedOut && run.exitCode !== null && DOCKER_START_FAILED.has(run.exitCode)) {
             return { ...run, started: false, startError: `docker run exited with code ${run.exitCode}: ${run.output}` };
@@ -265,6 +313,7 @@ async function runInDocker(
         return run;
     } finally {
         await dockerQuiet(["rm", "-f", name]);
+        runner.running.delete(name);
     }
 }
 
@@ -276,14 +325,34 @@ async function runInDocker(
 export class LocalProcessChecker implements CheckerBackend {
     /** Where the checks run. A test reads it to prove the wiring of the configuration. */
     readonly sandbox: SandboxMode;
-    private readonly disk: DiskLimits;
+    private readonly docker: DockerRunner;
+    private stopped = false;
 
+    /**
+     * `hubId` goes into the label `swarm-core.hub` of each container. The hub gives a stable id (see `hubIdOf`).
+     * With no `hubId`, the checker makes a random one, so it never matches the id of a real hub.
+     */
     constructor(
         private readonly repo: RepositoryBackend,
-        options: { sandbox?: SandboxMode; disk?: Partial<DiskLimits> } = {},
+        options: { sandbox?: SandboxMode; hubId?: string; disk?: Partial<DiskLimits> } = {},
     ) {
         this.sandbox = options.sandbox ?? "docker";
-        this.disk = { ...DEFAULT_DISK_LIMITS, ...options.disk };
+        this.docker = {
+            hubId: options.hubId ?? `checker-${randomBytes(8).toString("hex")}`,
+            disk: { ...DEFAULT_DISK_LIMITS, ...options.disk },
+            running: new Set(),
+            stopping: () => this.stopped,
+        };
+    }
+
+    /**
+     * For a stop of the hub: kills each container that runs now. Each check that runs now, and each later
+     * check, gives `CheckerStopped`. A second call kills the containers again.
+     */
+    async stop(): Promise<void> {
+        this.stopped = true;
+        const names = [...this.docker.running];
+        if (names.length > 0) await dockerQuiet(["rm", "-f", ...names]);
     }
 
     async checkSubmission(req: SubmissionCheckRequest): Promise<VerdictRecord> {
@@ -342,7 +411,7 @@ export class LocalProcessChecker implements CheckerBackend {
             await this.repo.materialize(req.commit, work);
             const run =
                 this.sandbox === "docker"
-                    ? await runInDocker(req.check, work, out, nonce, this.disk)
+                    ? await runInDocker(req.check, work, out, nonce, this.docker)
                     : await runCommand(
                         req.check.command,
                         work,
@@ -396,6 +465,7 @@ export class LocalProcessChecker implements CheckerBackend {
             }
             return done({ class: "ACCEPTED", tests: parsed.tests, logTail });
         } catch (error) {
+            if (error instanceof CheckerStopped) throw error;
             return done({ class: "FAULT", logTail: cleanLog(error instanceof Error ? error.message : String(error)) });
         } finally {
             await removeTree(root);
