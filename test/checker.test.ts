@@ -1,0 +1,137 @@
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import type { SubmissionCheckRequest } from "../src/check/checker";
+import { cleanLog } from "../src/check/verdict";
+import { writeMul, writeMulAsAdd } from "./helpers/edits";
+import { testCtx, type TestCtx } from "./helpers/ctx";
+
+let t: TestCtx;
+let bundle1: Buffer | null;
+beforeEach(async () => {
+    t = await testCtx();
+    await t.postFixtureUnits();
+    bundle1 = await t.bundle("U-calc-0001");
+});
+afterEach(async () => {
+    await t.drop();
+});
+
+const req = (patch: Buffer, over: Partial<SubmissionCheckRequest> = {}): SubmissionCheckRequest => ({
+    baseCommit: t.f.head,
+    patch,
+    bundle: bundle1,
+    unit: { id: "U-calc-0001", scopeWrite: ["src/ops/mul.mjs"] },
+    manifest: t.manifest,
+    check: t.manifest.checks.default,
+    ...over,
+});
+const writer = (body: string) => [
+    "node",
+    "-e",
+    `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify(${body}))`,
+];
+
+it("accepts a correct patch and reports each test", async () => {
+    const v = await t.ctx.checker.checkSubmission(req(await t.f.makePatch(writeMul)));
+    expect(v).toMatchObject({ class: "ACCEPTED", runner: "local-process", pathClass: "native" });
+    expect(v.tests).toEqual([
+        { id: "tests/base/add.test.mjs::add 2 3", outcome: "passed" },
+        { id: "tests/units/U-calc-0001/mul.test.mjs::mul 2 3", outcome: "passed" },
+    ]);
+});
+
+it("rejects a wrong patch with the expected and the actual value", async () => {
+    const v = await t.ctx.checker.checkSubmission(req(await t.f.makePatch(writeMulAsAdd)));
+    expect(v).toMatchObject({
+        class: "REJECTED",
+        reason: "test_failed",
+        failures: [{ name: "tests/units/U-calc-0001/mul.test.mjs::mul 2 3", expected: "6", actual: "5" }],
+    });
+});
+
+it("rejects a patch on a forbidden path before any project code runs", async () => {
+    const marker = join(tmpdir(), `ran-${randomUUID()}`);
+    const patch = await t.f.makePatch(async (dir) => {
+        await writeMul(dir);
+        await writeFile(
+            join(dir, "swarm/check.mjs"),
+            `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "x");`,
+        );
+    });
+    const v = await t.ctx.checker.checkSubmission(req(patch));
+    expect(v).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "forbidden_path" });
+    expect(existsSync(marker)).toBe(false);
+});
+
+it("rejects an empty patch and a patch that does not apply", async () => {
+    expect(await t.ctx.checker.checkSubmission(req(Buffer.from("")))).toMatchObject({
+        class: "REJECTED",
+        reason: "empty",
+    });
+    const bad = Buffer.from("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-nope\n+yes\n");
+    expect(await t.ctx.checker.checkSubmission(req(bad))).toMatchObject({
+        reason: "guard",
+        guardCode: "does_not_apply",
+    });
+});
+
+it("rejects when the check passes the time limit", async () => {
+    const slow = { id: "x", command: ["node", "-e", "setTimeout(() => {}, 60000)"], timeoutS: 1 };
+    expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: slow })).toMatchObject({
+        class: "REJECTED",
+        reason: "resource",
+    });
+});
+
+it.each([
+    ["no verdict file", ["node", "-e", "0"], "verdict_missing"],
+    [
+        "a file that is not the format",
+        writer(`{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed",extra:1}]}`),
+        "verdict_invalid",
+    ],
+    ["a wrong nonce", writer(`{schema:"swarm-verdict/1",nonce:"bad",tests:[{id:"t",outcome:"passed"}]}`), "verdict_nonce"],
+    ["zero tests", writer(`{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[]}`), "verdict_empty"],
+])("rejects a run with %s", async (_n, command, name) => {
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", command, timeoutS: 20 } });
+    expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name }] });
+});
+
+it("rejects a run where all tests pass but the exit code is not 0", async () => {
+    const command = [
+        "node",
+        "-e",
+        `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]})); process.exit(3)`,
+    ];
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: { id: "x", command, timeoutS: 20 } });
+    expect(v).toMatchObject({ class: "REJECTED", failures: [{ name: "exit_code" }] });
+});
+
+it("reports a fault when the command cannot start", async () => {
+    const v = await t.ctx.checker.checkCommit({
+        commit: t.f.head,
+        check: { id: "x", command: ["/no/such/binary"], timeoutS: 5 },
+    });
+    expect(v.class).toBe("FAULT");
+});
+
+it("gives the check an environment with no secret of the hub", async () => {
+    process.env.SWARM_SECRET = "hub-secret-value";
+    process.env.DATABASE_URL ??= "postgres://x";
+    const dump = {
+        id: "x",
+        timeoutS: 20,
+        command: ["node", "-e", "console.log(Object.keys(process.env).sort().join(','))"],
+    };
+    const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: dump });
+    expect(v.logTail.trim()).toBe("HOME,PATH,SWARM_NONCE,SWARM_VERDICT_FILE");
+});
+
+it("removes control characters from the log tail and limits its length", () => {
+    expect(cleanLog("a\u001b[31mb\u0000c\nd")).toBe("a[31mbc\nd");
+    expect(cleanLog("x".repeat(5000)).length).toBe(4000);
+});

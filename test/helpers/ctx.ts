@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { LocalProcessChecker } from "../../src/check/localChecker";
 import { createAccount } from "../../src/accounts";
 import type { Ctx } from "../../src/ctx";
 import type { Manifest } from "../../src/manifest";
@@ -79,6 +80,7 @@ export async function testCtx(): Promise<TestCtx> {
         clock: () => new Date(now),
         repo: f.repo,
         store: new PatchStore(path.join(dataDir, "patches"), 1048576),
+        checker: new LocalProcessChecker(f.repo),
     };
     const drop = async () => {
         try {

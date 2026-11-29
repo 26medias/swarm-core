@@ -1,0 +1,204 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { RepositoryBackend } from "../git/repository";
+import { staticGuard } from "../guard";
+import type { CheckDefinition } from "../manifest";
+import type { CheckerBackend, SubmissionCheckRequest } from "./checker";
+import { cleanLog, parseVerdictFile, type VerdictRecord } from "./verdict";
+
+const RUNNER = "local-process";
+/** The check keeps this many characters of output in memory. `cleanLog` then keeps the last 4000. */
+const MAX_OUTPUT_CHARS = 100000;
+/** A verdict file larger than this is not valid. 5000 tests with the longest fields are about 2 MB. */
+const MAX_VERDICT_BYTES = 4 * 1024 * 1024;
+/** Time to wait for the output pipes to close after the process ends. */
+const PIPE_GRACE_MS = 1000;
+
+interface RunResult {
+    started: boolean;
+    startError?: string;
+    timedOut: boolean;
+    exitCode: number | null;
+    output: string;
+}
+
+/**
+ * Run `command` with no shell, in its own process group. The environment has only the variables of `env`.
+ * The process group is killed at the time limit, and also when the process ends, so no child stays alive.
+ */
+function runCommand(command: string[], cwd: string, env: Record<string, string>, timeoutS: number): Promise<RunResult> {
+    return new Promise((resolve) => {
+        let output = "";
+        let timedOut = false;
+        let exitCode: number | null = null;
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        let grace: NodeJS.Timeout | undefined;
+        const [program, ...args] = command;
+        const child = spawn(program, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+        const killGroup = () => {
+            if (child.pid === undefined) return;
+            try {
+                process.kill(-child.pid, "SIGKILL");
+            } catch {
+                // The group has no process left.
+            }
+        };
+        const finish = (result: RunResult) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            clearTimeout(grace);
+            resolve(result);
+        };
+        const collect = (chunk: Buffer) => {
+            output += chunk.toString("utf8");
+            if (output.length > MAX_OUTPUT_CHARS) output = output.slice(output.length - MAX_OUTPUT_CHARS);
+        };
+        child.stdout.on("data", collect);
+        child.stderr.on("data", collect);
+        child.once("error", (error) => {
+            killGroup();
+            finish({ started: false, startError: error.message, timedOut: false, exitCode: null, output });
+        });
+        timer = setTimeout(() => {
+            timedOut = true;
+            killGroup();
+        }, timeoutS * 1000);
+        child.once("exit", (code) => {
+            exitCode = code;
+            killGroup();
+            grace = setTimeout(() => finish({ started: true, timedOut, exitCode, output }), PIPE_GRACE_MS);
+        });
+        child.once("close", () => finish({ started: true, timedOut, exitCode, output }));
+    });
+}
+
+/**
+ * Runs the check command as a child process of the hub, with no container. This is correct only for a private
+ * swarm: the code of the project can read the nonce and the path of the verdict file.
+ */
+export class LocalProcessChecker implements CheckerBackend {
+    constructor(private readonly repo: RepositoryBackend) {}
+
+    async checkSubmission(req: SubmissionCheckRequest): Promise<VerdictRecord> {
+        const started = Date.now();
+        const refused = (fields: Partial<VerdictRecord>): VerdictRecord => ({
+            class: "REJECTED",
+            failures: [],
+            tests: [],
+            logTail: "",
+            runner: RUNNER,
+            durationMs: Date.now() - started,
+            ...fields,
+        });
+        const fault = (message: string): VerdictRecord => ({
+            class: "FAULT",
+            failures: [],
+            tests: [],
+            logTail: cleanLog(message),
+            runner: RUNNER,
+            durationMs: Date.now() - started,
+        });
+        // The guard runs on the changed paths. No code of the project runs before the guard accepts them.
+        const built = await this.repo.buildCommit(req.baseCommit, [req.patch], "check");
+        if (!built.ok) return refused({ reason: "guard", guardCode: "does_not_apply" });
+        const changes = await this.repo.diffPaths(req.baseCommit, built.commit);
+        const guard = staticGuard(changes, req.unit, req.manifest);
+        if (!guard.ok) return refused({ reason: guard.reason, guardCode: guard.code });
+        let commit = built.commit;
+        if (req.bundle !== null) {
+            const withBundle = await this.repo.buildCommit(commit, [req.bundle], "bundle");
+            if (!withBundle.ok) return fault("the bundle of the unit does not apply to the patched commit");
+            commit = withBundle.commit;
+        }
+        const verdict = await this.checkCommit({ commit, check: req.check });
+        return { ...verdict, pathClass: guard.pathClass };
+    }
+
+    async checkCommit(req: { commit: string; check: CheckDefinition }): Promise<VerdictRecord> {
+        const started = Date.now();
+        const done = (fields: Partial<VerdictRecord> & Pick<VerdictRecord, "class">): VerdictRecord => ({
+            failures: [],
+            tests: [],
+            logTail: "",
+            runner: RUNNER,
+            durationMs: Date.now() - started,
+            ...fields,
+        });
+        const root = await mkdtemp(path.join(tmpdir(), "swarm-check-"));
+        try {
+            const work = path.join(root, "work");
+            const home = path.join(root, "home");
+            const out = path.join(root, "out");
+            const verdictFile = path.join(out, "verdict.json");
+            const nonce = randomBytes(16).toString("hex");
+            await Promise.all([mkdir(home), mkdir(out)]);
+            await this.repo.materialize(req.commit, work);
+            const run = await runCommand(
+                req.check.command,
+                work,
+                {
+                    PATH: process.env.PATH ?? "",
+                    HOME: home,
+                    SWARM_NONCE: nonce,
+                    SWARM_VERDICT_FILE: verdictFile,
+                },
+                req.check.timeoutS,
+            );
+            const logTail = cleanLog(run.output);
+            if (!run.started) return done({ class: "FAULT", logTail: cleanLog(run.startError ?? "the command did not start") });
+            if (run.timedOut) return done({ class: "REJECTED", reason: "resource", logTail });
+            const text = await readVerdict(verdictFile);
+            if (text === null) {
+                return done({ class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_missing" }], logTail });
+            }
+            const parsed = text === undefined ? ({ ok: false, why: "invalid" } as const) : parseVerdictFile(text, nonce);
+            if (!parsed.ok) {
+                return done({
+                    class: "REJECTED",
+                    reason: "test_failed",
+                    failures: [{ name: `verdict_${parsed.why}` }],
+                    logTail,
+                });
+            }
+            if (parsed.failures.length > 0) {
+                return done({ class: "REJECTED", reason: "test_failed", failures: parsed.failures, tests: parsed.tests, logTail });
+            }
+            if (run.exitCode !== 0) {
+                return done({
+                    class: "REJECTED",
+                    reason: "test_failed",
+                    failures: [{ name: "exit_code" }],
+                    tests: parsed.tests,
+                    logTail,
+                });
+            }
+            return done({ class: "ACCEPTED", tests: parsed.tests, logTail });
+        } catch (error) {
+            return done({ class: "FAULT", logTail: cleanLog(error instanceof Error ? error.message : String(error)) });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    }
+}
+
+/** The text of the verdict file; null when there is no file; undefined when the file is too large or not a file. */
+async function readVerdict(file: string): Promise<string | null | undefined> {
+    let info;
+    try {
+        info = await stat(file);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        return undefined;
+    }
+    if (!info.isFile() || info.size > MAX_VERDICT_BYTES) return undefined;
+    try {
+        return await readFile(file, "utf8");
+    } catch {
+        return undefined;
+    }
+}
