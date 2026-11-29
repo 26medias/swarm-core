@@ -1,5 +1,6 @@
 import type pg from "pg";
 import type { RepositoryBackend } from "./git/repository";
+import type { PatchStore } from "./patchStore";
 
 export interface Config {
     projectId: string;
@@ -15,6 +16,7 @@ export interface Ctx {
     config: Config;
     clock: () => Date;
     repo: RepositoryBackend;
+    store: PatchStore;
     hooks?: { beforeGrant?: () => Promise<void> };
 }
-// Task 5 adds store, Task 8 adds checker.
+// Task 8 adds checker.

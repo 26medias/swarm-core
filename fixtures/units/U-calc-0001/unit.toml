@@ -1,0 +1,13 @@
+id = "U-calc-0001"
+kind = "build"
+title = "Add the mul operation"
+statement = "The command `calc mul <a> <b>` prints the product of a and b."
+interface = "src/ops/mul.mjs has a default export (a, b) => number."
+area = "ops"
+scope_write = ["src/ops/mul.mjs"]
+check = "default"
+expect_on_base = "fail"
+level = "warmup"
+parallel = 1
+deps = []
+time_cap_s = 3600

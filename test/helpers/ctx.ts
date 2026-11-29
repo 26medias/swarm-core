@@ -1,14 +1,44 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createAccount } from "../../src/accounts";
 import type { Ctx } from "../../src/ctx";
+import type { Manifest } from "../../src/manifest";
+import { PatchStore } from "../../src/patchStore";
+import { loadManifestAt, parseUnitToml, postUnit, type UnitSpec } from "../../src/units";
 import { testDb } from "./db";
 import { makeFixtureRepo, type FixtureRepo } from "./repo";
 
+const UNITS = fileURLToPath(new URL("../../fixtures/units", import.meta.url));
 const START = new Date("2026-01-01T00:00:00.000Z");
+
+export interface TestAccount {
+    id: string;
+    handle: string;
+    token: string;
+}
 
 export interface TestCtx {
     ctx: Ctx;
+    /** `owner` has the role owner. The other three are contributors. */
+    owner: TestAccount;
+    ann: TestAccount;
+    bob: TestAccount;
+    cat: TestAccount;
+    /** The units of `fixtures/units`: unit 1 adds mul, unit 2 adds sub, unit 3 tidies `src/ops/`. */
+    unit1: UnitSpec;
+    unit2: UnitSpec;
+    unit3: UnitSpec;
+    /** The bundle files of unit 1 and unit 2. */
+    mulTest: Buffer;
+    subTest: Buffer;
+    /** The manifest at `f.head`. */
+    manifest: Manifest;
+    /** Posts units 1, 2, and 3 with their bundles, as `owner`. */
+    postFixtureUnits(): Promise<void>;
+    /** The stored bundle patch of a posted unit, or null when it has no bundle. */
+    bundle(unitId: string): Promise<Buffer | null>;
     /** The fixture repository. */
     f: FixtureRepo;
     /** Moves the clock of the test forward. The clock moves only when a test calls this. */
@@ -48,9 +78,29 @@ export async function testCtx(): Promise<TestCtx> {
         },
         clock: () => new Date(now),
         repo: f.repo,
+        store: new PatchStore(path.join(dataDir, "patches"), 1048576),
     };
+    const drop = async () => {
+        try {
+            await db.drop();
+        } finally {
+            try {
+                await rm(dataDir, { recursive: true, force: true });
+            } finally {
+                await f.cleanup();
+            }
+        }
+    };
+    let extras;
+    try {
+        extras = await seed(ctx);
+    } catch (error) {
+        await drop();
+        throw error;
+    }
     return {
         ctx,
+        ...extras,
         f,
         advance(seconds) {
             now += seconds * 1000;
@@ -58,16 +108,41 @@ export async function testCtx(): Promise<TestCtx> {
         iso(secondsFromStart) {
             return new Date(START.getTime() + secondsFromStart * 1000).toISOString();
         },
-        async drop() {
-            try {
-                await db.drop();
-            } finally {
-                try {
-                    await rm(dataDir, { recursive: true, force: true });
-                } finally {
-                    await f.cleanup();
-                }
-            }
+        drop,
+    };
+}
+
+/** Makes the accounts, the unit specs, and the bundle files of the fixture. */
+async function seed(ctx: Ctx) {
+    const owner = { handle: "owner", ...(await createAccount(ctx, { handle: "owner", role: "owner" })) };
+    const ann = { handle: "ann", ...(await createAccount(ctx, { handle: "ann", role: "contributor" })) };
+    const bob = { handle: "bob", ...(await createAccount(ctx, { handle: "bob", role: "contributor" })) };
+    const cat = { handle: "cat", ...(await createAccount(ctx, { handle: "cat", role: "contributor" })) };
+    const unit = async (n: number) =>
+        parseUnitToml(await readFile(path.join(UNITS, `U-calc-000${n}`, "unit.toml"), "utf8"));
+    const [unit1, unit2, unit3] = [await unit(1), await unit(2), await unit(3)];
+    const mulTest = await readFile(path.join(UNITS, "U-calc-0001", "bundle", "mul.test.mjs"));
+    const subTest = await readFile(path.join(UNITS, "U-calc-0002", "bundle", "sub.test.mjs"));
+    const manifest = await loadManifestAt(ctx, await ctx.repo.headOfMain());
+    return {
+        owner,
+        ann,
+        bob,
+        cat,
+        unit1,
+        unit2,
+        unit3,
+        mulTest,
+        subTest,
+        manifest,
+        async postFixtureUnits() {
+            await postUnit(ctx, owner.id, unit1, [{ name: "mul.test.mjs", content: mulTest }]);
+            await postUnit(ctx, owner.id, unit2, [{ name: "sub.test.mjs", content: subTest }]);
+            await postUnit(ctx, owner.id, unit3, []);
+        },
+        async bundle(unitId: string) {
+            const row = (await ctx.db.query("SELECT bundle_sha256 FROM units WHERE id = $1", [unitId])).rows[0];
+            return row?.bundle_sha256 ? ctx.store.get(row.bundle_sha256) : null;
         },
     };
 }

@@ -1,0 +1,13 @@
+id = "U-calc-0003"
+kind = "build"
+title = "Tidy the ops directory"
+statement = "Tidy the files in src/ops/. The behavior of each command stays the same."
+interface = "Each file in src/ops/ keeps its default export."
+area = "ops"
+scope_write = ["src/ops/"]
+check = "default"
+expect_on_base = "pass"
+level = "warmup"
+parallel = 1
+deps = []
+time_cap_s = 3600

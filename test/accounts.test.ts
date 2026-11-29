@@ -10,16 +10,16 @@ afterEach(async () => { await t.drop(); });
 
 it("creates an account and authenticates its token", async () => {
     const { ctx } = t;
-    const { id, token } = await createAccount(ctx, { handle: "ann", role: "contributor" });
+    const { id, token } = await createAccount(ctx, { handle: "eve", role: "contributor" });
     expect(id).toMatch(/^A-/);
     expect(token).toMatch(/^[0-9a-f]{64}$/);
-    expect((await authenticate(ctx, token))?.handle).toBe("ann");
+    expect((await authenticate(ctx, token))?.handle).toBe("eve");
     expect(await authenticate(ctx, "0".repeat(64))).toBeNull();
 });
 
 it("keeps the token and its hash out of the ledger", async () => {
     const { ctx } = t;
-    const { token } = await createAccount(ctx, { handle: "bob", role: "contributor" });
+    const { token } = await createAccount(ctx, { handle: "fay", role: "contributor" });
     const sha = createHash("sha256").update(token).digest("hex");
     const dump = JSON.stringify(await readEvents(ctx.db));
     expect(dump).not.toContain(token);
@@ -29,8 +29,8 @@ it("keeps the token and its hash out of the ledger", async () => {
 it("refuses a bad handle and a second account with the same handle, with a domain error", async () => {
     const { ctx } = t;
     await expect(createAccount(ctx, { handle: "Ann Smith", role: "contributor" })).rejects.toMatchObject({ code: "handle" });
-    await createAccount(ctx, { handle: "cat", role: "contributor" });
-    await expect(createAccount(ctx, { handle: "cat", role: "contributor" })).rejects.toMatchObject({ code: "exists" });
+    await createAccount(ctx, { handle: "gus", role: "contributor" });
+    await expect(createAccount(ctx, { handle: "gus", role: "contributor" })).rejects.toMatchObject({ code: "exists" });
 });
 
 it("rebuilds the accounts projection from the ledger and keeps the credentials", async () => {
