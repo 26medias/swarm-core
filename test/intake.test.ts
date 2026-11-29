@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { CheckerBackend } from "../src/check/checker";
 import { processNextSubmission, requeueStuck } from "../src/intake";
@@ -7,6 +9,7 @@ import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
 import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
+import { withPrivateTmp } from "./helpers/tmp";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
@@ -79,4 +82,33 @@ it("keeps the log tail out of the ledger and gives it to the author", async () =
     expect(await tail()).toBe(`before ${marker} after`);
     await rebuildProjections(ctx.db);
     expect(await tail()).toBe(`before ${marker} after`);
+});
+
+const faultCount = async (id: string): Promise<number> =>
+    (await t.ctx.db.query("SELECT fault_count FROM submissions WHERE id = $1", [id])).rows[0].fault_count;
+
+it("records a verdict for a patch whose code makes a directory with mode 000", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/mul.mjs"),
+            `import fs from "node:fs"; try { fs.mkdirSync("d"); fs.writeFileSync("d/f", "x"); fs.chmodSync("d", 0); } catch {}\nexport default (a, b) => a * b;\n`);
+    }));
+    const { result } = await withPrivateTmp(() => processNextSubmission(ctx));
+    expect(result).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+    expect(await submissionState(t, s.submission)).toBe("accepted");
+});
+
+it("counts an exception of the checker as a fault", async () => {
+    const { ctx, f, ann } = t;
+    const throwing: CheckerBackend = {
+        checkSubmission: async () => { throw new Error("git broke"); },
+        checkCommit: async () => FAULT,
+    };
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "fault", submission: s.submission });
+    expect(await submissionState(t, s.submission)).toBe("queued");
+    expect(await faultCount(s.submission)).toBe(1);
+    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "idle" });
+    expect(await faultCount(s.submission)).toBe(2);
 });

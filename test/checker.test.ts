@@ -8,6 +8,7 @@ import type { SubmissionCheckRequest } from "../src/check/checker";
 import { cleanLog } from "../src/check/verdict";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
 import { testCtx, type TestCtx } from "./helpers/ctx";
+import { withPrivateTmp } from "./helpers/tmp";
 
 let t: TestCtx;
 let bundle1: Buffer | null;
@@ -135,4 +136,21 @@ it("gives the check an environment with no secret of the hub", async () => {
 it("removes control characters from the log tail and limits its length", () => {
     expect(cleanLog("a\u001b[31mb\u0000c\nd")).toBe("a[31mbc\nd");
     expect(cleanLog("x".repeat(5000)).length).toBe(4000);
+});
+
+const passedVerdict = `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]}));`;
+
+it("removes its temporary directories after a check", async () => {
+    const check = { id: "x", image: "node:24-slim", command: ["node", "-e", passedVerdict], timeoutS: 20 };
+    const { result, left } = await withPrivateTmp(() => t.ctx.checker.checkCommit({ commit: t.f.head, check }));
+    expect(result.class).toBe("ACCEPTED");
+    expect(left).toEqual([]);
+});
+
+it("returns the verdict and removes its directories when the check makes a directory with mode 000", async () => {
+    const script = `const fs = require("fs"); fs.mkdirSync("d"); fs.writeFileSync("d/f", "x"); fs.chmodSync("d", 0); ${passedVerdict}`;
+    const check = { id: "x", image: "node:24-slim", command: ["node", "-e", script], timeoutS: 20 };
+    const { result, left } = await withPrivateTmp(() => t.ctx.checker.checkCommit({ commit: t.f.head, check }));
+    expect(result.class).toBe("ACCEPTED");
+    expect(left).toEqual([]);
 });

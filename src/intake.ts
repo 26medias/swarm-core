@@ -59,6 +59,16 @@ async function claimNext(ctx: Ctx): Promise<Claimed | null> {
     });
 }
 
+/** A `FAULT` for an exception of the check: the machine failed, not the patch. */
+const exceptionFault = (): VerdictRecord => ({
+    class: "FAULT",
+    failures: [],
+    tests: [],
+    logTail: "",
+    runner: "intake",
+    durationMs: 0,
+});
+
 /** Runs the check of a claimed submission. It holds no transaction. */
 async function runCheck(ctx: Ctx, claimed: Claimed): Promise<VerdictRecord> {
     const unit = (await ctx.db.query("SELECT scope_write, check_id, bundle_sha256 FROM units WHERE id = $1", [claimed.unit]))
@@ -94,7 +104,16 @@ async function stillChecking(tx: pg.PoolClient, id: string): Promise<boolean> {
 export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
     const claimed = await claimNext(ctx);
     if (!claimed) return { kind: "idle" };
-    const result = await runCheck(ctx, claimed);
+    let result: VerdictRecord;
+    try {
+        result = await runCheck(ctx, claimed);
+    } catch (error) {
+        // An exception counts as a fault, so the fault rule ends the retries.
+        process.stderr.write(
+            `intake: the check of ${claimed.id} failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        result = exceptionFault();
+    }
 
     if (result.class === "FAULT") {
         const requeued = await withTx(ctx.db, async (tx) => {

@@ -258,8 +258,26 @@ export class LocalProcessChecker implements CheckerBackend {
         } catch (error) {
             return done({ class: "FAULT", logTail: cleanLog(error instanceof Error ? error.message : String(error)) });
         } finally {
-            await rm(root, { recursive: true, force: true });
+            await removeTree(root);
         }
+    }
+}
+
+/**
+ * Removes the temporary directory of a check. The project code can remove the rights on a directory, so the
+ * hub first gives the owner all rights again. An error of the removal goes to standard error, and the verdict
+ * is not lost.
+ */
+async function removeTree(root: string): Promise<void> {
+    try {
+        await execFileP("chmod", ["-R", "u+rwx", root]);
+    } catch {
+        // The removal below reports what stays.
+    }
+    try {
+        await rm(root, { recursive: true, force: true });
+    } catch (error) {
+        process.stderr.write(`checker: cannot remove ${root}: ${error instanceof Error ? error.message : String(error)}\n`);
     }
 }
 
