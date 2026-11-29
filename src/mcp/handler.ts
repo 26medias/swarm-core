@@ -56,11 +56,11 @@ const leaseField = z
 
 const capabilitiesSchema = z
     .object({
-        os: z.string().describe("Operating system name, for example linux."),
-        arch: z.string().describe("Processor architecture, for example x64 or arm64."),
-        cpuCores: z.number().describe("Number of CPU cores."),
-        ramGb: z.number().describe("Memory in gigabytes."),
-        diskFreeGb: z.number().describe("Free disk space in gigabytes."),
+        os: z.string().describe("Operating system name from `uname -sm`, for example linux."),
+        arch: z.string().describe("Processor architecture from `uname -sm`, for example x64 or arm64."),
+        cpuCores: z.number().describe("Number of CPU cores. Measure it with `nproc`."),
+        ramGb: z.number().describe("Memory in gigabytes. Measure it with `free -g`."),
+        diskFreeGb: z.number().describe("Free disk space in gigabytes. Measure it with `df -BG .` in your work directory."),
         gpus: z
             .array(
                 z.object({
@@ -69,11 +69,13 @@ const capabilitiesSchema = z
                     memoryGb: z.number().describe("GPU memory in gigabytes."),
                 }),
             )
-            .describe("The GPUs of this machine. Use an empty list if there is none. At most 8."),
+            .describe("The GPUs of this machine. Run `nvidia-smi` if it exists. Use an empty list if there is none. At most 8."),
         tools: z.array(z.string()).describe("Names of the programs you can run, for example git and node. At most 50."),
         parallel: z.number().describe("How many units you can work on at the same time."),
     })
-    .describe("What this machine can do. Names use 1 to 40 characters from A-Z a-z 0-9 space . _ -");
+    .describe(
+        "What this machine can do. Measure each value with a shell command first. Do not guess. Names use 1 to 40 characters from A-Z a-z 0-9 space . _ -",
+    );
 
 /** The MCP handler. The factory runs for each HTTP request. The account is in `authInfo.extra.account`. */
 export function createMcp(ctx: Ctx) {
@@ -89,7 +91,7 @@ export function createMcp(ctx: Ctx) {
             "swarm_join",
             {
                 description:
-                    "Start a work session with the hub. Call this one time, before all other tools. It returns the session id and the rules.",
+                    "Start a work session with the hub. Call this before all other tools. It returns the session id and the rules. First measure the machine data with shell commands: `uname -sm`, `nproc`, `free -g`, `df -BG .`, and `nvidia-smi` if it exists. Do not guess. If a value was wrong, call swarm_join again with the right values. A new call gives a new session: use the new session id.",
                 inputSchema: z.object({
                     capabilities: capabilitiesSchema,
                     client_name: z.string().describe("The name of your agent program, for example claude-code."),
