@@ -134,6 +134,7 @@ function toVerdict(row: Record<string, any>): VerdictRecord {
         logTail: row.v_log_tail,
         runner: row.v_runner,
         durationMs: row.v_duration_ms,
+        ...(row.v_path_class ? { pathClass: row.v_path_class } : {}),
     };
 }
 
@@ -154,7 +155,8 @@ export async function status(
             `SELECT s.id, s.unit, s.state,
                     v.class AS v_class, v.reason AS v_reason, v.guard_code AS v_guard_code,
                     v.failures AS v_failures, v.tests AS v_tests, v.log_tail AS v_log_tail,
-                    v.runner AS v_runner, v.duration_ms AS v_duration_ms
+                    v.runner AS v_runner, v.duration_ms AS v_duration_ms,
+                    v.path_class AS v_path_class
              FROM submissions s
              LEFT JOIN LATERAL (
                  SELECT * FROM verdicts WHERE submission = s.id ORDER BY created_seq DESC LIMIT 1

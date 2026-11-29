@@ -1,0 +1,63 @@
+import { afterEach, beforeEach, expect, it } from "vitest";
+import type { CheckerBackend } from "../src/check/checker";
+import { processNextSubmission, requeueStuck } from "../src/intake";
+import { rebuildProjections } from "../src/ledger";
+import { status } from "../src/submit";
+import { testCtx, type TestCtx } from "./helpers/ctx";
+import { writeMul, writeMulAsAdd } from "./helpers/edits";
+import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
+
+let t: TestCtx;
+beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
+afterEach(async () => { await t.drop(); });
+
+it("checks a queued submission, records the verdict, and tells the author one time", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+    const st = await status(ctx, ann.id, s.session, {});
+    expect(st.submissions[0]).toMatchObject({ id: s.submission, state: "accepted", verdict: { class: "ACCEPTED" } });
+    expect(st.inbox).toEqual([{ kind: "verdict", data: expect.objectContaining({ submission: s.submission, class: "ACCEPTED" }) }]);
+    expect((await status(ctx, ann.id, s.session, {})).inbox).toEqual([]);
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "idle" });
+});
+
+it("does not make a second inbox row when the projections are rebuilt", async () => {
+    const { ctx, f, ann } = t;
+    await submitPatch(t, ann, await f.makePatch(writeMul));
+    await processNextSubmission(ctx);
+    await rebuildProjections(ctx.db);
+    expect((await ctx.db.query("SELECT count(*) AS n FROM inbox")).rows[0].n).toBe(1);
+});
+
+it("frees the unit after a rejection and records a typed dead entry", async () => {
+    const { ctx, f, ann, bob } = t;
+    await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", verdict: "REJECTED" });
+    expect(await unitStatus(t, "U-calc-0001")).toBe("ready");
+    expect((await takeUnit(t, bob)).unit.dead).toEqual([{ reason: "rejected" }]);
+});
+
+it("puts a submission back in the queue when the hub stopped during its check", async () => {
+    const { ctx, f, ann, advance } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    await markChecking(t, s.submission);
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "idle" });
+    advance(600);
+    expect(await requeueStuck(ctx, 600)).toBe(0);
+    advance(1);
+    expect(await requeueStuck(ctx, 600)).toBe(1);
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission });
+});
+
+it("puts a submission back after a fault, 2 times at most", async () => {
+    const { ctx, f, ann } = t;
+    const faulty: CheckerBackend = { checkSubmission: async () => FAULT, checkCommit: async () => FAULT };
+    const c2 = { ...ctx, checker: faulty };
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission(c2)).toEqual({ kind: "idle" });
+    expect(await submissionState(t, s.submission)).toBe("queued");
+    expect(await unitStatus(t, "U-calc-0001")).toBe("held");
+});

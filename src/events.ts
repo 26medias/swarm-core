@@ -1,4 +1,5 @@
 import type pg from "pg";
+import type { VerdictRecord } from "./check/verdict";
 import type { Capabilities, ReleaseReason } from "./desk";
 
 /** One member for each kind of event. Each later task adds its members here. */
@@ -60,7 +61,14 @@ export type LedgerEvent =
             localCheck: "passed" | "failed" | "not_run";
         };
     }
-    | { type: "lease.submitted"; subject: string; data: { submission: string } };
+    | { type: "lease.submitted"; subject: string; data: { submission: string } }
+    | { type: "submission.checking"; subject: string; data: Record<string, never> }
+    | {
+        type: "verdict.recorded";
+        subject: string;
+        data: Omit<VerdictRecord, "class"> & { class: "ACCEPTED" | "REJECTED" };
+    }
+    | { type: "submission.requeued"; subject: string; data: { cause: "fault" | "restart" } };
 
 export interface StoredEvent {
     seq: number;
@@ -181,6 +189,63 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
         case "lease.submitted": {
             // The unit stays `held`: nothing changes in `units`.
             await tx.query("UPDATE leases SET state = 'submitted' WHERE id = $1 AND state = 'active'", [event.subject]);
+            break;
+        }
+        case "submission.checking": {
+            await tx.query("UPDATE submissions SET state = 'checking', state_since = $2 WHERE id = $1", [
+                event.subject,
+                event.time,
+            ]);
+            break;
+        }
+        case "verdict.recorded": {
+            const data = event.data as Extract<LedgerEvent, { type: "verdict.recorded" }>["data"];
+            await tx.query(
+                `INSERT INTO verdicts (submission, class, reason, guard_code, failures, tests, log_tail, runner,
+                                       duration_ms, path_class, created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                [
+                    event.subject,
+                    data.class,
+                    data.reason ?? null,
+                    data.guardCode ?? null,
+                    JSON.stringify(data.failures),
+                    JSON.stringify(data.tests),
+                    data.logTail,
+                    data.runner,
+                    data.durationMs,
+                    data.pathClass ?? null,
+                    event.seq,
+                ],
+            );
+            const updated = await tx.query(
+                "UPDATE submissions SET state = $2, state_since = $3 WHERE id = $1 RETURNING unit",
+                [event.subject, data.class === "ACCEPTED" ? "accepted" : "rejected", event.time],
+            );
+            if (data.class === "REJECTED" && updated.rowCount) {
+                // The unit stays `held` while it has an active lease or another live submission.
+                await tx.query(
+                    `UPDATE units
+                     SET dead = dead || $2::jsonb,
+                         status = CASE WHEN status = 'held'
+                                        AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                                        AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
+                                                        AND state IN ('queued', 'checking', 'accepted', 'landing'))
+                                       THEN 'ready' ELSE status END
+                     WHERE id = $1`,
+                    [updated.rows[0].unit, JSON.stringify([{ reason: "rejected" }])],
+                );
+            }
+            break;
+        }
+        case "submission.requeued": {
+            const data = event.data as Extract<LedgerEvent, { type: "submission.requeued" }>["data"];
+            await tx.query(
+                `UPDATE submissions
+                 SET state = 'queued', state_since = $2, fault_count = fault_count + $3
+                 WHERE id = $1`,
+                [event.subject, event.time, data.cause === "fault" ? 1 : 0],
+            );
             break;
         }
     }

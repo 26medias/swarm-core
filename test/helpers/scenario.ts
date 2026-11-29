@@ -1,4 +1,8 @@
 import { join, next, type Capabilities, type LeaseView, type UnitView, type WorkTree } from "../../src/desk";
+import type { VerdictRecord } from "../../src/check/verdict";
+import { withTx } from "../../src/db";
+import { processNextSubmission } from "../../src/intake";
+import { record } from "../../src/ledger";
 import { storePatchForLease, submit } from "../../src/submit";
 import type { TestAccount, TestCtx } from "./ctx";
 
@@ -51,4 +55,35 @@ export async function submitPatch(
         localCheck: "passed",
     });
     return { submission: s.submission, session: n.session, lease: n.lease };
+}
+
+/** A result of the checker with class `FAULT`. */
+export const FAULT: VerdictRecord = {
+    class: "FAULT",
+    failures: [],
+    tests: [],
+    logTail: "",
+    runner: "test",
+    durationMs: 0,
+};
+
+/** Records `submission.checking` only, as the hub does before a check. A test uses it to simulate a stop in the check. */
+export async function markChecking(t: TestCtx, submission: string): Promise<void> {
+    await withTx(t.ctx.db, async (tx) => {
+        await record(tx, t.ctx.config.projectId, "system", { type: "submission.checking", subject: submission, data: {} }, t.ctx.clock());
+    });
+}
+
+/** `submitPatch` with the patch of `edit`, then `processNextSubmission`. Throws unless the verdict is `ACCEPTED`. Returns the submission id. */
+export async function acceptedSubmission(
+    t: TestCtx,
+    account: TestAccount,
+    edit: (dir: string) => Promise<void>,
+): Promise<string> {
+    const s = await submitPatch(t, account, await t.f.makePatch(edit));
+    const result = await processNextSubmission(t.ctx);
+    if (result.kind !== "checked" || result.verdict !== "ACCEPTED" || result.submission !== s.submission) {
+        throw new Error(`expected ACCEPTED for ${s.submission}, got ${JSON.stringify(result)}`);
+    }
+    return s.submission;
 }
