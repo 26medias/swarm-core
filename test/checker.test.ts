@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SubmissionCheckRequest } from "../src/check/checker";
 import { cleanLog } from "../src/check/verdict";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
@@ -179,4 +179,46 @@ it("keeps the end of a long log", () => {
     const tail = cleanLog("a".repeat(4500) + "END");
     expect(tail).toHaveLength(4000);
     expect(tail.endsWith("END")).toBe(true);
+});
+
+describe("the read of the verdict file (m1)", () => {
+    const sh = (script: string) => ({ id: "x", image: "node:24-slim", command: ["sh", "-c", script], timeoutS: 20 });
+    /** The verdict of the check. It fails when the read of the verdict blocks for 15 s. */
+    const verdictOf = async (script: string) => {
+        let timer: NodeJS.Timeout | undefined;
+        const blocked = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("the read of the verdict blocks")), 15000); });
+        try {
+            return await Promise.race([t.ctx.checker.checkCommit({ commit: t.f.head, check: sh(script) }), blocked]);
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+    const missing = { class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_missing" }] };
+
+    it("does not follow a symbolic link to an existing host file", async () => {
+        const hostFile = join(await mkdtemp(join(tmpdir(), "m1-host-")), "exists.json");
+        await writeFile(hostFile, "not json");
+        try {
+            expect(await verdictOf(`ln -s '${hostFile}' "$SWARM_VERDICT_FILE"`)).toMatchObject(missing);
+        } finally {
+            await rm(dirname(hostFile), { recursive: true, force: true });
+        }
+    });
+
+    it("does not follow a symbolic link to a missing path", async () => {
+        expect(await verdictOf(`ln -s /nonexistent/swarm-m1-missing "$SWARM_VERDICT_FILE"`)).toMatchObject(missing);
+    });
+
+    it("does not block on a FIFO", async () => {
+        expect(await verdictOf(`mkfifo "$SWARM_VERDICT_FILE"`)).toMatchObject(missing);
+    }, 30000);
+
+    it("does not read a directory or a link to a device", async () => {
+        expect(await verdictOf(`mkdir "$SWARM_VERDICT_FILE"`)).toMatchObject(missing);
+        expect(await verdictOf(`ln -s /dev/zero "$SWARM_VERDICT_FILE"`)).toMatchObject(missing);
+    }, 30000);
+
+    it("still refuses a regular verdict file that is larger than the limit", async () => {
+        expect(await verdictOf(`head -c 4194305 /dev/zero > "$SWARM_VERDICT_FILE"`)).toMatchObject({ failures: [{ name: "verdict_invalid" }] });
+    });
 });

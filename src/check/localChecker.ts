@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -291,19 +292,32 @@ async function removeTree(root: string): Promise<void> {
     }
 }
 
-/** The text of the verdict file; null when there is no file; undefined when the file is too large or not a file. */
+/**
+ * The text of the verdict file. Null when there is no regular file: no file, a symbolic link (the open does not
+ * follow it), a FIFO, a directory, or a device. Undefined when the regular file is larger than the limit or the
+ * read fails. The open does not block on a FIFO, and the read takes at most the limit plus one byte.
+ */
 async function readVerdict(file: string): Promise<string | null | undefined> {
-    let info;
+    let handle;
     try {
-        info = await stat(file);
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        return undefined;
+        handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch {
+        return null; // ENOENT, ELOOP (a symbolic link), or another error of the open: no verdict file
     }
-    if (!info.isFile() || info.size > MAX_VERDICT_BYTES) return undefined;
     try {
-        return await readFile(file, "utf8");
+        if (!(await handle.stat()).isFile()) return null;
+        const buffer = Buffer.alloc(MAX_VERDICT_BYTES + 1);
+        let size = 0;
+        while (size < buffer.length) {
+            const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
+            if (bytesRead === 0) break;
+            size += bytesRead;
+        }
+        if (size > MAX_VERDICT_BYTES) return undefined;
+        return buffer.subarray(0, size).toString("utf8");
     } catch {
         return undefined;
+    } finally {
+        await handle.close();
     }
 }
