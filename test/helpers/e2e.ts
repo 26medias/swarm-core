@@ -59,15 +59,18 @@ async function bash(line: string, cwd: string, allowFailure = false): Promise<st
 /**
  * Does the steps of a `swarm_next` reply as an agent does, with the exact text of lines 1, 2, 4, 6, and 7.
  * `edit` plays step 5. A failed local check (line 6) is not an error: the agent still has the verdict file.
+ * The agent works in `<dir>/<unit id>`. `dir` is a new temporary directory, or the `parent` that the caller
+ * gives: an agent that takes a second unit keeps its parent directory.
  */
 export async function followSteps(
-    n: { lease: unknown; workTree: { steps: string[] } },
+    n: { unit: { id: string }; lease: unknown; workTree: { steps: string[] } },
     edit: (workDir: string) => Promise<void>,
+    parent?: string,
 ): Promise<{ dir: string; head: string; localVerdict: any; patchSha256: string }> {
     const steps = n.workTree.steps;
-    const dir = await mkdtemp(path.join(tmpdir(), "swarm-e2e-"));
+    const dir = parent ?? (await mkdtemp(path.join(tmpdir(), "swarm-e2e-")));
     workDirs.add(dir);
-    const work = path.join(dir, "work");
+    const work = path.join(dir, n.unit.id);
     try {
         await bash(steps[0], dir);
         await bash(steps[1], work);
@@ -82,7 +85,7 @@ export async function followSteps(
         const upload = JSON.parse(await bash(steps[6], work));
         return { dir, head, localVerdict, patchSha256: upload.patch_sha256 };
     } catch (error) {
-        await rm(dir, { recursive: true, force: true });
+        await rm(parent === undefined ? dir : work, { recursive: true, force: true });
         throw error;
     }
 }

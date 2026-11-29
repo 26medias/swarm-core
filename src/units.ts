@@ -8,7 +8,7 @@ import { parseManifest, type Manifest } from "./manifest";
 import { normalizePrefix, scopesOverlap } from "./scope";
 
 const PG_UNIQUE_VIOLATION = "23505";
-const UNIT_ID = /^U-[a-z0-9]+-\d{4}$/;
+export const UNIT_ID = /^U-[a-z0-9]+-\d{4}$/;
 const BUNDLE_FILE = /^[A-Za-z0-9._-]{1,100}$/;
 const PRICE = { warmup: 10, solid: 30, hard: 100, open: 300 } as const;
 

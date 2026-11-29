@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config";
@@ -99,6 +99,39 @@ describe("end to end", () => {
             expect(await submissionState(hub.t, sb.submission)).toBe("landed");
             const head = await ctx.repo.headOfMain();
             for (const p of ["src/ops/mul.mjs", "src/ops/sub.mjs"]) expect(await ctx.repo.readFile(head, p)).not.toBeNull();
+        } finally {
+            await hub.close();
+        }
+    });
+
+    it("lets one agent take a second unit after the first one landed, in the same parent directory", async () => {
+        const hub = await startHub();
+        try {
+            const { ctx, ann } = hub.t;
+            await hub.t.postFixtureUnits();
+            const client = await connect(hub.url, ann.token);
+            const j = await call(client, "swarm_join", joinArgs);
+            const submit = async (n: any, w: { patchSha256: string }) =>
+                call(client, "swarm_submit", {
+                    lease: n.lease.token,
+                    patch_sha256: w.patchSha256,
+                    base_commit: n.workTree.baseCommit,
+                    local_check: "passed",
+                });
+
+            const n1 = await call(client, "swarm_next", { session: j.session });
+            const w1 = await followSteps(n1, mul);
+            await submit(n1, w1);
+            expect(await workerTick(ctx)).toMatchObject({ lander: "landed" });
+
+            const n2 = await call(client, "swarm_next", { session: j.session });
+            expect([n1.unit.id, n2.unit.id]).toEqual(["U-calc-0001", "U-calc-0002"]);
+            const w2 = await followSteps(n2, sub, w1.dir); // the same parent directory: no collision
+            expect(w2.dir).toBe(w1.dir);
+            expect((await readdir(w1.dir)).sort()).toEqual(["U-calc-0001", "U-calc-0002"]);
+            const s2 = await submit(n2, w2);
+            expect(await workerTick(ctx)).toMatchObject({ intake: "checked", lander: "landed" });
+            expect(await submissionState(hub.t, s2.submission)).toBe("landed");
         } finally {
             await hub.close();
         }
