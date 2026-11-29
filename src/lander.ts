@@ -224,16 +224,8 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     };
     const result = await regression(commit);
     if (result.class !== "ACCEPTED") {
-        // A checker fault is not a verdict on the patch: try again on a later pass.
-        if (result.class === "FAULT") {
-            await abort();
-            return { kind: "requeued", submission: sub.id };
-        }
+        // Spec 12.2 rule 6: the head alone. If it also fails or faults, the main branch or the checker is the cause.
         const alone = await regression(head);
-        if (alone.class === "FAULT") {
-            await abort();
-            return { kind: "requeued", submission: sub.id };
-        }
         if (alone.class !== "ACCEPTED") {
             await withTx(ctx.db, async (tx) => {
                 await stop(ctx, tx, "base_fails", head);
@@ -241,8 +233,10 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
             });
             return { kind: "stopped", cause: "base_fails" };
         }
-        // The head passes and the head with this patch fails: the patch breaks landed work.
-        await withTx(ctx.db, (tx) => recordVerdict(ctx, tx, sub, { ...result, class: "REJECTED", reason: "interaction" }));
+        // The head passes and the head with this patch fails: the patch breaks landed work. When the run with the
+        // patch faults, the patch is the cause too (spec 8.3, fault rule): reason `resource`.
+        const reason = result.class === "FAULT" ? "resource" : "interaction";
+        await withTx(ctx.db, (tx) => recordVerdict(ctx, tx, sub, { ...result, class: "REJECTED", reason }));
         return { kind: "rejected", submission: sub.id };
     }
 

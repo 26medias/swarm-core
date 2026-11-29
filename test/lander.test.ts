@@ -9,7 +9,8 @@ import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
 import { alwaysRejects, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
 import { pushForeignCommit } from "./helpers/repo";
-import { acceptedSubmission, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
+import type { CheckerBackend } from "../src/check/checker";
+import { acceptedSubmission, FAULT, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
@@ -178,4 +179,29 @@ it.each([
     expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
     expect(await submissionState(t, s)).toBe(kind === "queued" ? "queued" : "accepted");
     expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'submission.landed'")).rows[0].n).toBe(0);
+});
+
+it("stops when the regression run faults on the staging commit and on the head alone", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const faulty: CheckerBackend = { checkSubmission: async () => FAULT, checkCommit: async () => FAULT };
+    expect(await landNext({ ...ctx, checker: faulty })).toEqual({ kind: "stopped", cause: "base_fails" });
+    expect(await landNext({ ...ctx, checker: faulty })).toEqual({ kind: "stopped", cause: "base_fails" });
+    expect(await submissionState(t, s)).toBe("accepted");
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+it("rejects with reason resource when the regression run faults only with the patch", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const faultsWithPatch: CheckerBackend = {
+        checkSubmission: (req) => ctx.checker.checkSubmission(req),
+        checkCommit: async (req) => (req.commit === f.head ? ctx.checker.checkCommit(req) : FAULT),
+    };
+    expect(await landNext({ ...ctx, checker: faultsWithPatch })).toEqual({ kind: "rejected", submission: s });
+    expect((await ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s])).rows[0])
+        .toEqual({ class: "REJECTED", reason: "resource" });
+    expect(await submissionState(t, s)).toBe("rejected");
+    expect(await landNext(ctx)).toEqual({ kind: "idle" });
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
 });
