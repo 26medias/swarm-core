@@ -260,9 +260,13 @@ export async function expireLeases(ctx: Ctx): Promise<number> {
     return expired;
 }
 
-/** Returns the inbox of the account. The `inbox` table comes in Task 7, so it is empty here. */
-export async function takeInbox(_tx: pg.PoolClient, _accountId: string): Promise<InboxItem[]> {
-    return [];
+/** Returns the items of the inbox of the account that were not delivered, in order, and marks them delivered. */
+export async function takeInbox(tx: pg.PoolClient, accountId: string): Promise<InboxItem[]> {
+    const taken = await tx.query(
+        "UPDATE inbox SET delivered = true WHERE account = $1 AND delivered = false RETURNING id, kind, data",
+        [accountId],
+    );
+    return taken.rows.sort((a, b) => a.id - b.id).map((row) => ({ kind: row.kind, data: row.data }));
 }
 
 export async function join(

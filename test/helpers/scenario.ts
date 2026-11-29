@@ -1,4 +1,5 @@
 import { join, next, type Capabilities, type LeaseView, type UnitView, type WorkTree } from "../../src/desk";
+import { storePatchForLease, submit } from "../../src/submit";
 import type { TestAccount, TestCtx } from "./ctx";
 
 const capabilities: Capabilities = {
@@ -34,4 +35,20 @@ async function column(t: TestCtx, table: string, id: string, name: string): Prom
 
 export const unitStatus = (t: TestCtx, id: string): Promise<string> => column(t, "units", id, "status");
 export const leaseState = (t: TestCtx, id: string): Promise<string> => column(t, "leases", id, "state");
-// Task 7 adds submissionState.
+export const submissionState = (t: TestCtx, id: string): Promise<string> => column(t, "submissions", id, "state");
+
+/** `takeUnit` (the first ready unit), then `storePatchForLease`, then `submit`. */
+export async function submitPatch(
+    t: TestCtx,
+    account: TestAccount,
+    patch: Buffer,
+): Promise<{ submission: string; session: string; lease: LeaseView }> {
+    const n = await takeUnit(t, account);
+    const { patchSha256 } = await storePatchForLease(t.ctx, n.lease.token, patch);
+    const s = await submit(t.ctx, n.lease.token, {
+        patchSha256,
+        baseCommit: n.workTree.baseCommit,
+        localCheck: "passed",
+    });
+    return { submission: s.submission, session: n.session, lease: n.lease };
+}

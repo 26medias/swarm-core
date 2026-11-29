@@ -47,7 +47,20 @@ export type LedgerEvent =
         };
     }
     | { type: "lease.released"; subject: string; data: { reason: ReleaseReason } }
-    | { type: "lease.expired"; subject: string; data: Record<string, never> };
+    | { type: "lease.expired"; subject: string; data: Record<string, never> }
+    | {
+        type: "submission.created";
+        subject: string;
+        data: {
+            unit: string;
+            lease: string;
+            account: string;
+            patchSha256: string;
+            baseCommit: string;
+            localCheck: "passed" | "failed" | "not_run";
+        };
+    }
+    | { type: "lease.submitted"; subject: string; data: { submission: string } };
 
 export interface StoredEvent {
     seq: number;
@@ -155,12 +168,27 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             await endLease(tx, event.subject, "expired", "expired");
             break;
         }
+        case "submission.created": {
+            const data = event.data as Extract<LedgerEvent, { type: "submission.created" }>["data"];
+            await tx.query(
+                `INSERT INTO submissions (id, unit, lease, account, patch_sha256, base_commit, state, state_since,
+                                          created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8)`,
+                [event.subject, data.unit, data.lease, data.account, data.patchSha256, data.baseCommit, event.time, event.seq],
+            );
+            break;
+        }
+        case "lease.submitted": {
+            // The unit stays `held`: nothing changes in `units`.
+            await tx.query("UPDATE leases SET state = 'submitted' WHERE id = $1 AND state = 'active'", [event.subject]);
+            break;
+        }
     }
 }
 
 /**
- * Ends an active lease. The unit goes back to `ready` when it has no other active lease, and its
- * `dead` list gets a typed record. Task 7 adds the condition "and no live submission".
+ * Ends an active lease. The unit goes back to `ready` when it has no other active lease and no live
+ * submission (`queued`, `checking`, `accepted`, or `landing`), and its `dead` list gets a typed record.
  */
 async function endLease(tx: pg.PoolClient, leaseId: string, state: "released" | "expired", reason: string): Promise<void> {
     const ended = await tx.query("UPDATE leases SET state = $2 WHERE id = $1 AND state = 'active' RETURNING unit", [
@@ -173,6 +201,8 @@ async function endLease(tx: pg.PoolClient, leaseId: string, state: "released" | 
          SET dead = dead || $2::jsonb,
              status = CASE WHEN status = 'held'
                             AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                            AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
+                                            AND state IN ('queued', 'checking', 'accepted', 'landing'))
                            THEN 'ready' ELSE status END
          WHERE id = $1`,
         [ended.rows[0].unit, JSON.stringify([{ reason }])],
