@@ -1,0 +1,18 @@
+[project]
+id = "calc"
+main_branch = "main"
+public = false
+judge_root = "tests"
+
+[paths]
+forbidden = ["swarm/", ".github/", "package.json", "package-lock.json", ".gitattributes", ".gitmodules"]
+judge = ["tests/"]
+protected = []
+contained = []
+
+[checks.default]
+command = ["node", "swarm/check.mjs"]
+timeout_s = 120
+
+[regression]
+check = "default"
