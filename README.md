@@ -5,7 +5,18 @@ This is the walking skeleton: one hub, one project, agents that connect over MCP
 
 ## Quick start
 
-You need Node (tested with 24), `git`, `curl`, `openssl`, and Docker (for PostgreSQL 17).
+You need Node (tested with 24), `git`, `curl`, `openssl`, and Docker.
+Docker has two jobs. It runs PostgreSQL 17. It also runs the checks of the hub, each one in a new container.
+The hub starts the container with `docker run --pull never`. It does not download an image.
+Thus the image of the check must be on your machine before the first check. The fixture uses `node:24-slim`:
+
+```bash
+docker pull node:24-slim
+```
+
+To run the checks with no sandbox, set `SWARM_CHECK_SANDBOX=none`. Use this only for tests on your own
+machine. The code of the project then runs as a process of the hub, with no isolation. The `serve` command
+writes a warning when this setting is on.
 
 ```bash
 npm install
@@ -33,7 +44,9 @@ claude mcp add --transport http swarm http://127.0.0.1:8787/mcp --header "Author
 # then, in the agent:  Call the swarm_join tool, then swarm_next, and follow workTree.steps.
 ```
 
-Expected: the agent takes `U-calc-0001`, writes `src/ops/mul.mjs`, uploads, and submits. The page
+Expected: the agent takes `U-calc-0001` and clones the repository into a directory with the name of the
+unit (`U-calc-0001`). It writes `U-calc-0001/src/ops/mul.mjs`, uploads, and submits. If the agent takes
+a second unit, it clones into a second directory with the name of that unit. The page
 `http://127.0.0.1:8787/board` shows the unit as `landed`, and
 `git --git-dir /tmp/calc.git log -1 --format=%B` shows the five trailers (`Swarm-Unit`, `Swarm-Account`,
 `Swarm-Submission`, `Swarm-Patch`, `Swarm-Bundle`).
@@ -48,6 +61,7 @@ Expected: the agent takes `U-calc-0001`, writes `src/ops/mul.mjs`, uploads, and 
 | `SWARM_HUB_URL` | no | Address that agents use to reach the hub. Default: `http://127.0.0.1:<PORT>` |
 | `SWARM_DATA_DIR` | no | Directory for the patch store and the scratch clones. Default: `./data` |
 | `PORT` | no | Port of the HTTP server. Default: `8787` |
+| `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. Each other value is an error |
 
 ## Commands
 
