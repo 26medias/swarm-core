@@ -1,4 +1,5 @@
 import type pg from "pg";
+import type { Capabilities, ReleaseReason } from "./desk";
 
 /** One member for each kind of event. Each later task adds its members here. */
 export type LedgerEvent =
@@ -26,7 +27,27 @@ export type LedgerEvent =
             timeCapS: number;
             price: number;
         };
-    };
+    }
+    | {
+        type: "session.joined";
+        subject: string;
+        data: { account: string; capabilities: Capabilities; clientName: string; modelName: string };
+    }
+    | {
+        type: "lease.granted";
+        subject: string;
+        data: {
+            unit: string;
+            account: string;
+            session: string;
+            seq: number;
+            baseCommit: string;
+            hardDeadline: string;
+            price: number;
+        };
+    }
+    | { type: "lease.released"; subject: string; data: { reason: ReleaseReason } }
+    | { type: "lease.expired"; subject: string; data: Record<string, never> };
 
 export interface StoredEvent {
     seq: number;
@@ -83,5 +104,77 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             );
             break;
         }
+        case "session.joined": {
+            const data = event.data as Extract<LedgerEvent, { type: "session.joined" }>["data"];
+            await tx.query(
+                `INSERT INTO sessions (id, account, client_name, model_name, capabilities, joined_at, created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+                [
+                    event.subject,
+                    data.account,
+                    data.clientName,
+                    data.modelName,
+                    JSON.stringify(data.capabilities),
+                    event.time,
+                    event.seq,
+                ],
+            );
+            break;
+        }
+        case "lease.granted": {
+            const data = event.data as Extract<LedgerEvent, { type: "lease.granted" }>["data"];
+            await tx.query(
+                `INSERT INTO leases (id, unit, account, session, seq, state, base_commit, granted_at, hard_deadline,
+                                     price, granted_seq)
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10)`,
+                [
+                    event.subject,
+                    data.unit,
+                    data.account,
+                    data.session,
+                    data.seq,
+                    data.baseCommit,
+                    event.time,
+                    data.hardDeadline,
+                    data.price,
+                    event.seq,
+                ],
+            );
+            await tx.query("UPDATE units SET status = 'held', next_lease_seq = $2 WHERE id = $1", [
+                data.unit,
+                data.seq + 1,
+            ]);
+            break;
+        }
+        case "lease.released": {
+            const data = event.data as Extract<LedgerEvent, { type: "lease.released" }>["data"];
+            await endLease(tx, event.subject, "released", data.reason);
+            break;
+        }
+        case "lease.expired": {
+            await endLease(tx, event.subject, "expired", "expired");
+            break;
+        }
     }
+}
+
+/**
+ * Ends an active lease. The unit goes back to `ready` when it has no other active lease, and its
+ * `dead` list gets a typed record. Task 7 adds the condition "and no live submission".
+ */
+async function endLease(tx: pg.PoolClient, leaseId: string, state: "released" | "expired", reason: string): Promise<void> {
+    const ended = await tx.query("UPDATE leases SET state = $2 WHERE id = $1 AND state = 'active' RETURNING unit", [
+        leaseId,
+        state,
+    ]);
+    if (!ended.rowCount) return;
+    await tx.query(
+        `UPDATE units
+         SET dead = dead || $2::jsonb,
+             status = CASE WHEN status = 'held'
+                            AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                           THEN 'ready' ELSE status END
+         WHERE id = $1`,
+        [ended.rows[0].unit, JSON.stringify([{ reason }])],
+    );
 }
