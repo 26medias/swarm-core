@@ -21,9 +21,17 @@ export interface StoredEvent {
  * Updates the projection tables for one event. A projection takes each time from the
  * event row or from the event data, and never from now().
  */
-export async function applyEvent(_tx: pg.PoolClient, event: StoredEvent): Promise<void> {
+export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise<void> {
     switch (event.type) {
-        case "account.created":
+        case "account.created": {
+            const data = event.data as Extract<LedgerEvent, { type: "account.created" }>["data"];
+            await tx.query("INSERT INTO accounts (id, handle, role, created_seq) VALUES ($1, $2, $3, $4)", [
+                event.subject,
+                data.handle,
+                data.role,
+                event.seq,
+            ]);
             break;
+        }
     }
 }
