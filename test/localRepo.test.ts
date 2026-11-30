@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { git } from "../src/git/localRepo";
 import { testCtx, type TestCtx } from "./helpers/ctx";
-import { writeMul } from "./helpers/edits";
+import { writeMul, writeMulAsAdd, writeSub } from "./helpers/edits";
 import { pushForeignCommit, type FixtureRepo } from "./helpers/repo";
 
 let t: TestCtx;
@@ -225,4 +225,39 @@ it("refuses an add-patch path inside the .git directory", async () => {
     await expect(
         f.repo.makeAddPatch(f.head, [{ path: ".git/hooks/x", content: Buffer.from("x") }]),
     ).rejects.toMatchObject({ code: "path" });
+});
+
+it("builds one commit for each item, each on the one before", async () => {
+    const r = await f.repo.buildChain(f.head, [
+        { patches: [await f.makePatch(writeMul)], message: "one" },
+        { patches: [await f.makePatch(writeSub), Buffer.from("")], message: "two" },
+    ]);
+    if (!r.ok) throw new Error("the chain must build");
+    expect(r.commits).toHaveLength(2);
+    expect((await f.repo.diffPaths(f.head, r.commits[0])).map((p) => p.path)).toEqual(["src/ops/mul.mjs"]);
+    expect((await f.repo.diffPaths(r.commits[0], r.commits[1])).map((p) => p.path)).toEqual(["src/ops/sub.mjs"]);
+});
+
+it("reports the first item and the patch in it that does not apply", async () => {
+    expect(await f.repo.buildChain(f.head, [
+        { patches: [await f.makePatch(writeMul)], message: "a" },
+        { patches: [await f.makePatch(writeSub), await f.makePatch(writeMulAsAdd)], message: "b" },
+    ])).toEqual({ ok: false, failedItem: 1, failedPatch: 1 });
+});
+
+it("makes a patch that undoes a commit, and it applies on a later commit", async () => {
+    const r = await f.repo.buildChain(f.head, [
+        { patches: [await f.makePatch(writeMul)], message: "mul" },
+        { patches: [await f.makePatch(writeSub)], message: "sub" },
+    ]);
+    if (!r.ok) throw new Error("the chain must build");
+    const after = await f.repo.buildChain(r.commits[1], [{ patches: [await f.repo.makeRevertPatch(r.commits[0])], message: "revert" }]);
+    if (!after.ok) throw new Error("the revert must apply");
+    expect(await f.repo.readFile(after.commits[0], "src/ops/mul.mjs")).toBeNull();
+    expect(await f.repo.readFile(after.commits[0], "src/ops/sub.mjs")).not.toBeNull();
+});
+
+it.each(["main", "HEAD", "--all", "+" + "a".repeat(40), "a".repeat(39)])("refuses the commit argument %j", async (bad) => {
+    await expect(f.repo.buildChain(bad, [])).rejects.toMatchObject({ code: "path" });
+    await expect(f.repo.makeRevertPatch(bad)).rejects.toMatchObject({ code: "path" });
 });

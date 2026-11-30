@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "../errors";
-import type { BuildResult, ChangedPath, RepositoryBackend } from "./repository";
+import type { BuildResult, ChainResult, ChangedPath, RepositoryBackend } from "./repository";
 
 // The user's Git configuration must not change a result.
 const GIT_OPTIONS = [
@@ -160,6 +160,37 @@ export class LocalGitRepository implements RepositoryBackend {
                 return { ok: true, commit: text(await git(["rev-parse", "HEAD"], { cwd: dir })) };
             }),
         );
+    }
+
+    /** One commit for each item, each on the one before. The first patch that does not apply gives its item and its index. */
+    async buildChain(base: string, items: { patches: Buffer[]; message: string }[]): Promise<ChainResult> {
+        assertCommit(base);
+        return this.enqueue(() =>
+            this.withWorktree(base, async (dir, tmp): Promise<ChainResult> => {
+                const commits: string[] = [];
+                for (const [itemIndex, item] of items.entries()) {
+                    for (const [patchIndex, patch] of item.patches.entries()) {
+                        if (patch.length === 0) continue; // `git apply` exits with 128 for a file of zero bytes
+                        const file = path.join(tmp, `p${itemIndex}-${patchIndex}.patch`);
+                        await writeFile(file, patch);
+                        const applied = await runGit(["apply", "--index", "--whitespace=nowarn", file], { cwd: dir });
+                        if (applied.code !== 0) return { ok: false, failedItem: itemIndex, failedPatch: patchIndex };
+                    }
+                    await git(["commit", "--quiet", "--allow-empty", "-m", item.message], { cwd: dir });
+                    commits.push(text(await git(["rev-parse", "HEAD"], { cwd: dir })));
+                }
+                return { ok: true, commits };
+            }),
+        );
+    }
+
+    /** The patch that undoes a commit: the diff from the commit to its parent. A landed commit always has a parent. */
+    async makeRevertPatch(commit: string): Promise<Buffer> {
+        assertCommit(commit);
+        return this.enqueue(async () => {
+            const clone = await this.clone();
+            return git(["diff", ...PATCH_ARGS, "--end-of-options", commit, `${commit}^`], { cwd: clone });
+        });
     }
 
     async makeAddPatch(base: string, files: { path: string; content: Buffer }[]): Promise<Buffer> {

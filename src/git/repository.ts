@@ -8,11 +8,15 @@ export interface ChangedPath {
 
 export type BuildResult = { ok: true; commit: string } | { ok: false; failedIndex: number };
 
+export type ChainResult = { ok: true; commits: string[] } | { ok: false; failedItem: number; failedPatch: number };
+
 export interface RepositoryBackend {
     cloneUrl(): string;
     headOfMain(): Promise<string>;
     readFile(commit: string, path: string): Promise<Buffer | null>;
     buildCommit(base: string, patches: Buffer[], message: string): Promise<BuildResult>;
+    buildChain(base: string, items: { patches: Buffer[]; message: string }[]): Promise<ChainResult>;
+    makeRevertPatch(commit: string): Promise<Buffer>;
     makeAddPatch(base: string, files: { path: string; content: Buffer }[]): Promise<Buffer>;
     diffPaths(base: string, commit: string): Promise<ChangedPath[]>;
     materialize(commit: string, dir: string): Promise<void>;
