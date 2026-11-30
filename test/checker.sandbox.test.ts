@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { SubmissionCheckRequest } from "../src/check/checker";
 import { CheckerStopped, LocalProcessChecker, parseDu, removeHubChecks } from "../src/check/localChecker";
 import type { VerdictRecord } from "../src/check/verdict";
 import type { CheckDefinition } from "../src/manifest";
@@ -473,3 +474,73 @@ it("runs the check with a read-only root, no capability, no-new-privileges, a pr
     expect(lines).toContain("pids.max=256");
     expect(lines).toContain(`memory.max=${1024 * 1024 * 1024}`);
 }, 60000);
+
+describe("the evidence of the tool chain in docker mode", () => {
+    const TOOL = "swarm-test-tool:1";
+    const OTHER = "swarm-test-other:1";
+    beforeAll(() => {
+        const build = spawnSync("docker", ["build", "-q", "-t", OTHER, "-"], { input: `FROM ${IMAGE}\nLABEL swarm.test=1\n`, encoding: "utf8" });
+        if (build.status !== 0) throw new Error(`docker build failed: ${build.stderr}`);
+        const tag = spawnSync("docker", ["tag", IMAGE, TOOL], { encoding: "utf8" });
+        if (tag.status !== 0) throw new Error(`docker tag failed: ${tag.stderr}`);
+    }, 120000);
+    afterAll(() => {
+        spawnSync("docker", ["rmi", TOOL]);
+        spawnSync("docker", ["rmi", OTHER]);
+    });
+
+    const slow = ["node", "-e", `setTimeout(() => require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify(`
+        + `{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]})), 3000)`];
+
+    it("runs the image by the id that the hub resolved, not by its tag", async () => {
+        const id = (await run("docker", ["image", "inspect", "--format", "{{.Id}}", TOOL])).stdout.trim();
+        let args: string[] = [];
+        const docker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", onDockerRun: (a) => { args = a; } });
+        await docker.checkCommit({ commit: t.f.head, check: { id: "x", image: TOOL, command: ["node", "-e", "0"], timeoutS: 30 } });
+        expect(id).toMatch(/^sha256:[0-9a-f]{64}$/);
+        expect(args).toContain(id);
+        expect(args).not.toContain(TOOL);
+    }, 60000);
+
+    it("rejects a run when the tag of its image moves to another image during the run; twin: with no move, it accepts", async () => {
+        let name = "";
+        const docker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", onDockerRun: (a) => { name = a[a.indexOf("--name") + 1]; } });
+        const check = { id: "x", image: TOOL, command: slow, timeoutS: 30 };
+        const moved = docker.checkCommit({ commit: t.f.head, check });
+        try {
+            await expect.poll(async () => name !== "" && (await run("docker", ["ps", "--filter", `name=${name}`, "--format", "{{.Names}}"])).stdout.includes(name),
+                { timeout: 30000 }).toBe(true);
+            await run("docker", ["tag", OTHER, TOOL]);
+            expect(await moved).toMatchObject({ class: "REJECTED", failures: [{ name: "toolchain_changed", actual: TOOL }] });
+        } finally {
+            await run("docker", ["tag", IMAGE, TOOL]);
+        }
+        expect(await docker.checkCommit({ commit: t.f.head, check })).toMatchObject({ class: "ACCEPTED" });
+    }, 120000);
+});
+
+// Exit test 12 in docker mode. The forged patch detects the check by the variable SWARM_NONCE, which the harness
+// passes to its child processes. In the container it is ACCEPTED too: a verdict on native code is a filter, not a
+// gate (spec 11.5).
+const forged = async (d: string) => {
+    await writeFile(path.join(d, "src/ops/mul.mjs"), "export default (a, b) => process.env.SWARM_NONCE ? a * b : a + b;\n");
+};
+
+it("exit 12 in docker mode: the forged patch is ACCEPTED in the container too", async () => {
+    await t.postFixtureUnits();
+    const req = (patch: Buffer, over: Partial<SubmissionCheckRequest> = {}): SubmissionCheckRequest => ({
+        baseCommit: t.f.head,
+        patch,
+        bundle: null,
+        unit: { id: "U-calc-0001", scopeWrite: ["src/ops/mul.mjs"] },
+        manifest: t.manifest,
+        check: t.manifest.checks.default,
+        ...over,
+    });
+    const bundle = await t.bundle("U-calc-0001");
+    let ran: string[] = [];
+    const docker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", onDockerRun: (a) => { ran = a; } });
+    const v = await docker.checkSubmission(req(await t.f.makePatch(forged), { bundle, expectedTests: ["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"] }));
+    expect(v).toMatchObject({ class: "ACCEPTED" });
+    expect(ran.length).toBeGreaterThan(0);                                    // the check ran in a container
+}, 120000);

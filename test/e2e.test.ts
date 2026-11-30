@@ -1,6 +1,7 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { authenticate } from "../src/accounts";
 import { loadConfig } from "../src/config";
 import { PROJECTION_TABLES, readEvents, rebuildProjections } from "../src/ledger";
 import { runCli } from "../src/cli";
@@ -232,5 +233,17 @@ describe("end to end", () => {
         expect(() => loadConfig({ DATABASE_URL: "postgres://x", SWARM_REPO: "/r.git", SWARM_SECRET: "short" })).toThrow(
             "SWARM_SECRET",
         );
+    });
+
+    it("makes a planner account with the CLI, and refuses --planner with --owner", async () => {
+        const hub = await startHub();
+        try {
+            const out = await runCli(["account:create", "--handle", "plan-bot", "--planner"], hub.t.ctx);
+            const token = out.trim().split("\n").at(-1)!;
+            expect(await authenticate(hub.t.ctx, token)).toMatchObject({ handle: "plan-bot", role: "planner" });
+            await expect(runCli(["account:create", "--handle", "both", "--planner", "--owner"], hub.t.ctx)).rejects.toThrow(/--owner or --planner/);
+        } finally {
+            await hub.close();
+        }
     });
 });

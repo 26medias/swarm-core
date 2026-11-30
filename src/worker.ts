@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Ctx } from "./ctx";
 import { expireLeases } from "./desk";
+import { sweepHolds } from "./holds";
 import { processNextSubmission, requeueStuck, type IntakeResult } from "./intake";
 import { landNext, type LandResult } from "./lander";
 import { removeEndedUploads } from "./submit";
@@ -9,13 +10,14 @@ import { removeEndedUploads } from "./submit";
 const STUCK_AFTER_S = 600;
 
 /**
- * One pass of the worker, in this order: expire leases, check one submission, land one submission, remove the
+ * One pass of the worker, in this order: expire leases, end the holds whose time passed, check one submission, land one submission, remove the
  * blobs of the leases that ended. `runWorker` first requeues the stuck submissions in each pass.
  */
 export async function workerTick(
     ctx: Ctx,
 ): Promise<{ expired: number; intake: IntakeResult["kind"]; lander: LandResult["kind"] }> {
     const expired = await expireLeases(ctx);
+    await sweepHolds(ctx);
     const intake = (await processNextSubmission(ctx)).kind;
     const lander = (await landNext(ctx)).kind;
     await removeEndedUploads(ctx);

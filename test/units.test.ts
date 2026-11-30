@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { rebuildProjections } from "../src/ledger";
+import { CheckerStopped } from "../src/check/localChecker";
+import { readEvents, rebuildProjections } from "../src/ledger";
 import { postUnit, type UnitSpec } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
+import { pushCommitWith } from "./helpers/repo";
 import { projectionRows, wipeProjections } from "./helpers/scenario";
 
 let t: TestCtx;
@@ -52,10 +54,10 @@ it.each([
 });
 
 it("refuses a bundle file name that leaves the directory, and a second post of an id", async () => {
-    const { ctx, owner, unit1, unit2, mulTest } = t;
+    const { ctx, owner, unit2, unit3, mulTest } = t;
     await expect(postUnit(ctx, owner.id, unit2, [{ name: "../x.mjs", content: mulTest }])).rejects.toMatchObject({ code: "bundle" });
-    await postUnit(ctx, owner.id, unit1, []);
-    await expect(postUnit(ctx, owner.id, unit1, [])).rejects.toMatchObject({ code: "exists" });
+    await postUnit(ctx, owner.id, unit3, []);
+    await expect(postUnit(ctx, owner.id, unit3, [])).rejects.toMatchObject({ code: "exists" });
 });
 
 it("rebuilds the units projection from the ledger", async () => {
@@ -96,4 +98,52 @@ it("refuses a check named like a property of Object.prototype", async () => {
     const { ctx, owner, unit3 } = t;
     await expect(postUnit(ctx, owner.id, { ...unit3, check: "toString" }, [])).rejects.toMatchObject({ code: "check" });
     await expect(postUnit(ctx, owner.id, { ...unit3, check: "__proto__" }, [])).rejects.toMatchObject({ code: "check" });
+});
+
+const addAgain = Buffer.from(`export const tests = { "add 1 1": { args: ["add", "1", "1"], expected: "2" } };\n`);
+const broken = Buffer.from("export const tests = {\n");
+
+it("refuses a unit whose check already passes on the base, and records nothing", async () => {
+    const { ctx, owner, unit1 } = t;
+    const before = (await readEvents(ctx.db, { limit: 10000 })).length;
+    await expect(postUnit(ctx, owner.id, { ...unit1, id: "U-calc-0008", scopeWrite: ["src/ops/neg.mjs"] },
+        [{ name: "add.test.mjs", content: addAgain }])).rejects.toMatchObject({ code: "passes_on_base" });
+    expect((await readEvents(ctx.db, { limit: 10000 })).length).toBe(before);
+});
+
+it("records the expected tests and the run on the base", async () => {
+    const { ctx, f, owner, unit1, mulTest } = t;
+    const r = await postUnit(ctx, owner.id, unit1, [{ name: "mul.test.mjs", content: mulTest }]);
+    expect(r.expectedTests).toEqual(["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"]);
+    expect((await ctx.db.query("SELECT expected_tests FROM units WHERE id = 'U-calc-0001'")).rows[0].expected_tests)
+        .toEqual(["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"]);
+    expect((await ctx.db.query("SELECT base_commit, bundle_sha256, class FROM base_checks")).rows)
+        .toEqual([{ base_commit: f.head, bundle_sha256: r.bundleSha256, class: "REJECTED" }]);
+});
+
+it("refuses a unit that must fail on the base and has no bundle", async () => {
+    await expect(postUnit(t.ctx, t.owner.id, t.unit1, [])).rejects.toMatchObject({ code: "bundle" });
+});
+
+it("refuses a unit whose bundle does not load, because no test of the bundle failed", async () => {
+    await expect(postUnit(t.ctx, t.owner.id, t.unit1, [{ name: "mul.test.mjs", content: broken }]))
+        .rejects.toMatchObject({ code: "base_check" });
+});
+
+it("refuses a unit that must pass on the base when its bundle fails there", async () => {
+    await expect(postUnit(t.ctx, t.owner.id, { ...t.unit3, id: "U-calc-0010" }, [{ name: "mul.test.mjs", content: t.mulTest }]))
+        .rejects.toMatchObject({ code: "fails_on_base" });
+});
+
+it("refuses a bundle that changes a file that exists on main", async () => {
+    const { ctx, f, owner, unit1, mulTest } = t;
+    await pushCommitWith(f, "tests/units/U-calc-0001/mul.test.mjs", mulTest.toString("utf8"), "a judge file by another path");
+    await expect(postUnit(ctx, owner.id, unit1, [{ name: "mul.test.mjs", content: mulTest }])).rejects.toMatchObject({ code: "bundle" });
+});
+
+it("passes a stop of the checker to the caller, and records nothing", async () => {
+    const { ctx, owner, unit1, mulTest } = t;
+    const stopped = { ...ctx, checker: { ...ctx.checker, checkCommit: async () => { throw new CheckerStopped(); } } };
+    await expect(postUnit(stopped, owner.id, unit1, [{ name: "mul.test.mjs", content: mulTest }])).rejects.toBeInstanceOf(CheckerStopped);
+    expect((await ctx.db.query("SELECT 1 FROM units")).rowCount).toBe(0);
 });

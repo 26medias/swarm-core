@@ -19,8 +19,20 @@ export type DomainCode =
     | "check"
     | "parallel"
     | "bundle"
+    | "passes_on_base"
+    | "fails_on_base"
+    | "base_check"
     | "role"
-    | "capabilities";
+    | "capabilities"
+    | "stopped"
+    | "state"
+    | "conflict"
+    | "superseded"
+    | "does_not_apply"
+    | "public"
+    | "guard"
+    | "reason"
+    | "input";
 
 /** An error of the domain. The message starts with the code. Only this error reaches a client as a code. */
 export class DomainError extends Error {

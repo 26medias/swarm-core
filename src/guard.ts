@@ -4,32 +4,112 @@ import { isPlainPath, prefixMatches } from "./scope";
 
 export const MAX_FILE_BYTES = 524288;
 
-export type GuardCode = "outside_scope" | "judge_path" | "forbidden_path" | "bad_mode" | "binary"
-    | "too_large" | "empty_diff";
+export type PathClass = "contained" | "native" | "protected" | "judge" | "forbidden";
+/** The path classes, least strict first. */
+export const PATH_CLASS_ORDER: readonly PathClass[] = ["contained", "native", "protected", "judge", "forbidden"];
+
+export type GuardCode = "outside_scope" | "judge_path" | "forbidden_path" | "forbidden_name" | "file_type"
+    | "bad_mode" | "binary" | "too_large" | "control_chars" | "empty_diff";
 
 export type GuardResult =
-    | { ok: true; pathClass: "native" }
+    | { ok: true; pathClass: PathClass }
     | { ok: false; reason: "guard" | "empty"; code: GuardCode; path?: string };
 
 const refuse = (code: GuardCode, path: string): GuardResult => ({ ok: false, reason: "guard", code, path });
 
 /**
- * Decide if the changed paths of a patch are permitted. It returns the first refusal.
- * Order: empty_diff; then for each path in path order: forbidden_path, judge_path, outside_scope,
- * bad_mode, binary, too_large. A path that is not a clean relative path is a forbidden_path.
+ * The characters that a reader cannot see or that change how text shows: the categories Cc and Cf, the line
+ * and paragraph separators, the invisible letters (Hangul fillers, the Mongolian vowel separator), the variation
+ * selectors (U+FE00 to U+FE0F and U+E0100 to U+E01EF, category Mn: a payload can hide in them), the combining
+ * grapheme joiner U+034F, and the Khmer inherent vowels U+17B4 and U+17B5.
+ * Each one is an escape: this file holds no literal invisible character.
  */
-export function staticGuard(changes: ChangedPath[], unit: { scopeWrite: string[] }, m: Manifest): GuardResult {
+const HIDDEN_SET = "\\p{Cc}\\p{Cf}\\u{2028}\\u{2029}\\u{115F}\\u{1160}\\u{3164}\\u{FFA0}\\u{180E}"
+    + "\\u{FE00}-\\u{FE0F}\\u{E0100}-\\u{E01EF}\\u{034F}\\u{17B4}\\u{17B5}";
+const HIDDEN = new RegExp(`[${HIDDEN_SET}]`, "u");
+const HIDDEN_IN_TEXT = new RegExp(`(?![\\t\\n\\r])[${HIDDEN_SET}]`, "u");
+
+/** True when the bytes are not UTF-8, or the text has a hidden character other than tab, LF, and CR. */
+export function hasControlChars(bytes: Buffer): boolean {
+    let text: string;
+    try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+        return true;
+    }
+    return HIDDEN_IN_TEXT.test(text);
+}
+
+/** True when the path has any hidden character. Tab, LF, and CR count here. */
+export function hasHiddenNameChars(path: string): boolean {
+    return HIDDEN.test(path);
+}
+
+/** A name in its folded form: NFKC, then lower case. The Kelvin sign and the long s fold to k and s. */
+const fold = (s: string): string => s.normalize("NFKC").toLowerCase();
+
+/** True when any segment of the path (a directory or the file) is a forbidden name, after folding. */
+function hasForbiddenName(path: string, m: Manifest): boolean {
+    const names = new Set(m.forbiddenNames.map(fold));
+    return path.split("/").some((segment) => names.has(fold(segment)));
+}
+
+function isForbiddenPathRule(path: string, m: Manifest): boolean {
+    return !isPlainPath(path) || hasHiddenNameChars(path) || m.forbidden.some((p) => prefixMatches(p, path));
+}
+
+/** The contained prefix with the longest match, or undefined. */
+function containedFor(path: string, m: Manifest): { prefix: string; types: string[] } | undefined {
+    let best: { prefix: string; types: string[] } | undefined;
+    for (const c of m.contained) {
+        if (prefixMatches(c.prefix, path) && (best === undefined || c.prefix.length > best.prefix.length)) best = c;
+    }
+    return best;
+}
+
+/** The strictest rule first: forbidden, judge, protected, contained, native. */
+export function classifyPath(path: string, m: Manifest): PathClass {
+    if (isForbiddenPathRule(path, m) || hasForbiddenName(path, m)) return "forbidden";
+    if (m.judge.some((p) => prefixMatches(p, path))) return "judge";
+    if (m.protectedPaths.some((p) => prefixMatches(p, path))) return "protected";
+    if (containedFor(path, m) !== undefined) return "contained";
+    return "native";
+}
+
+/**
+ * Decide if the changed paths of a patch are permitted. It returns the first refusal.
+ * Order: empty_diff; then for each path in path order: forbidden_path, forbidden_name, judge_path,
+ * outside_scope, file_type, bad_mode, binary, too_large, control_chars. A path that is not a clean
+ * relative path, or that has a hidden character, is a forbidden_path.
+ * `opts.contents` holds the content of each text file (the caller reads it). `opts.owner` skips
+ * forbidden_name, judge_path, outside_scope, file_type, and the forbidden prefixes (spec 12.3).
+ * An accepted patch has the strictest path class of all its paths, deletes included.
+ */
+export function staticGuard(changes: ChangedPath[], unit: { scopeWrite: string[] }, m: Manifest,
+    opts: { contents?: ReadonlyMap<string, Buffer>; owner?: boolean } = {}): GuardResult {
     if (changes.length === 0) return { ok: false, reason: "empty", code: "empty_diff", path: undefined };
+    const owner = opts.owner === true;
     const ordered = [...changes].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    let strictest = 0;
     for (const c of ordered) {
-        if (!isPlainPath(c.path) || m.forbidden.some((p) => prefixMatches(p, c.path))) {
-            return refuse("forbidden_path", c.path);
+        if (!isPlainPath(c.path) || hasHiddenNameChars(c.path)) return refuse("forbidden_path", c.path);
+        if (!owner) {
+            if (m.forbidden.some((p) => prefixMatches(p, c.path))) return refuse("forbidden_path", c.path);
+            if (hasForbiddenName(c.path, m)) return refuse("forbidden_name", c.path);
+            if (m.judge.some((p) => prefixMatches(p, c.path))) return refuse("judge_path", c.path);
+            if (!unit.scopeWrite.some((p) => prefixMatches(p, c.path))) return refuse("outside_scope", c.path);
         }
-        if (m.judge.some((p) => prefixMatches(p, c.path))) return refuse("judge_path", c.path);
-        if (!unit.scopeWrite.some((p) => prefixMatches(p, c.path))) return refuse("outside_scope", c.path);
+        const pathClass = classifyPath(c.path, m);
+        if (!owner && pathClass === "contained" && c.status !== "D") {
+            const types = containedFor(c.path, m)?.types ?? [];
+            if (!types.some((t) => c.path.endsWith(t))) return refuse("file_type", c.path);
+        }
         if (c.mode !== "100644" && !(c.status === "D" && c.mode === "000000")) return refuse("bad_mode", c.path);
         if (c.binary) return refuse("binary", c.path);
         if (c.size > MAX_FILE_BYTES) return refuse("too_large", c.path);
+        const content = opts.contents?.get(c.path);
+        if (content !== undefined && hasControlChars(content)) return refuse("control_chars", c.path);
+        strictest = Math.max(strictest, PATH_CLASS_ORDER.indexOf(pathClass));
     }
-    return { ok: true, pathClass: "native" };
+    return { ok: true, pathClass: PATH_CLASS_ORDER[strictest] };
 }

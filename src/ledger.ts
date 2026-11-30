@@ -5,7 +5,7 @@ import { applyEvent, type LedgerEvent, type StoredEvent } from "./events";
 export type { StoredEvent };
 
 /** The projection tables. A rebuild empties them. Each later task adds its tables here. */
-export const PROJECTION_TABLES: string[] = ["accounts", "units", "sessions", "leases", "submissions", "verdicts"];
+export const PROJECTION_TABLES: string[] = ["accounts", "units", "sessions", "leases", "submissions", "verdicts", "base_checks", "flakes", "changes"];
 
 /**
  * Appends one event to the ledger with the time `at`, updates the projections in the same

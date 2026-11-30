@@ -2,11 +2,16 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { Client } from "@modelcontextprotocol/client";
 import type pg from "pg";
+import { processNextSubmission, type IntakeResult } from "../../src/intake";
+import { landNext } from "../../src/lander";
+import type { LeaseView } from "../../src/desk";
 import { PROJECTION_TABLES } from "../../src/ledger";
 import { testCtx, type TestCtx } from "./ctx";
+import { EDITS } from "./edits";
 import { joinInput } from "./scenario";
 import { call, startTestServer } from "./wire";
 
@@ -129,4 +134,93 @@ export async function dumpProjections(db: pg.Pool): Promise<Record<string, unkno
     const rows: Record<string, unknown[]> = {};
     for (const table of PROJECTION_TABLES) rows[table] = (await db.query(`SELECT * FROM ${table} ORDER BY 1`)).rows;
     return rows;
+}
+
+/** `processNextSubmission` until a result is `idle` or `stopped`, 50 calls at most. Returns each result, the last one included. */
+export async function drain(t: TestCtx): Promise<IntakeResult[]> {
+    const results: IntakeResult[] = [];
+    for (let i = 0; i < 50; i++) {
+        const result = await processNextSubmission(t.ctx);
+        results.push(result);
+        if (result.kind === "idle" || result.kind === "stopped") break;
+    }
+    return results;
+}
+
+/**
+ * `swarm_join`, `swarm_next`, a PUT of the bytes to the upload URL with the lease token, `swarm_submit`.
+ * It runs no project code: the agent does no local check, and the bytes are not checked here.
+ */
+export async function submitBytes(
+    hub: Hub,
+    client: Client,
+    bytes: Buffer,
+): Promise<{ session: string; submission: string; lease: LeaseView }> {
+    const joined = await call(client, "swarm_join", {
+        capabilities: joinInput.capabilities,
+        client_name: joinInput.clientName,
+        model_name: joinInput.modelName,
+    });
+    const n = await call(client, "swarm_next", { session: joined.session });
+    const put = await fetch(n.workTree.uploadUrl, {
+        method: "PUT",
+        body: new Uint8Array(bytes),
+        headers: { authorization: `Bearer ${n.lease.token}` },
+    });
+    if (!put.ok) throw new Error(`upload failed: ${put.status} ${await put.text()}`);
+    const { patch_sha256 } = (await put.json()) as { patch_sha256: string };
+    const submitted = await call(client, "swarm_submit", {
+        lease: n.lease.token,
+        patch_sha256,
+        base_commit: n.workTree.baseCommit,
+        local_check: "passed",
+    });
+    return { session: joined.session, submission: submitted.submission, lease: n.lease };
+}
+
+/**
+ * `makePatchAt` the head of `main`, a PUT to `/v1/owner/patches` with the owner token, `owner_change`, then
+ * `landNext`. Throws unless the result is a landed change. Returns the change id.
+ */
+export async function ownerChangeViaMcp(
+    hub: Hub,
+    owner: Client,
+    edit: (dir: string) => Promise<void>,
+    title: string,
+): Promise<string> {
+    const { ctx, f } = hub.t;
+    const base = await ctx.repo.headOfMain();
+    const patch = await f.makePatchAt(base, edit);
+    const put = await fetch(`${hub.url}/v1/owner/patches`, {
+        method: "PUT",
+        body: new Uint8Array(patch),
+        headers: { authorization: `Bearer ${hub.t.owner.token}` },
+    });
+    if (!put.ok) throw new Error(`owner upload failed: ${put.status} ${await put.text()}`);
+    const { patch_sha256 } = (await put.json()) as { patch_sha256: string };
+    const { change } = await call(owner, "owner_change", { patch_sha256, base_commit: base, title });
+    const result = await landNext(ctx);
+    if (result.kind !== "change" || result.change !== change || result.result !== "landed") {
+        throw new Error(`expected a landed change ${change}, got ${JSON.stringify(result)}`);
+    }
+    return change;
+}
+
+/**
+ * Runs `test/helpers/agentProcess.ts` as a second OS process. The process talks to the hub only over HTTP and
+ * MCP. The last line of its standard output is the JSON result.
+ */
+export async function runAgentProcess(
+    url: string,
+    token: string,
+    edit: keyof typeof EDITS,
+): Promise<{ session: string; unit: string; lease: string; submission: string }> {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const { stdout } = await run(
+        path.join(root, "node_modules/.bin/tsx"),
+        ["test/helpers/agentProcess.ts", url, token, edit],
+        { cwd: root, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    const lines = stdout.trim().split("\n");
+    return JSON.parse(lines[lines.length - 1]);
 }

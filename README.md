@@ -111,6 +111,10 @@ ends (submitted, released, or expired), the next pass of the worker removes each
 submission references. A patch that a submission references, and the bundle of a unit, are never removed.
 The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit.
 
+## The limit of the ordered search
+
+When a batch fails the gate, the lander searches the ordered batch for the first patch `i` where the patches `1..i` fail and the patches `1..i-1` pass. If patch 1 breaks the tests only when patch 2 is present, patch 2 is the suspect, although patch 1 is the cause. The run of patch 2 alone then passes, so this first rejection does not count against the account, but the next check of patch 2 on the new base can fail, and that rejection counts.
+
 ## When the lander stops
 
 The lander stops in two cases. `foreign_commit`: it finds a commit on `main` that it did not make.
@@ -126,17 +130,26 @@ SELECT time, data FROM ledger WHERE type = 'project.lander_stopped' ORDER BY seq
 ```
 
 The hub does not resume by itself. First examine the head of the main branch
-(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary. Then run this statement in the database
-of the hub. Replace `<head of main>` with the commit that you examined
-(`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of `swarm/project.toml`:
+(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary.
+
+The normal way to resume is the owner tool `owner_resume` with `{ "part": "lander" }`. An owner calls it
+through MCP. The tool reads `lander_state.stopped_from`, applies the effects of each revert that landed
+while the lander was stopped, moves `known_head` to the commit that it read, clears `stopped_from`, and
+records the event `project.resumed`.
+
+The emergency way is a statement in the database of the hub. Use it only when the tool cannot run (for
+example when no owner can reach the hub through MCP). Replace `<head of main>` with the commit that you
+examined (`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of
+`swarm/project.toml`:
 
 ```sql
-UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>' WHERE project = '<project id>';
+UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>', stopped_from = NULL WHERE project = '<project id>';
 ```
 
 `lander_state` is an operational table: the statement writes no ledger event, and a rebuild does not touch it.
-The lander accepts each commit up to `known_head` as the base, and the next pass of the worker lands again.
-Use the commit that you examined, not a later one: the lander then checks each later commit as usual.
+The statement does not apply the effects of a revert. The lander accepts each commit up to `known_head` as
+the base, and the next pass of the worker lands again. Use the commit that you examined, not a later one:
+the lander then checks each later commit as usual.
 
 ## Tests
 

@@ -3,14 +3,17 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { CheckerBackend } from "../src/check/checker";
+import type { CommitCheckRequest } from "../src/check/checker";
 import { CheckerStopped } from "../src/check/localChecker";
 import { processNextSubmission, requeueStuck } from "../src/intake";
+import { sweepHolds } from "../src/holds";
 import { rebuildProjections } from "../src/ledger";
+import { resumePart } from "../src/stops";
 import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
-import { writeMul, writeMulAsAdd } from "./helpers/edits";
-import { diskLow } from "./helpers/faults";
-import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
+import { writeMul, writeMulAsAdd, writeSub } from "./helpers/edits";
+import { alwaysFaults, diskLow, spyChecker } from "./helpers/faults";
+import { alertKinds, FAULT, latestVerdict, markChecking, submissionState, submitPatch, takeUnit, unitRow, unitStatus } from "./helpers/scenario";
 import { pushCommitWith } from "./helpers/repo";
 import { withPrivateTmp } from "./helpers/tmp";
 
@@ -41,8 +44,10 @@ it("frees the unit after a rejection and records a typed dead entry", async () =
     const { ctx, f, ann, bob } = t;
     await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", verdict: "REJECTED" });
-    expect(await unitStatus(t, "U-calc-0001")).toBe("ready");
-    expect((await takeUnit(t, bob)).unit.dead).toEqual([{ reason: "rejected" }]);
+    expect(await unitStatus(t, "U-calc-0001")).toBe("held");
+    t.advance(1801);
+    await sweepHolds(ctx);
+    expect((await takeUnit(t, bob)).unit.dead).toEqual([{ reason: "rejected", tests: ["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"] }]);
 });
 
 it("puts a submission back in the queue when the hub stopped during its check", async () => {
@@ -55,18 +60,6 @@ it("puts a submission back in the queue when the hub stopped during its check", 
     advance(1);
     expect(await requeueStuck(ctx, 600)).toBe(1);
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission });
-});
-
-it("puts a submission back after a fault, 2 times at most", async () => {
-    const { ctx, f, ann } = t;
-    const faulty: CheckerBackend = { checkSubmission: async () => FAULT, checkCommit: async () => FAULT };
-    const c2 = { ...ctx, checker: faulty };
-    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
-    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
-    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
-    expect(await processNextSubmission(c2)).toEqual({ kind: "idle" });
-    expect(await submissionState(t, s.submission)).toBe("queued");
-    expect(await unitStatus(t, "U-calc-0001")).toBe("held");
 });
 
 it("keeps the log tail out of the ledger and gives it to the author", async () => {
@@ -101,19 +94,19 @@ it("records a verdict for a patch whose code makes a directory with mode 000", a
     expect(await submissionState(t, s.submission)).toBe("accepted");
 });
 
-it("counts an exception of the checker as a fault", async () => {
+it("counts an exception of the checker as a fault, and after 2 faults with a passing base gives REJECTED resource", async () => {
     const { ctx, f, ann } = t;
     const throwing: CheckerBackend = {
         checkSubmission: async () => { throw new Error("git broke"); },
-        checkCommit: async () => FAULT,
+        checkCommit: (r) => ctx.checker.checkCommit(r),
     };
+    const c2 = { ...ctx, checker: throwing };
     const s = await submitPatch(t, ann, await f.makePatch(writeMul));
-    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
     expect(await submissionState(t, s.submission)).toBe("queued");
     expect(await faultCount(s.submission)).toBe(1);
-    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "fault", submission: s.submission });
-    expect(await processNextSubmission({ ...ctx, checker: throwing })).toEqual({ kind: "idle" });
-    expect(await faultCount(s.submission)).toBe(2);
+    expect(await processNextSubmission(c2)).toEqual({ kind: "checked", submission: s.submission, verdict: "REJECTED" });
+    expect(await latestVerdict(t, s.submission)).toMatchObject({ class: "REJECTED", reason: "resource" });
 });
 
 it("does not record an old result after the submission was requeued and taken again", async () => {
@@ -200,6 +193,22 @@ it("puts the submission back in queued with no fault when the hub stops during t
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
 });
 
+it("gives the author the path class of the patch in the status", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    await processNextSubmission(ctx);
+    const st = await status(ctx, ann.id, s.session, { submissionId: s.submission });
+    expect(st.submissions[0].verdict).toMatchObject({ class: "ACCEPTED", pathClass: "native" });
+});
+
+it("checks a submission against the expected tests of its unit", async () => {
+    const { ctx, f, ann } = t;
+    const spy = spyChecker(ctx.checker);
+    await submitPatch(t, ann, await f.makePatch(writeMul));
+    await processNextSubmission({ ...ctx, checker: spy.checker });
+    expect(spy.submissionRuns.map((r) => r.expectedTests)).toEqual([["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"]]);
+});
+
 it("puts the submission back in queued with no fault when the checker has a disk_low fault (W2)", async () => {
     const { ctx, f, ann } = t;
     const s = await submitPatch(t, ann, await f.makePatch(writeMul));
@@ -212,4 +221,108 @@ it("puts the submission back in queued with no fault when the checker has a disk
     const last = (await ctx.db.query("SELECT type, data FROM ledger WHERE subject = $1 ORDER BY seq DESC LIMIT 1", [s.submission])).rows[0];
     expect(last).toEqual({ type: "submission.requeued", data: { cause: "restart" } });
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+});
+
+it("supersedes a submission whose unit is obsolete on its base, and blocks the unit", async () => {
+    const { ctx, f, ann } = t;
+    await pushCommitWith(f, "src/ops/mul.mjs", "export default (a, b) => a * b;\n", "mul by another path");
+    const head = await ctx.repo.headOfMain();
+    const s = await submitPatch(t, ann, await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/mul.mjs"), "export default (a, b) => b * a;\n");
+    }));
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "superseded", submission: s.submission });
+    expect(await submissionState(t, s.submission)).toBe("superseded");
+    expect(await unitRow(t, "U-calc-0001")).toMatchObject({ status: "ready", stop: "blocked", stop_reason: "obsolete" });
+    expect((await ctx.db.query("SELECT class FROM base_checks WHERE base_commit = $1", [head])).rows).toEqual([{ class: "ACCEPTED" }]);
+});
+
+it("counts a run on the base that the table does not accept as a fault, and caches nothing", async () => {
+    const { ctx, f, ann } = t;
+    await pushCommitWith(f, "README.md", "calc\n", "docs");
+    const head = await ctx.repo.headOfMain();
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const odd: CheckerBackend = {
+        checkSubmission: (r) => ctx.checker.checkSubmission(r),
+        checkCommit: async () => ({ ...FAULT, class: "REJECTED", reason: "resource" }),
+    };
+    expect(await processNextSubmission({ ...ctx, checker: odd })).toEqual({ kind: "fault", submission: s.submission });
+    expect((await ctx.db.query("SELECT count(*)::int AS n FROM base_checks WHERE base_commit = $1", [head])).rows[0].n).toBe(0);
+});
+
+it("runs the check on the base one time for each pair of base commit and bundle", async () => {
+    const { ctx, f, ann } = t;
+    const spy = spyChecker(ctx.checker);
+    const c2 = { ...ctx, checker: spy.checker };
+    await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));
+    await processNextSubmission(c2);                                       // f.head was checked at posting time
+    expect(spy.commitRuns).toHaveLength(0);
+    await pushCommitWith(f, "README.md", "calc\n", "docs");
+    await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));            // the repair lease, on the new head
+    await processNextSubmission(c2);
+    await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));            // a second repair, on the same head
+    await processNextSubmission(c2);
+    expect(spy.commitRuns).toHaveLength(1);
+});
+
+it("rejects with reason resource when two runs fault and the base passes its run", async () => {
+    const { ctx, f, ann } = t;
+    const c2 = { ...ctx, checker: { checkSubmission: async () => FAULT, checkCommit: (r: CommitCheckRequest) => ctx.checker.checkCommit(r) } };
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission(c2)).toEqual({ kind: "checked", submission: s.submission, verdict: "REJECTED" });
+    expect(await latestVerdict(t, s.submission)).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "fault_twice" }] });
+    expect(await unitStatus(t, "U-calc-0001")).toBe("held");
+});
+
+it("keeps the submission in checking during the run on the base, so a crash there can be requeued", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    let stateDuringBaseRun = "";
+    const c2 = { ...ctx, checker: {
+        checkSubmission: async () => FAULT,
+        checkCommit: async (r: CommitCheckRequest) => { stateDuringBaseRun = await submissionState(t, s.submission); return ctx.checker.checkCommit(r); },
+    } };
+    await processNextSubmission(c2);
+    await processNextSubmission(c2);
+    expect(stateDuringBaseRun).toBe("checking");
+});
+
+it("stops the intake and alerts the owner, with no blame, when the base also faults", async () => {
+    const { ctx, f, ann, bob, owner } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    await submitPatch(t, bob, await f.makePatch(writeSub));
+    const c2 = { ...ctx, checker: alwaysFaults() };
+    expect(await processNextSubmission(c2)).toEqual({ kind: "fault", submission: s.submission });
+    expect(await processNextSubmission(c2)).toEqual({ kind: "stopped", cause: "checker_fault" });
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "stopped", cause: "checker_fault" });
+    expect(await submissionState(t, s.submission)).toBe("queued");
+    expect((await ctx.db.query("SELECT count(*)::int AS n FROM verdicts")).rows[0].n).toBe(0);
+    expect(await alertKinds(t)).toEqual(["intake_stopped"]);
+    await resumePart(ctx, owner.id, "intake");
+    expect(await processNextSubmission(ctx)).toEqual({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+});
+
+it("gives the fault count 0 again after the cause checker_fault, also after a rebuild", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const c2 = { ...ctx, checker: alwaysFaults() };
+    await processNextSubmission(c2);
+    await processNextSubmission(c2);
+    expect(await faultCount(s.submission)).toBe(0);
+    await rebuildProjections(ctx.db);
+    expect(await faultCount(s.submission)).toBe(0);
+    expect(await submissionState(t, s.submission)).toBe("queued");
+});
+
+it("does not count a disk_low result of the run on the base as a fault of the submission", async () => {
+    const { ctx, f, ann } = t;
+    await pushCommitWith(f, "README.md", "calc\n", "docs");
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const low: CheckerBackend = {
+        checkSubmission: (r) => ctx.checker.checkSubmission(r),
+        checkCommit: (r) => diskLow().checkCommit(r),
+    };
+    expect(await processNextSubmission({ ...ctx, checker: low })).toEqual({ kind: "idle" });
+    expect(await faultCount(s.submission)).toBe(0);
+    expect(await submissionState(t, s.submission)).toBe("queued");
 });

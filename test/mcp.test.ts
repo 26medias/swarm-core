@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import http from "node:http";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +13,7 @@ import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
 import { joinInput, takeUnit } from "./helpers/scenario";
 import { call, callRaw, connect, startTestServer } from "./helpers/wire";
+import { chunkedUpload } from "./helpers/chunkedUpload";
 
 let t: TestCtx;
 let server: { url: string; close(): Promise<void> };
@@ -81,35 +81,12 @@ it("refuses an upload with the token of another lease, and an upload that is too
     expect((await fetch(url, { method: "PUT", body: Buffer.alloc(1048577), headers: { authorization: `Bearer ${a.lease.token}` } })).status).toBe(413);
 });
 
-/** Sends a chunked body (no content-length) in 64 KiB chunks until the server answers or `max` bytes are sent. */
-function chunkedUpload(url: string, headers: Record<string, string>, max: number): Promise<{ status: number; sent: number }> {
-    return new Promise((resolve, reject) => {
-        const u = new URL(url);
-        let sent = 0;
-        let done = false;
-        const req = http.request({ host: u.hostname, port: u.port, path: u.pathname, method: "PUT", headers: { ...headers, "transfer-encoding": "chunked" } }, (res) => {
-            done = true;
-            res.resume();
-            res.on("end", () => resolve({ status: res.statusCode ?? 0, sent }));
-        });
-        req.on("error", (e) => (done ? undefined : reject(e)));
-        const chunk = Buffer.alloc(65536, 0x61);
-        const pump = () => {
-            while (!done && sent < max) {
-                sent += chunk.length;
-                if (!req.write(chunk)) return void req.once("drain", pump);
-            }
-            if (!done) req.end();
-        };
-        pump();
-    });
-}
-
 it("stops the read of a chunked upload at the limit and answers 413 (I7)", async () => {
     const n = await takeUnit(t, t.ann);
     const offered = 64 * 1024 * 1024;
     const r = await chunkedUpload(`${server.url}/v1/leases/${n.lease.id}/patch`, { authorization: `Bearer ${n.lease.token}` }, offered);
-    expect(r.status).toBe(413);
+    // The hub answers 413, or it closes the connection before the client reads the answer (EPIPE, ECONNRESET).
+    expect(r.status === 413 || r.closed, `status ${r.status}, closed ${r.closed}`).toBe(true);
     // The hub answers after it reads a little more than the limit. The socket buffers hold a few megabytes more.
     expect(r.sent).toBeLessThan(16 * t.ctx.config.maxPatchBytes);
 }, 120000);

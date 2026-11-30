@@ -1,4 +1,4 @@
-import type { CheckerBackend } from "../../src/check/checker";
+import type { CheckerBackend, CommitCheckRequest, SubmissionCheckRequest } from "../../src/check/checker";
 import type { VerdictRecord } from "../../src/check/verdict";
 import type { RepositoryBackend } from "../../src/git/repository";
 
@@ -9,6 +9,8 @@ function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}
         headOfMain: () => repo.headOfMain(),
         readFile: (commit, path) => repo.readFile(commit, path),
         buildCommit: (base, patches, message) => repo.buildCommit(base, patches, message),
+        buildChain: (base, items) => repo.buildChain(base, items),
+        makeRevertPatch: (commit) => repo.makeRevertPatch(commit),
         makeAddPatch: (base, files) => repo.makeAddPatch(base, files),
         diffPaths: (base, commit) => repo.diffPaths(base, commit),
         materialize: (commit, dir) => repo.materialize(commit, dir),
@@ -48,33 +50,34 @@ export function failBeforePush(repo: RepositoryBackend): RepositoryBackend {
     });
 }
 
-/** The first `buildCommit` says that the first patch does not apply. */
-export function failsToApplyOnce(repo: RepositoryBackend): RepositoryBackend {
+/**
+ * The first `buildChain` awaits `before` (if given) and says that patch `failedPatch` of item `failedItem` does not
+ * apply. Each later call delegates.
+ */
+export function chainFailsOnce(
+    repo: RepositoryBackend,
+    failedItem: number,
+    failedPatch: number,
+    before?: () => Promise<unknown>,
+): RepositoryBackend {
     let done = false;
     return wrapRepo(repo, {
-        async buildCommit(base, patches, message) {
+        async buildChain(base, items) {
             if (!done) {
                 done = true;
-                return { ok: false, failedIndex: 0 };
+                if (before) await before();
+                return { ok: false, failedItem, failedPatch };
             }
-            return repo.buildCommit(base, patches, message);
+            return repo.buildChain(base, items);
         },
     });
 }
 
-/** The first `buildCommit` says that the second patch (the bundle) does not apply. */
-export function bundleFailsOnce(repo: RepositoryBackend): RepositoryBackend {
-    let done = false;
-    return wrapRepo(repo, {
-        async buildCommit(base, patches, message) {
-            if (!done) {
-                done = true;
-                return { ok: false, failedIndex: 1 };
-            }
-            return repo.buildCommit(base, patches, message);
-        },
-    });
-}
+/** The first `buildChain` says that the patch of the first item does not apply. */
+export const failsToApplyOnce = (repo: RepositoryBackend): RepositoryBackend => chainFailsOnce(repo, 0, 0);
+
+/** The first `buildChain` says that the bundle (the second patch) of the first item does not apply. */
+export const bundleFailsOnce = (repo: RepositoryBackend): RepositoryBackend => chainFailsOnce(repo, 0, 1);
 
 /** The first `fastForwardMain` says `not_fast_forward` and pushes nothing. */
 export function notFastForwardOnce(repo: RepositoryBackend): RepositoryBackend {
@@ -109,6 +112,46 @@ export function alwaysRejects(checker: CheckerBackend): CheckerBackend {
     };
 }
 
+/** Records each request of `checkSubmission` and `checkCommit`, then delegates. It sees only the calls through it. */
+export function spyChecker(inner: CheckerBackend): { checker: CheckerBackend; submissionRuns: SubmissionCheckRequest[]; commitRuns: CommitCheckRequest[] } {
+    const submissionRuns: SubmissionCheckRequest[] = [];
+    const commitRuns: CommitCheckRequest[] = [];
+    const checker: CheckerBackend = {
+        checkSubmission(req) {
+            submissionRuns.push(req);
+            return inner.checkSubmission(req);
+        },
+        checkCommit(req) {
+            commitRuns.push(req);
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return { checker, submissionRuns, commitRuns };
+}
+
+/** Before the first call of that kind, awaits `fn` one time. Then it delegates, now and for each later call. */
+export function beforeRun(inner: CheckerBackend, which: "submission" | "commit", fn: () => Promise<unknown>): CheckerBackend {
+    let done = false;
+    const once = async () => {
+        if (done) return;
+        done = true;
+        await fn();
+    };
+    const checker: CheckerBackend = {
+        async checkSubmission(req) {
+            if (which === "submission") await once();
+            return inner.checkSubmission(req);
+        },
+        async checkCommit(req) {
+            if (which === "commit") await once();
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
 /** `checkSubmission` and `checkCommit` always return a FAULT with the failure `disk_low`, as when the disk is nearly full. */
 export function diskLow(): CheckerBackend {
     const verdict: VerdictRecord = {
@@ -120,4 +163,41 @@ export function diskLow(): CheckerBackend {
         durationMs: 0,
     };
     return { checkSubmission: async () => verdict, checkCommit: async () => verdict };
+}
+
+/** `checkSubmission` and `checkCommit` always return a `FAULT`. */
+export function alwaysFaults(): CheckerBackend {
+    const verdict: VerdictRecord = { class: "FAULT", failures: [], tests: [], logTail: "", runner: "test", durationMs: 0 };
+    return { checkSubmission: async () => verdict, checkCommit: async () => verdict };
+}
+
+/**
+ * Counts the `checkCommit` calls from 1. A call whose number is in `script` returns `REJECTED` (reason `test_failed`,
+ * one failure and one failed test with the id `failingTest`) or `FAULT`. Each other call delegates.
+ * `checkSubmission` always delegates.
+ */
+export function scriptCommitRuns(inner: CheckerBackend, script: Record<number, "fail" | "fault">, failingTest: string): CheckerBackend {
+    let calls = 0;
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            calls += 1;
+            const step = Object.hasOwn(script, calls) ? script[calls] : undefined;
+            if (step === undefined) return inner.checkCommit(req);
+            const verdict: VerdictRecord = step === "fault"
+                ? { class: "FAULT", failures: [], tests: [], logTail: "", runner: "test", durationMs: 0 }
+                : {
+                    class: "REJECTED",
+                    reason: "test_failed",
+                    failures: [{ name: failingTest }],
+                    tests: [{ id: failingTest, outcome: "failed" }],
+                    logTail: "",
+                    runner: "test",
+                    durationMs: 0,
+                };
+            return verdict;
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
 }

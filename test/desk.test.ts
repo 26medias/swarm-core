@@ -263,10 +263,10 @@ it("gives a unit whose dependency did not land only after the dependency landed"
     const u = await testCtx();                           // a new schema with no units
     try {
         const dependent = { ...u.unit2, id: "U-calc-0005", deps: ["U-calc-0001"] };
-        await postUnit(u.ctx, u.owner.id, dependent, []);
+        await postUnit(u.ctx, u.owner.id, dependent, [{ name: "sub.test.mjs", content: u.subTest }]);
         const first = await next(u.ctx, u.ann.id, (await join(u.ctx, u.ann.id, joinInput)).session, {});
         expect(first).toMatchObject({ kind: "none", reason: "no_ready_unit" });
-        await postUnit(u.ctx, u.owner.id, u.unit1, []);
+        await postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);
         const second = await next(u.ctx, u.bob.id, (await join(u.ctx, u.bob.id, joinInput)).session, {});
         if (second.kind !== "unit") throw new Error("expected a unit");
         expect(second.unit.id).toBe("U-calc-0001");      // the dependent unit was posted first, and it is skipped

@@ -12,6 +12,8 @@ export interface FixtureRepo {
     repo: LocalGitRepository;
     /** Clones the bare repository at `head`, runs `edit` in the clone, and returns the patch of the change. */
     makePatch(edit: (workDir: string) => Promise<void>): Promise<Buffer>;
+    /** The same as `makePatch`, with a checkout of `base` in place of `head`. */
+    makePatchAt(base: string, edit: (workDir: string) => Promise<void>): Promise<Buffer>;
     cleanup(): Promise<void>;
 }
 
@@ -33,22 +35,24 @@ export async function makeFixtureRepo(): Promise<FixtureRepo> {
         // after the clone, so the next fetch must update a reference.
         await repo.headOfMain();
         let count = 0;
+        const makePatchAt = async (base: string, edit: (workDir: string) => Promise<void>): Promise<Buffer> => {
+            const dir = path.join(root, `patch-${count++}`);
+            try {
+                await git(["clone", "--quiet", barePath, dir]);
+                await git(["checkout", "--quiet", "--detach", base], { cwd: dir });
+                await edit(dir);
+                await git(["add", "-A"], { cwd: dir });
+                return await git(["diff", "--cached", "--binary", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"], { cwd: dir });
+            } finally {
+                await rm(dir, { recursive: true, force: true });
+            }
+        };
         return {
             barePath,
             head,
             repo,
-            async makePatch(edit) {
-                const dir = path.join(root, `patch-${count++}`);
-                try {
-                    await git(["clone", "--quiet", barePath, dir]);
-                    await git(["checkout", "--quiet", "--detach", head], { cwd: dir });
-                    await edit(dir);
-                    await git(["add", "-A"], { cwd: dir });
-                    return await git(["diff", "--cached", "--binary", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"], { cwd: dir });
-                } finally {
-                    await rm(dir, { recursive: true, force: true });
-                }
-            },
+            makePatch: (edit) => makePatchAt(head, edit),
+            makePatchAt,
             cleanup,
         };
     } catch (error) {
@@ -84,6 +88,24 @@ export async function pushCommitWith(f: FixtureRepo, file: string, content: stri
         await git(["add", file], { cwd: dir });
         await git(["commit", "--quiet", "-m", message], { cwd: dir });
         await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+}
+
+/**
+ * From a second clone at the head of `main`, runs `edit` (it can delete files), commits all changes with `message`,
+ * pushes to `main`, and returns the new commit. The commit has no trailer, so the lander sees it as foreign.
+ */
+export async function commitToMain(f: FixtureRepo, edit: (workDir: string) => Promise<void>, message: string): Promise<string> {
+    const dir = await mkdtemp(path.join(path.dirname(f.barePath), "foreign-"));
+    try {
+        await git(["clone", "--quiet", f.barePath, dir]);
+        await edit(dir);
+        await git(["add", "-A"], { cwd: dir });
+        await git(["commit", "--quiet", "-m", message], { cwd: dir });
+        await git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], { cwd: dir });
+        return (await git(["rev-parse", "HEAD"], { cwd: dir })).toString().trim();
     } finally {
         await rm(dir, { recursive: true, force: true });
     }

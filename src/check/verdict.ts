@@ -1,5 +1,5 @@
 import * as z from "zod/v4";
-import type { GuardCode } from "../guard";
+import type { GuardCode, PathClass } from "../guard";
 
 export interface Failure {
     name: string;
@@ -8,7 +8,7 @@ export interface Failure {
 }
 
 export interface VerdictRecord {
-    class: "ACCEPTED" | "REJECTED" | "FAULT";
+    class: "ACCEPTED" | "REJECTED" | "FAULT" | "INCONCLUSIVE";
     reason?: "test_failed" | "guard" | "empty" | "interaction" | "resource";
     guardCode?: GuardCode | "does_not_apply";
     failures: Failure[];
@@ -16,7 +16,7 @@ export interface VerdictRecord {
     logTail: string;
     runner: string;
     durationMs: number;
-    pathClass?: "native";
+    pathClass?: PathClass;
 }
 
 const verdictSchema = z.strictObject({

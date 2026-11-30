@@ -43,14 +43,14 @@ const tooLarge = (c: Context) => c.text("too large", 413, { connection: "close" 
 
 /**
  * The status of an error of a lease route. The token is already good here, so a `lease` error
- * means that the lease is not active.
+ * means that the lease is not active, and `stopped` means that the lease is withdrawn.
  */
 function leaseErrorStatus(error: unknown): 409 | 413 | 429 | 507 | null {
     if (!(error instanceof DomainError)) return null;
     if (error.code === "too_large") return 413;
     if (error.code === "upload_limit") return 429;
     if (error.code === "store_full") return 507;
-    if (error.code === "lease") return 409;
+    if (error.code === "lease" || error.code === "stopped") return 409;
     return null;
 }
 
@@ -85,6 +85,21 @@ export function createApp(ctx: Ctx): Hono {
             if (status === null) throw error;
             return c.text(error instanceof Error ? error.message : "error", status);
         }
+    });
+
+    // The role check is here, in the route: a token of an account that is not an owner gets 403.
+    app.put("/v1/owner/patches", async (c) => {
+        const token = bearer(c);
+        const account = token ? await authenticate(ctx, token) : null;
+        if (account === null) return c.text("unauthorized", 401);
+        if (account.role !== "owner") return c.text("forbidden", 403);
+        const max = ctx.config.maxPatchBytes;
+        const declared = Number(c.req.header("content-length"));
+        if (Number.isFinite(declared) && declared > max) return tooLarge(c);
+        const body = await readBodyUpTo(c.req.raw, max);
+        if (body === null) return tooLarge(c);
+        // The store is content-addressed: a second put of the same bytes gives the same hash. No event.
+        return c.json({ patch_sha256: await ctx.store.put(body) });
     });
 
     app.get("/v1/leases/:id/bundle", async (c) => {
