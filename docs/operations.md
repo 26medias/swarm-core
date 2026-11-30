@@ -152,16 +152,19 @@ disk_mb = 4096                  # the growth of /work during the run. Default: 4
   prefix decides the entry. A binary file in a contained path is contained code for the landing rule.
   Git decides if a file is binary (a NUL byte in the first 8000 bytes). A file of a binary type that Git reads
   as text must obey the rules of a text file.
-  The hub checks the type by extension and the size of a binary file. It decodes the file in one case: when
-  the bytes are valid UTF-8, the file is text (a text type with a NUL byte is binary for Git), and a hidden
-  character in it is refused with the code `control_chars`. A real PNG, GLB, or OGG file is not valid UTF-8.
-  A file of only ASCII bytes with a NUL byte is read as text for this rule.
+  The hub checks the type by extension and the size of a binary file. It decodes the file in one case: text that
+  Git calls binary (a NUL byte, a stray byte, or UTF-16). A file is text for this rule when it starts with a UTF-16
+  byte order mark, or when at most 1 % of its bytes (and at least 4) are not valid UTF-8. A hidden character in
+  such a file is refused with the code `control_chars`. A real PNG, GLB, OGG, or WAV file has many invalid bytes, so
+  it is not text. A file of a few ASCII bytes with a NUL byte is read as text. Do not list a code or text type
+  (`.js`, `.json`, `.md`, and so on) in a binary entry: the hub writes a warning when it reads such a manifest.
 - **Patches.** The patch format is `git diff --binary`, and the hub applies it with Git. The step lines that
   `swarm_next` gives to an agent write the patch to a file with `--binary` and upload it with `curl -T`.
 - **Memory of the upload.** The upload route writes the body to a temporary file in the patch store as it
   arrives, and it counts and hashes the bytes on the way. It does not hold the patch in memory. A lease has one
   open upload at a time (a second one gets `429`), the open upload of a lease stops at the byte quota of the lease
-  (`429`), and the open uploads of all leases together hold at most `SWARM_STORE_MAX_BYTES` (`507`). A lease that is
+  (`429`), and the stored blobs and the open uploads of all leases together stay inside `SWARM_STORE_MAX_BYTES`: a
+  body over the free part is hashed and not written, and it passes only when the store already has its bytes (else `507`). A lease that is
   not active gets `409` before the hub reads the body. When the hub starts, it removes the `.tmp-*` files that a
   stop left in the store.
 - **The apply of a patch.** The patch of a binary file can ask Git for much more memory and disk than its size
@@ -170,7 +173,9 @@ disk_mb = 4096                  # the growth of /work during the run. Default: 4
   + 4 x the largest allowed file + 256 MiB. The file size limit is the largest allowed file + 1 MiB. The largest
   allowed file is the maximum of `[limits] max_file_bytes` and each `max_file_bytes` of a binary entry. A patch
   that makes Git stop at a limit is refused with the code `too_large` (a submission), `resource` with the failure
-  `too_large` (in the lander), or `too_large` (an owner change). Measure for a patch of 194 MiB with three random
+  `too_large` (in the lander), or `too_large` (an owner change). A failure of the apply that is not a limit
+  and not a conflict (a full disk, no memory, no permission) is a fault of the hub: the check gives `FAULT`, the
+  lander puts the batch back to the queue, and no verdict is recorded. Measure for a patch of 194 MiB with three random
   files of 50 MiB: Git used 511 MB of memory and needs at least 591 MiB of address space, and the limit is 844 MiB.
   A patch of binary files that are very compressible can inflate to more than the limit: the owner then must
   split it. The lander gives Git the files of the patch store, and it holds no patch in memory. A batch has at most
@@ -180,7 +185,7 @@ disk_mb = 4096                  # the growth of /work during the run. Default: 4
   hub)`. `cpus` has a lower bound of 0.01 (Docker refuses less). The free-space floor (1 GB, the failure
   `disk_low`) does not change.
 - **Sizes of a deployment.** A server with a small disk or little memory needs lower ceilings. Set
-  `SWARM_STORE_MAX_BYTES` below half of the free space of the data disk (the open uploads can use as much again),
+  `SWARM_STORE_MAX_BYTES` below the free space of the data disk (the stored blobs and the open uploads together stay inside it),
   `SWARM_CHECK_MAX_MEMORY_MB` below the memory of the server, and `SWARM_MAX_PATCH_BYTES` and
   `SWARM_MAX_FILE_BYTES` so that 2 x patch + 4 x file + 256 MiB fits in the free memory. The directory `swarm/`
   is always forbidden for a swarm patch, also when the manifest omits it.
