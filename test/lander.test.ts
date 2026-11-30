@@ -251,9 +251,9 @@ it("sends a patch back with the new head as its base when main moved", async () 
     expect((await ctx.db.query("SELECT base_commit FROM submissions WHERE id = $1", [s2])).rows[0].base_commit).toBe(head);
 });
 
-it("resumes after the owner runs the statement of the README on lander_state (N2)", async () => {
+it("resumes after the owner runs the statement of the operations guide on lander_state (N2)", async () => {
     const { ctx, f, ann } = t;
-    const readme = await readFile(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8");
+    const readme = await readFile(fileURLToPath(new URL("../docs/operations.md", import.meta.url)), "utf8");
     const section = readme.slice(readme.indexOf("## When the lander stops"));
     const statement = section.split("\n").find((line) => line.startsWith("UPDATE lander_state"));
     expect(statement).toBe("UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>', stopped_from = NULL WHERE project = '<project id>';");

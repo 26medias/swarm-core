@@ -23,4 +23,6 @@ export interface RepositoryBackend {
     pushStaging(commit: string): Promise<void>;
     fastForwardMain(commit: string): Promise<{ ok: true } | { ok: false; reason: "not_fast_forward" }>;
     trailersSince(commit: string): Promise<{ commit: string; trailers: Record<string, string> }[]>;
+    /** True when `commit` is the head of main or an ancestor of it. False for a commit that the clone does not have. */
+    isOnMain(commit: string): Promise<boolean>;
 }

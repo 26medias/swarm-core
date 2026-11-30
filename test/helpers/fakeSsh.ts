@@ -2,6 +2,9 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { LocalProcessChecker } from "../../src/check/localChecker";
+import { LocalGitRepository, type RemoteOptions } from "../../src/git/localRepo";
+import type { TestCtx } from "./ctx";
 
 export type FakeSshMode = "normal" | "hang-before" | "hang-after" | "fetch-slow" | "fetch-fail";
 
@@ -77,4 +80,33 @@ export async function fakeSsh(): Promise<FakeSsh> {
         },
         cleanup: () => rm(dir, { recursive: true, force: true }),
     };
+}
+
+const scratchDirs = new WeakMap<LocalGitRepository, string>();
+let remoteCount = 0;
+
+/** The scratch directory that `remoteOver` gave to a backend. The clone of the backend is `<scratch>/clone`. */
+export function scratchOf(repo: LocalGitRepository): string {
+    const scratch = scratchDirs.get(repo);
+    if (scratch === undefined) throw new Error("this backend does not come from remoteOver");
+    return scratch;
+}
+
+/**
+ * A remote-mode backend for `ssh://fake<bare path of the fixture>`. The public URL is `https://example.invalid/calc.git`,
+ * and `fetchIntervalMs` is 0; `options` override these. The scratch directory is in the directory of the fixture, so
+ * `t.drop()` removes it. The backend becomes `t.ctx.repo`, and `t.ctx.checker` is a new checker over it.
+ */
+export function remoteOver(t: TestCtx, fake: FakeSsh, options: Partial<RemoteOptions> = {}): LocalGitRepository {
+    const scratch = path.join(path.dirname(t.f.barePath), `scratch-remote-${remoteCount++}`);
+    const repo = new LocalGitRepository(`ssh://fake${t.f.barePath}`, scratch, {
+        publicUrl: "https://example.invalid/calc.git",
+        ssh: { keyPath: fake.keyPath, knownHostsPath: fake.knownHostsPath, program: fake.program },
+        fetchIntervalMs: 0,
+        ...options,
+    });
+    scratchDirs.set(repo, scratch);
+    t.ctx.repo = repo;
+    t.ctx.checker = new LocalProcessChecker(repo, { sandbox: "none" });
+    return repo;
 }

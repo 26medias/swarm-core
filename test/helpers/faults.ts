@@ -17,6 +17,7 @@ function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}
         pushStaging: (commit) => repo.pushStaging(commit),
         fastForwardMain: (commit) => repo.fastForwardMain(commit),
         trailersSince: (commit) => repo.trailersSince(commit),
+        isOnMain: (commit) => repo.isOnMain(commit),
         ...over,
     };
 }
