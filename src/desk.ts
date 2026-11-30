@@ -188,34 +188,55 @@ async function expireIfDue(ctx: Ctx, tx: pg.PoolClient, lease: Record<string, an
     return true;
 }
 
+/** Thrown inside the unlocked path of `withLease` when the lease is due: the call runs again with the project lock. */
+class NeedsProjectLock extends Error {}
+
 /**
  * In one transaction: locks the lease row, expires the lease if its time passed (the record is
  * committed with the transaction, so an answer that is a refusal cannot undo it), and runs `act`
  * on a lease that is still active.
+ *
+ * LOCK ORDER: a record of `lease.expired` or `lease.released` updates `units` after the lease row. A stop holds the
+ * project lock, updates `units`, and then updates `leases`. So each transaction that can record one of them takes
+ * `lockProject` BEFORE the lease row. With `lockFirst` it does that at once (`release`). Else (`useLease`, `beat`)
+ * it reads the timer with the lease row locked and with no project lock: a lease that is not due is only renewed,
+ * which touches `lease_timers` only. A lease that is due makes the transaction roll back and run again with
+ * `lockProject` first.
  */
 async function withLease<T>(
     ctx: Ctx,
     token: string,
     act: (tx: pg.PoolClient, lease: LeaseRow, now: Date) => Promise<T>,
     otherwise: (lease: LeaseRow) => T,
+    opts: { lockFirst?: boolean } = {},
 ): Promise<T> {
     const id = verifyToken(ctx, token);
     if (id === null) throw new DomainError("lease", "bad token");
-    return withTx(ctx.db, async (tx) => {
-        const found = await tx.query(
-            `SELECT l.*, t.expires_at
-             FROM leases l LEFT JOIN lease_timers t ON t.lease = l.id
-             WHERE l.id = $1 FOR UPDATE OF l`,
-            [id],
-        );
-        if (!found.rowCount) throw new DomainError("lease", "unknown lease");
-        const now = ctx.clock();
-        const row = found.rows[0];
-        if (await expireIfDue(ctx, tx, row, now)) return otherwise({ ...toLeaseRow(row), state: "expired" });
-        const lease = toLeaseRow(row);
-        if (lease.state !== "active") return otherwise(lease);
-        return act(tx, lease, now);
-    });
+    const attempt = (locked: boolean): Promise<T> =>
+        withTx(ctx.db, async (tx) => {
+            if (locked) await lockProject(tx, ctx.config.projectId);
+            const found = await tx.query(
+                `SELECT l.*, t.expires_at
+                 FROM leases l LEFT JOIN lease_timers t ON t.lease = l.id
+                 WHERE l.id = $1 FOR UPDATE OF l`,
+                [id],
+            );
+            if (!found.rowCount) throw new DomainError("lease", "unknown lease");
+            const now = ctx.clock();
+            const row = found.rows[0];
+            if (!locked && row.state === "active" && row.expires_at < now) throw new NeedsProjectLock();
+            if (await expireIfDue(ctx, tx, row, now)) return otherwise({ ...toLeaseRow(row), state: "expired" });
+            const lease = toLeaseRow(row);
+            if (lease.state !== "active") return otherwise(lease);
+            return act(tx, lease, now);
+        });
+    if (opts.lockFirst) return attempt(true);
+    try {
+        return await attempt(false);
+    } catch (error) {
+        if (!(error instanceof NeedsProjectLock)) throw error;
+        return attempt(true);
+    }
 }
 
 async function renew(ctx: Ctx, tx: pg.PoolClient, lease: LeaseRow, now: Date): Promise<Date> {
@@ -280,6 +301,7 @@ export async function release(
             return { state: "released" };
         },
         (lease) => ({ state: lease.state }),
+        { lockFirst: true },
     );
 }
 
@@ -293,6 +315,7 @@ export async function expireLeases(ctx: Ctx): Promise<number> {
     let expired = 0;
     for (const { id } of due.rows) {
         const done = await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId); // the lock order: the project lock before the lease row
             const found = await tx.query(
                 `SELECT l.*, t.expires_at
                  FROM leases l LEFT JOIN lease_timers t ON t.lease = l.id
