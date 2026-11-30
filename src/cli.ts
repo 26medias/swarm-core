@@ -147,6 +147,11 @@ async function main(argv: string[]): Promise<void> {
         await rm(scratch, { recursive: true, force: true });
         const ctx = await buildCtx(process.env, scratchName);
         try {
+            // A stop in the middle of an upload leaves `.tmp-*` files. The lock is ours, so no upload runs now.
+            if (serving) {
+                const removed = await ctx.store.removeTemporaryFiles();
+                if (removed > 0) console.log(`removed ${removed} temporary upload files of an earlier run`);
+            }
             const output = await runCli(argv, ctx);
             if (output !== "") console.log(output);
         } finally {

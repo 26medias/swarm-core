@@ -26,6 +26,9 @@ async function patchLimit(ctx: Ctx, lease: LeaseRow): Promise<number> {
     return (await loadManifestAt(ctx, lease.baseCommit)).limits.maxPatchBytes;
 }
 
+/** The header of an answer that the hub gives before it reads the body: the hub closes the connection. */
+const CLOSE = { connection: "close" } as const;
+
 /** The answer to a body that is too large. The hub closes the connection, so it reads no more of the body. */
 const tooLarge = (c: Context) => c.text("too large", 413, { connection: "close" });
 
@@ -42,9 +45,49 @@ function leaseErrorStatus(error: unknown): 409 | 413 | 429 | 507 | null {
     return null;
 }
 
+/**
+ * What the lease route may stream to temporary files at one time (in this process). `stage` writes the whole body before
+ * `storePatchForLease` checks the quotas, so the route must limit the bytes in the open uploads first:
+ * one open upload for each lease, and in all at most the free part of the store.
+ */
+class UploadGate {
+    private readonly leases = new Set<string>();
+    private bytes = 0;
+
+    /** Takes a place for the lease, or returns null when the lease has an open upload. */
+    enter(lease: string): boolean {
+        if (this.leases.has(lease)) return false;
+        this.leases.add(lease);
+        return true;
+    }
+
+    leave(lease: string): void {
+        this.leases.delete(lease);
+    }
+
+    get openBytes(): number {
+        return this.bytes;
+    }
+
+    reserve(bytes: number): void {
+        this.bytes += bytes;
+    }
+
+    release(bytes: number): void {
+        this.bytes -= bytes;
+    }
+}
+
+/** The bytes that the uploads of the lease hold (the quota of the lease counts them). */
+async function leaseBytes(ctx: Ctx, lease: string): Promise<number> {
+    const own = await ctx.db.query("SELECT coalesce(sum(bytes), 0) AS b FROM uploads WHERE lease = $1", [lease]);
+    return Number(own.rows[0].b);
+}
+
 export function createApp(ctx: Ctx): Hono {
     const app = new Hono();
     const mcp = createMcp(ctx);
+    const gate = new UploadGate();
 
     app.get("/healthz", (c) => c.text("ok"));
 
@@ -60,19 +103,45 @@ export function createApp(ctx: Ctx): Hono {
     app.put("/v1/leases/:id/patch", async (c) => {
         const auth = await leaseAuth(ctx, c);
         if (auth === null) return c.text("unauthorized", 401);
+        // A lease that is not active gets its answer before the hub reads the body.
+        if (auth.lease.state !== "active") {
+            return c.text(auth.lease.state === "withdrawn" ? "stopped: the lease is withdrawn" : `lease: the lease is ${auth.lease.state}`, 409, CLOSE);
+        }
         const max = await patchLimit(ctx, auth.lease);
         const declared = Number(c.req.header("content-length"));
         if (Number.isFinite(declared) && declared > max) return tooLarge(c);
-        // The body goes to a temporary file as it arrives: the hub never holds the whole patch in memory.
-        const staged = await ctx.store.stage(c.req.raw.body, max);
-        if (staged === null) return tooLarge(c);
+        // The body goes to a temporary file as it arrives: the hub never holds the whole patch in memory. The
+        // temporary files of the open uploads stay inside the quota of the lease and the free part of the store.
+        if (!gate.enter(auth.lease.id)) return c.text("upload_limit: this lease has an upload that is still open", 429, CLOSE);
+        let reserved = 0;
         try {
-            const { patchSha256 } = await storePatchForLease(ctx, auth.token, staged);
-            return c.json({ patch_sha256: patchSha256 });
-        } catch (error) {
-            const status = leaseErrorStatus(error);
-            if (status === null) throw error;
-            return c.text(error instanceof Error ? error.message : "error", status);
+            const leaseLeft = ctx.config.maxLeaseUploadBytes - (await leaseBytes(ctx, auth.lease.id));
+            if (leaseLeft <= 0) return c.text(`upload_limit: a lease can upload at most ${ctx.config.maxLeaseUploadBytes} bytes`, 429, CLOSE);
+            // A blob that the store has already adds no bytes, so the hub cannot tell before the end of the body
+            // whether the store has room. It limits the temporary files instead: the open uploads together can
+            // hold at most `maxStoreBytes` bytes. `storePatchForLease` checks the store itself.
+            const cap = Math.min(max, leaseLeft);
+            if (gate.openBytes > 0 && gate.openBytes + cap > ctx.config.maxStoreBytes) {
+                return c.text(`store_full: the open uploads hold ${gate.openBytes} bytes, the limit is ${ctx.config.maxStoreBytes}`, 507, CLOSE);
+            }
+            gate.reserve(cap);
+            reserved = cap;
+            const staged = await ctx.store.stage(c.req.raw.body, cap);
+            if (staged === null) {
+                if (cap === max) return tooLarge(c);
+                return c.text(`upload_limit: a lease can upload at most ${ctx.config.maxLeaseUploadBytes} bytes`, 429, CLOSE);
+            }
+            try {
+                const { patchSha256 } = await storePatchForLease(ctx, auth.token, staged);
+                return c.json({ patch_sha256: patchSha256 });
+            } catch (error) {
+                const status = leaseErrorStatus(error);
+                if (status === null) throw error;
+                return c.text(error instanceof Error ? error.message : "error", status);
+            }
+        } finally {
+            gate.release(reserved);
+            gate.leave(auth.lease.id);
         }
     });
 

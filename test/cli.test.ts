@@ -53,6 +53,21 @@ it("refuses a second serve with the same data directory, and changes nothing (I3
     expect(existsSync(lockOf(env)), "a clean stop removes the lock").toBe(false);
 }, 120000);
 
+it("serve removes the temporary upload files of an earlier run at the start, and keeps the blobs", async () => {
+    const env = await hubEnv(t);
+    const store = path.join(env.SWARM_DATA_DIR, "patches");
+    await mkdir(store, { recursive: true });
+    const blob = "a".repeat(64);
+    await writeFile(path.join(store, ".tmp-0000"), "half of an upload");
+    await writeFile(path.join(store, ".tmp-1111"), "another half");
+    await writeFile(path.join(store, blob), "a stored patch");
+    const hub = startCli(["serve"], env);
+    expect(await hub.ready, hub.stderr()).not.toBeNull();
+    expect((await readdir(store)).sort()).toEqual([blob]);
+    expect(hub.stdout()).toContain("removed 2 temporary upload files");
+    expect(await stopCli(hub)).toBe(0);
+}, 120000);
+
 it("takes over a lock whose process is gone (I3)", async () => {
     const env = await hubEnv(t);
     const gone = spawnSync(process.execPath, ["-e", "0"]).pid;
