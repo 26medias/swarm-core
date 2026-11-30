@@ -110,3 +110,13 @@ export function remoteOver(t: TestCtx, fake: FakeSsh, options: Partial<RemoteOpt
     t.ctx.checker = new LocalProcessChecker(repo, { sandbox: "none" });
     return repo;
 }
+
+/**
+ * The secret lines of an OpenSSH private key file: lines 3 to n-1, each with 20 characters or more. Line 1 is the BEGIN
+ * line, line 2 is a constant header that is the same for each ed25519 key without a passphrase, and line n is the END
+ * line. A test gives these lines to a search. It never puts one of them in an assertion message.
+ */
+export async function keySecretLines(keyFile: string): Promise<string[]> {
+    const lines = (await readFile(keyFile, "utf8")).split("\n").filter((line) => line !== "");
+    return lines.slice(2, -1).filter((line) => line.length >= 20);
+}

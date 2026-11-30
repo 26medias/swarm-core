@@ -170,3 +170,31 @@ docker compose -f compose.dev.yml up -d db
 npm test
 npm run typecheck
 ```
+
+### Tests that use GitHub
+
+The normal suite never uses the network. The file `test/github.test.ts` tests the repository backend on a
+real GitHub repository. It runs only when `SWARM_GITHUB_TEST=1`. Without the variable, its 3 tests are skipped.
+
+The tests need a repository (default: `26medias/swarm-core-fixture`) and a deploy key with write access on
+this computer (default: `~/.ssh/swarm-dev`). Set `SWARM_GITHUB_TEST_REMOTE` and `SWARM_GITHUB_TEST_KEY` to use
+other values. The host keys are pinned in `deploy/github_known_hosts`.
+
+```bash
+SWARM_GITHUB_TEST=1 npx vitest run test/github.test.ts
+```
+
+The tests never push to `main`. They push only to branches `swarm-test/<time>-<random>` and
+`swarm-test/<time>-<random>-staging`, and delete them at the end. A run that starts deletes the branches
+of an earlier interrupted run that are older than one day. To see whether a test branch is left:
+
+```bash
+git ls-remote https://github.com/26medias/swarm-core-fixture.git 'refs/heads/swarm-test/*'
+```
+
+After an interrupted run, delete the left-over test branches (this needs write access to the repository):
+
+```bash
+git ls-remote git@github.com:26medias/swarm-core-fixture.git 'refs/heads/swarm-test/*' | cut -f2 \
+    | sed 's|^|:|' | xargs -r git push git@github.com:26medias/swarm-core-fixture.git
+```
