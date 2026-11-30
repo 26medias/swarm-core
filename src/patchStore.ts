@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "./errors";
 
@@ -102,6 +102,48 @@ export class PatchStore {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
             throw error;
         }
+    }
+
+    /**
+     * The path of the file of a blob, or null when the blob is not there or the name is not 64 hex characters. Git can
+     * read the file, so the hub need not hold a large patch in memory.
+     */
+    async pathOf(sha256: string): Promise<string | null> {
+        return (await this.sizeOf(sha256)) === null ? null : path.join(this.dir, sha256);
+    }
+
+    /** The size of a blob in bytes, or null when the blob is not there or the name is not 64 hex characters. */
+    async sizeOf(sha256: string): Promise<number | null> {
+        if (!SHA256_HEX.test(sha256)) return null;
+        try {
+            const info = await stat(path.join(this.dir, sha256));
+            return info.isFile() ? info.size : null;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+            throw error;
+        }
+    }
+
+    /**
+     * Removes each temporary file (`.tmp-*`) of the store. A hub that stopped in the middle of an upload leaves such a
+     * file. Call it only while no upload runs: when the hub starts, after it takes the lock of the data directory.
+     * Returns the number of files that it removed.
+     */
+    async removeTemporaryFiles(): Promise<number> {
+        let names: string[];
+        try {
+            names = await readdir(this.dir);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+            throw error;
+        }
+        let removed = 0;
+        for (const name of names) {
+            if (!name.startsWith(".tmp-")) continue;
+            await rm(path.join(this.dir, name), { force: true });
+            removed += 1;
+        }
+        return removed;
     }
 
     /** Removes a blob. Returns false when it is not there or the name is not 64 hex characters. */

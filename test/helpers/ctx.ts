@@ -83,6 +83,8 @@ export async function testCtx(options: { planner?: boolean; config?: Partial<Con
             secret: "test-secret-0123456789abcdef0123456789abcdef",
             leaseTtlS: 900,
             maxPatchBytes: 1048576,
+            maxFileBytes: 209715200,
+            maxBatchBytes: 419430400,
             maxLeaseUploads: 20,
             maxLeaseUploadBytes: 8 * 1024 * 1024,
             maxStoreBytes: 1024 * 1024 * 1024,

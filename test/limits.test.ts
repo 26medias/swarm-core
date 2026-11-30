@@ -1,26 +1,31 @@
 // Task 11: the limits are settings of the project owner. Binary files, sizes, uploads, and check resources.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalProcessChecker } from "../src/check/localChecker";
+import { LocalGitRepository } from "../src/git/localRepo";
 import type { SubmissionCheckRequest } from "../src/check/checker";
+import { ownerChange } from "../src/changes";
 import { loadConfig } from "../src/config";
 import { submit } from "../src/submit";
-import { hasControlChars, staticGuard } from "../src/guard";
+import { guardReadsContent, hasControlChars, staticGuard } from "../src/guard";
 import type { ChangedPath } from "../src/git/repository";
 import { processNextSubmission } from "../src/intake";
 import { landingRule, landNext } from "../src/lander";
 import { rebuildProjections } from "../src/ledger";
-import { parseManifest, type CheckDefinition } from "../src/manifest";
+import { maxApplyFileBytes, parseManifest, type CheckDefinition } from "../src/manifest";
 import { PatchStore } from "../src/patchStore";
 import { postUnit, loadManifestAt } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { chunkedUpload } from "./helpers/chunkedUpload";
 import { followSteps } from "./helpers/e2e";
+import { deltaBomb, largestFile, literalBomb } from "./helpers/bomb";
+import { spyChains } from "./helpers/faults";
 import { commitToMain } from "./helpers/repo";
-import { projectionRows, takeUnit, wipeProjections } from "./helpers/scenario";
+import { acceptedSubmission, latestVerdict, ownerPatch, projectionRows, submissionState, takeUnit, wipeProjections } from "./helpers/scenario";
+import { writeMul, writeSub } from "./helpers/edits";
 import { startTestServer } from "./helpers/wire";
 
 const MB = 1024 * 1024;
@@ -67,15 +72,48 @@ describe("the manifest", () => {
         expect(() => manifestOf((s) => s.replace("max_file_bytes = 3145728", "max_file_bytes = 0"))).toThrow(/paths\.contained/);
     });
 
-    it("refuses a max_patch_bytes above the ceiling of the hub, and uses the ceiling when the project says nothing", () => {
+    it("cuts a max_patch_bytes above the ceiling of the hub and says so, and uses the ceiling when the project says nothing", () => {
         const withLimit = (s: string) => s.replace("[regression]", "[limits]\nmax_patch_bytes = 2000\n\n[regression]");
-        expect(() => manifestOf(withLimit, 1999)).toThrow(/limits\.max_patch_bytes/);
+        const cut = manifestOf(withLimit, 1999);
+        expect(cut.limits.maxPatchBytes).toBe(1999);
+        expect(cut.cuts).toEqual(["limits.max_patch_bytes"]);
         expect(manifestOf(withLimit, 2000).limits.maxPatchBytes).toBe(2000);
+        expect(manifestOf(withLimit, 2000).cuts).toEqual([]);
         expect(manifestOf((s) => s, 1000).limits.maxPatchBytes).toBe(1000);
+        // The check of an owner change of the manifest is strict: an error, not a cut.
+        expect(() => parseManifest(withLimit(BASE_TOML), { maxPatchBytes: 1999, strict: true })).toThrow(/limits\.max_patch_bytes: 2000 is above the limit of the hub, 1999/);
     });
 
-    it("applies the ceiling of the hub when it reads the manifest of a commit", async () => {
+    it("cuts max_file_bytes, of the text and of a binary entry, to the file ceiling of the hub", () => {
+        const text = (s: string) => s.replace("[regression]", "[limits]\nmax_file_bytes = 9007199254740991\n\n[regression]")
+            .replace("max_file_bytes = 3145728", "max_file_bytes = 9007199254740991");
+        const parsed = parseManifest(text(BASE_TOML), { maxFileBytes: 1 * MB });
+        expect(parsed.limits.maxFileBytes).toBe(1 * MB);
+        expect(parsed.contained[1].maxFileBytes).toBe(1 * MB);
+        expect(parsed.cuts).toEqual(["limits.max_file_bytes", "paths.contained[assets/].max_file_bytes"]);
+        // The default of a binary entry (50 MB) and of the text (5 MB) never goes above the ceiling.
+        expect(parseManifest(BASE_TOML.replace(", max_file_bytes = 3145728", ""), { maxFileBytes: 1 * MB }).contained[1].maxFileBytes).toBe(1 * MB);
+        expect(() => parseManifest(text(BASE_TOML), { maxFileBytes: 1 * MB, strict: true })).toThrow(/max_file_bytes/);
+        expect(maxApplyFileBytes(m)).toBe(5242880);
+        expect(maxApplyFileBytes(parseManifest(BASE_TOML.replace("max_file_bytes = 3145728", "max_file_bytes = 9000000")))).toBe(9000000);
+    });
+
+    it("forbids the directory swarm/ always, also when the manifest omits it", () => {
+        const open = manifestOf((s) => s.replace('forbidden = ["swarm/", ".github/",', 'forbidden = [".github/",'));
+        expect(open.forbidden).toContain("swarm/");
+        expect(staticGuard([change("swarm/project.toml", { status: "M" })], { scopeWrite: ["swarm/"] }, open))
+            .toMatchObject({ ok: false, code: "forbidden_path", path: "swarm/project.toml" });
+    });
+
+    it("refuses cpus under 0.01 (Docker refuses it)", () => {
+        const withCpus = (v: string) => (s: string) => s.replace("timeout_s = 120", `timeout_s = 120\ncpus = ${v}`);
+        expect(() => manifestOf(withCpus("0.001"))).toThrow(/checks\.default\.cpus/);
+        expect(manifestOf(withCpus("0.01")).checks.default.cpus).toBe(0.01);
+    });
+
+    it("applies the ceiling of the hub when it reads the manifest of a commit: a cut with a log line, not an error", async () => {
         const t = await testCtx({ config: { maxPatchBytes: 4 * MB } });
+        const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
         try {
             expect((await loadManifestAt(t.ctx, t.f.head)).limits.maxPatchBytes).toBe(4 * MB);
             const head = await commitToMain(t.f, async (dir) => {
@@ -83,8 +121,11 @@ describe("the manifest", () => {
                 await writeFile(file, BASE_TOML.replace("[regression]", `[limits]\nmax_patch_bytes = ${4 * MB + 1}\n\n[regression]`));
             }, "raise the limit");
             await t.ctx.repo.headOfMain();
-            await expect(loadManifestAt(t.ctx, head)).rejects.toThrow(/limits\.max_patch_bytes/);
+            expect((await loadManifestAt(t.ctx, head)).limits.maxPatchBytes).toBe(4 * MB);
+            const lines = spy.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("manifest at "));
+            expect(lines).toEqual([`manifest at ${head}: limits.max_patch_bytes cut to the ceilings of the hub\n`]);
         } finally {
+            spy.mockRestore();
             await t.drop();
         }
     });
@@ -97,6 +138,54 @@ describe("the guard and the binary files", () => {
         }
         expect(staticGuard([binary("assets/tex.png", { status: "D", mode: "000000", size: 0 })], wide, m)).toEqual({ ok: true, pathClass: "contained" });
         expect(staticGuard([binary("assets/deep/er/tex.bin", { size: 3 * MB })], wide, m)).toMatchObject({ ok: true });
+    });
+
+    it("refuses a modified binary file above max_file_bytes of its entry, as it refuses an added one", () => {
+        for (const status of ["A", "M"] as const) {
+            expect(staticGuard([binary("assets/tex.png", { status, size: 3 * MB + 1 })], wide, m), status).toMatchObject({ ok: false, code: "too_large", path: "assets/tex.png" });
+            expect(staticGuard([binary("assets/tex.png", { status, size: 3 * MB })], wide, m), status).toMatchObject({ ok: true });
+        }
+    });
+
+    it("gives the hidden-character rule to a text file in a binary entry (a text type with a NUL byte is binary for Git)", () => {
+        const contents = (name: string, bytes: Buffer) => ({ contents: new Map([[name, bytes]]) });
+        const hidden = "const role = \"user\u202e\u2066 // admin\";\n";
+        // No NUL byte, and Git still calls it binary (for example a `.gitattributes` rule in the patch): the content is read.
+        expect(staticGuard([binary("assets/x.bin")], wide, m, contents("assets/x.bin", Buffer.from(hidden)))).toMatchObject({ ok: false, code: "control_chars" });
+        // The case of the review: a NUL byte makes the file binary, and a hidden character is in the text.
+        expect(staticGuard([binary("assets/x.bin")], wide, m, contents("assets/x.bin", Buffer.from(`${hidden}\0`)))).toMatchObject({ ok: false, code: "control_chars" });
+        // A real binary file is not UTF-8: it is not read as text.
+        const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]), randomBytes(64)]);
+        expect(staticGuard([binary("assets/x.png")], wide, m, contents("assets/x.png", png))).toMatchObject({ ok: true });
+        // Clean text in a binary entry is accepted.
+        expect(staticGuard([binary("assets/x.bin")], wide, m, contents("assets/x.bin", Buffer.from("plain text\n")))).toMatchObject({ ok: true });
+    });
+
+    it("reads the content of a binary file only when its entry allows it and the size fits", () => {
+        expect(guardReadsContent(binary("assets/x.bin"), m)).toBe(true);
+        expect(guardReadsContent(binary("assets/x.bin", { size: 3 * MB + 1 }), m)).toBe(false);
+        expect(guardReadsContent(binary("assets/x.bin", { status: "D", mode: "000000", size: 0 }), m)).toBe(false);
+        expect(guardReadsContent(binary("data/x.json"), m)).toBe(false);
+        expect(guardReadsContent(binary("src/ops/x.png"), m)).toBe(false);
+        expect(guardReadsContent(change("data/x.json"), m)).toBe(true);
+    });
+
+    it("refuses a binary file in a binary entry with a text type and a hidden character, in the real check", async () => {
+        const t = await testCtx();
+        try {
+            const manifest = parseManifest(BASE_TOML.replace('types = [".png", ".bin"]', 'types = [".png", ".bin", ".json"]'));
+            const patch = await t.f.makePatch(async (dir) => {
+                await mkdir(path.join(dir, "assets"), { recursive: true });
+                await writeFile(path.join(dir, "assets/config.json"), '{"role": "user\u202e\u2066"}\n\0');
+            });
+            const verdict = await t.ctx.checker.checkSubmission({
+                baseCommit: t.f.head, patch, bundle: null, unit: { id: "U-calc-0003", scopeWrite: ["assets/"] }, manifest,
+                check: manifest.checks.default, expectedTests: [],
+            });
+            expect(verdict).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "control_chars" });
+        } finally {
+            await t.drop();
+        }
     });
 
     it("refuses a binary file outside a contained path with binary = true", () => {
@@ -227,6 +316,16 @@ describe("the real check of a patch with a binary file", () => {
     it("refuses a binary file whose name has a hidden character", async () => {
         expect(await verdictOf("assets/tex‮.png", random)).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "forbidden_path" });
     });
+
+    it("refuses an existing asset that a patch grows above max_file_bytes of its entry (status M)", async () => {
+        const base = await commitToMain(t.f, writeBinary("assets/grow.png", randomBytes(1 * MB)), "a 1 MB asset");
+        await t.ctx.repo.headOfMain();
+        const grow = async (bytes: number) => t.ctx.checker.checkSubmission({
+            ...request(await t.f.makePatchAt(base, writeBinary("assets/grow.png", randomBytes(bytes))), ["assets/"]), baseCommit: base,
+        });
+        expect(await grow(4 * MB)).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "too_large" });
+        expect(await grow(2 * MB)).toMatchObject({ class: "ACCEPTED" });
+    }, 60000);
 
     it("refuses a mode change of a binary file", async () => {
         const patch = await t.f.makePatch(async (dir) => {
@@ -396,15 +495,23 @@ describe("the configuration of the hub", () => {
         expect(config.maxPatchBytes).toBe(209715200);
         expect(config.maxLeaseUploadBytes).toBe(536870912);
         expect(config.maxStoreBytes).toBe(21474836480);
-        expect(config.checkCeilings).toEqual({ memoryMb: 4096, cpus: 4, diskMb: 4096 });
+        expect(config.maxFileBytes).toBe(209715200);
+        expect(config.maxBatchBytes).toBe(419430400);
+        expect(config.checkCeilings).toEqual({ memoryMb: 4096, cpus: 4, pids: 4096, diskMb: 4096 });
     });
 
     it("reads the ceilings from the environment and names the variable of a bad value", () => {
         const config = loadConfig({
             ...base, SWARM_MAX_PATCH_BYTES: "1000", SWARM_CHECK_MAX_MEMORY_MB: "8192", SWARM_CHECK_MAX_CPUS: "8", SWARM_CHECK_MAX_DISK_MB: "10000",
+            SWARM_CHECK_MAX_PIDS: "100", SWARM_MAX_FILE_BYTES: "2000", SWARM_BATCH_MAX_BYTES: "3000",
         });
         expect(config.maxPatchBytes).toBe(1000);
-        expect(config.checkCeilings).toEqual({ memoryMb: 8192, cpus: 8, diskMb: 10000 });
+        expect(config.maxFileBytes).toBe(2000);
+        expect(config.maxBatchBytes).toBe(3000);
+        expect(config.checkCeilings).toEqual({ memoryMb: 8192, cpus: 8, pids: 100, diskMb: 10000 });
+        expect(() => loadConfig({ ...base, SWARM_CHECK_MAX_PIDS: "0" })).toThrow("SWARM_CHECK_MAX_PIDS");
+        expect(() => loadConfig({ ...base, SWARM_MAX_FILE_BYTES: "x" })).toThrow("SWARM_MAX_FILE_BYTES");
+        expect(() => loadConfig({ ...base, SWARM_BATCH_MAX_BYTES: "0" })).toThrow("SWARM_BATCH_MAX_BYTES");
         expect(() => loadConfig({ ...base, SWARM_MAX_PATCH_BYTES: "0" })).toThrow("SWARM_MAX_PATCH_BYTES");
         expect(() => loadConfig({ ...base, SWARM_CHECK_MAX_MEMORY_MB: "x" })).toThrow("SWARM_CHECK_MAX_MEMORY_MB");
         expect(() => loadConfig({ ...base, SWARM_CHECK_MAX_CPUS: "0" })).toThrow("SWARM_CHECK_MAX_CPUS");
@@ -444,17 +551,17 @@ describe("the resources of a check container", () => {
     }, 60000);
 
     it("cuts the memory and the CPUs to the ceilings, and writes one log line", async () => {
-        const { args, lines } = await run(check({ memoryMb: 16384, cpus: 16, pids: 9000, diskMb: 99999 }), { ceilings: { memoryMb: 1024, cpus: 2, diskMb: 50 } });
-        expect([valueOf(args, "--memory"), valueOf(args, "--cpus"), valueOf(args, "--pids-limit")]).toEqual(["1024m", "2", "9000"]);
+        const { args, lines } = await run(check({ memoryMb: 16384, cpus: 16, pids: 9000, diskMb: 99999 }), { ceilings: { memoryMb: 1024, cpus: 2, pids: 1000, diskMb: 50 } });
+        expect([valueOf(args, "--memory"), valueOf(args, "--cpus"), valueOf(args, "--pids-limit")]).toEqual(["1024m", "2", "1000"]);
         expect(lines).toHaveLength(1);
         expect(lines[0]).toContain("memory_mb 16384 to 1024");
         expect(lines[0]).toContain("cpus 16 to 2");
+        expect(lines[0]).toContain("pids 9000 to 1000");
         expect(lines[0]).toContain("disk_mb 99999 to 50");
-        expect(lines[0]).not.toContain("pids");
     }, 60000);
 
     it("does not cut a value that is not above its ceiling", async () => {
-        const { args, lines } = await run(check({ memoryMb: 1024, cpus: 2 }), { ceilings: { memoryMb: 1024, cpus: 2, diskMb: 4096 } });
+        const { args, lines } = await run(check({ memoryMb: 1024, cpus: 2 }), { ceilings: { memoryMb: 1024, cpus: 2, pids: 4096, diskMb: 4096 } });
         expect([valueOf(args, "--memory"), valueOf(args, "--cpus")]).toEqual(["1024m", "2"]);
         expect(lines).toEqual([]);
     }, 60000);
@@ -513,5 +620,205 @@ describe("the steps of the agent", () => {
         expect(n.workTree.steps[6]).toContain(" -T ");
         expect(n.workTree.steps[6]).not.toContain("--data-binary");
         expect(n.workTree.steps[6]).toContain(n.workTree.uploadUrl);
+    });
+});
+
+describe("the apply of a patch runs with limits for memory and file size", () => {
+    let t: TestCtx;
+    beforeEach(async () => { t = await testCtx(); });
+    afterEach(async () => { await t.drop(); });
+
+    const scratch = () => (t.f.repo as unknown as { scratchDir: string }).scratchDir;
+    /** A commit on main with `assets/src.bin` of 64 KiB, the base of a delta. */
+    async function withAsset(): Promise<{ base: string; src: Buffer }> {
+        const src = randomBytes(65536);
+        const base = await commitToMain(t.f, async (dir) => {
+            await mkdir(path.join(dir, "assets"), { recursive: true });
+            await writeFile(path.join(dir, "assets/src.bin"), src);
+        }, "a 64 KiB asset");
+        await t.ctx.repo.headOfMain();
+        return { base, src };
+    }
+    /** Runs `work` and gives the largest file that the hub wrote in its scratch directory while it ran. */
+    async function peakOf<T>(work: () => Promise<T>): Promise<{ result: T; peak: number }> {
+        let peak = 0;
+        const timer = setInterval(() => { peak = Math.max(peak, largestFile(scratch())); }, 5);
+        try {
+            return { result: await work(), peak };
+        } finally {
+            clearInterval(timer);
+        }
+    }
+
+    it("buildCommit stops a delta bomb of 241 bytes at the file size limit, reports tooLarge, and leaves no file", async () => {
+        const { base, src } = await withAsset();
+        const bomb = deltaBomb("assets/src.bin", src, 16384); // 1 GiB result
+        expect(bomb.length).toBeLessThan(1000);
+        const { result, peak } = await peakOf(() => t.f.repo.buildCommit(base, [bomb], "x", { maxFileBytes: MB }));
+        expect(result).toEqual({ ok: false, failedIndex: 0, tooLarge: true });
+        expect(peak).toBeLessThanOrEqual(2 * MB + 65536); // the limit + 1 MiB, never 1 GiB
+        expect((await readdir(scratch())).filter((name) => name.startsWith("wt-"))).toEqual([]);
+    }, 60000);
+
+    it("buildCommit stops a literal bomb (a patch of under 1 MB that inflates to 300 MiB) at the memory limit", async () => {
+        const { base } = await withAsset();
+        const bomb = literalBomb("assets/big.bin", 300 * MB);
+        expect(bomb.length).toBeLessThan(2 * MB);
+        expect(await t.f.repo.buildCommit(base, [bomb], "x", { maxFileBytes: MB })).toEqual({ ok: false, failedIndex: 0, tooLarge: true });
+    }, 60000);
+
+    it("buildChain reports tooLarge with the item and the patch, and the patch that does not apply is not tooLarge", async () => {
+        const { base, src } = await withAsset();
+        const good = await t.f.makePatchAt(base, async (dir) => {
+            await mkdir(path.join(dir, "src/ops"), { recursive: true });
+            await writeFile(path.join(dir, "src/ops/a.mjs"), "export default 1;\n");
+        });
+        const bomb = deltaBomb("assets/src.bin", src, 16384);
+        expect(await t.f.repo.buildChain(base, [{ patches: [good], message: "a" }, { patches: [bomb], message: "b" }], { maxFileBytes: MB }))
+            .toEqual({ ok: false, failedItem: 1, failedPatch: 0, tooLarge: true });
+        // The same new file twice is a conflict, not a limit.
+        const twice = await t.f.repo.buildChain(base, [{ patches: [good, good], message: "a" }], { maxFileBytes: MB });
+        expect(twice).toEqual({ ok: false, failedItem: 0, failedPatch: 1 });
+    }, 60000);
+
+    it("applies a patch whose binary file has exactly max_file_bytes of random bytes (the object is a little larger than the file)", async () => {
+        const { base } = await withAsset();
+        const content = randomBytes(2 * MB);
+        const patch = await t.f.makePatchAt(base, async (dir) => {
+            await mkdir(path.join(dir, "assets"), { recursive: true });
+            await writeFile(path.join(dir, "assets/exact.png"), content);
+        });
+        const built = await t.f.repo.buildCommit(base, [patch], "x", { maxFileBytes: 2 * MB });
+        expect(built).toMatchObject({ ok: true });
+        expect((await t.f.repo.diffPaths(base, (built as { commit: string }).commit)).map((c) => [c.path, c.size])).toEqual([["assets/exact.png", 2 * MB]]);
+    }, 60000);
+
+    it("applies a patch that it reads from a file, with the same limits, and does not need the bytes", async () => {
+        const { base, src } = await withAsset();
+        const file = path.join(t.ctx.config.dataDir, "bomb.patch");
+        await writeFile(file, deltaBomb("assets/src.bin", src, 16384));
+        expect(await t.f.repo.buildCommit(base, [{ path: file }], "x", { maxFileBytes: MB })).toMatchObject({ ok: false, tooLarge: true });
+        await writeFile(file, await t.f.makePatchAt(base, async (dir) => {
+            await mkdir(path.join(dir, "src/ops"), { recursive: true });
+            await writeFile(path.join(dir, "src/ops/a.mjs"), "export default 1;\n");
+        }));
+        expect(await t.f.repo.buildCommit(base, [{ path: file }], "x", { maxFileBytes: MB })).toMatchObject({ ok: true });
+    }, 60000);
+
+    it("the hub does not start when prlimit is missing", () => {
+        const path0 = process.env.PATH;
+        process.env.PATH = "/nonexistent-directory";
+        try {
+            expect(() => new LocalGitRepository("/x.git", "/tmp/never-used")).toThrow(/prlimit/);
+        } finally {
+            process.env.PATH = path0;
+        }
+    });
+
+    it("the real check refuses a bomb with too_large and writes no file above the limit (the intake path)", async () => {
+        const { base, src } = await withAsset();
+        const request: SubmissionCheckRequest = {
+            baseCommit: base, patch: deltaBomb("assets/src.bin", src, 16384), bundle: null,
+            unit: { id: "U-calc-0003", scopeWrite: ["assets/"] }, manifest: t.manifest, check: t.manifest.checks.default, expectedTests: [],
+        };
+        const { result, peak } = await peakOf(() => t.ctx.checker.checkSubmission(request));
+        expect(result).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "too_large" });
+        expect(peak).toBeLessThanOrEqual(maxApplyFileBytes(t.manifest) + MB + 65536);
+    }, 60000);
+});
+
+describe("the lander and a large patch", () => {
+    let t: TestCtx;
+    beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
+    afterEach(async () => { await t.drop(); });
+
+    const patchFile = async (submission: string): Promise<string> => {
+        const sha = (await t.ctx.db.query("SELECT patch_sha256 FROM submissions WHERE id = $1", [submission])).rows[0].patch_sha256;
+        return (await t.ctx.store.pathOf(sha))!;
+    };
+
+    it("gives Git the files of the patch store, and holds no patch in memory", async () => {
+        const s = await acceptedSubmission(t, t.ann, writeMul);
+        const seen: { patches: unknown[]; message: string }[] = [];
+        t.ctx.repo = spyChains(t.ctx.repo, seen);
+        expect((await landNext(t.ctx)).kind).toBe("landed");
+        expect(seen.length).toBeGreaterThan(0);
+        const dir = path.join(t.ctx.config.dataDir, "patches");
+        for (const item of seen) {
+            for (const patch of item.patches) {
+                expect(Buffer.isBuffer(patch)).toBe(false);
+                expect((patch as { path: string }).path.startsWith(`${dir}${path.sep}`)).toBe(true);
+            }
+        }
+        expect(await submissionState(t, s)).toBe("landed");
+    }, 60000);
+
+    it("rejects a submission whose patch makes Git stop at a limit, with the failure too_large, and lands the others", async () => {
+        const base = t.f.head;
+        const src = randomBytes(65536);
+        await commitToMain(t.f, async (dir) => {
+            await mkdir(path.join(dir, "assets"), { recursive: true });
+            await writeFile(path.join(dir, "assets/src.bin"), src);
+        }, "a 64 KiB asset");
+        await t.ctx.repo.headOfMain();
+        const first = await acceptedSubmission(t, t.ann, writeMul);
+        const second = await acceptedSubmission(t, t.bob, writeSub);
+        // The patch of the first submission is replaced in the store by a delta bomb (the lander reads the file only).
+        await writeFile(await patchFile(first), deltaBomb("assets/src.bin", src, 16384));
+        const { result, peak } = await (async () => {
+            let top = 0;
+            const timer = setInterval(() => { top = Math.max(top, largestFile((t.f.repo as unknown as { scratchDir: string }).scratchDir)); }, 5);
+            try {
+                return { result: await landNext(t.ctx), peak: top };
+            } finally {
+                clearInterval(timer);
+            }
+        })();
+        expect(base).not.toBe(await t.ctx.repo.headOfMain());
+        expect(result).toMatchObject({ kind: "landed", submissions: [second] });
+        expect(await submissionState(t, first)).toBe("rejected");
+        expect(await latestVerdict(t, first)).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "too_large" }] });
+        expect(peak).toBeLessThanOrEqual(maxApplyFileBytes(t.manifest) + MB + 65536);
+    }, 120000);
+
+    it("the batch has a cap in bytes: it takes the next submission only while the patch bytes stay under the cap", async () => {
+        const first = await acceptedSubmission(t, t.ann, writeMul);
+        const second = await acceptedSubmission(t, t.bob, writeSub);
+        const size = (await stat(await patchFile(first))).size;
+        t.ctx.config.maxBatchBytes = size + 1; // the second patch does not fit
+        expect(await landNext(t.ctx)).toMatchObject({ kind: "landed", submissions: [first] });
+        expect(await submissionState(t, second)).toBe("accepted");
+        // At least one submission always goes, also when it is above the cap alone.
+        t.ctx.config.maxBatchBytes = 1;
+        expect((await landNext(t.ctx)).kind).toBe("landed");
+        expect(await submissionState(t, second)).toBe("landed");
+    }, 120000);
+
+    it("a batch that is not over the cap holds both submissions", async () => {
+        const first = await acceptedSubmission(t, t.ann, writeMul);
+        const second = await acceptedSubmission(t, t.bob, writeSub);
+        expect(await landNext(t.ctx)).toMatchObject({ kind: "landed", submissions: [first, second] });
+    }, 120000);
+});
+
+describe("an owner change of the manifest", () => {
+    let t: TestCtx;
+    beforeEach(async () => { t = await testCtx(); });
+    afterEach(async () => { await t.drop(); });
+
+    const change = async (text: string) => {
+        const patchSha256 = await ownerPatch(t, async (dir) => { await writeFile(path.join(dir, "swarm/project.toml"), text); });
+        return ownerChange(t.ctx, t.owner.id, { patchSha256, baseCommit: await t.ctx.repo.headOfMain(), title: "change the manifest" });
+    };
+
+    it("is refused with guard manifest when the new manifest does not parse, and when a limit is above a ceiling of the hub", async () => {
+        await expect(change(BASE_TOML.replace("[regression]", "[limits]\nmax_patch_bytes = 2097152\n\n[regression]"))).rejects.toMatchObject({ code: "guard", message: "guard: manifest" });
+        await expect(change(BASE_TOML.replace("[regression]", "[limits]\nmax_file_bytes = 999999999999\n\n[regression]"))).rejects.toMatchObject({ message: "guard: manifest" });
+        await expect(change("this is not a manifest ===")).rejects.toMatchObject({ message: "guard: manifest" });
+    });
+
+    it("is recorded when the new manifest is valid and inside the ceilings", async () => {
+        const recorded = await change(BASE_TOML.replace("[regression]", "[limits]\nmax_patch_bytes = 524288\n\n[regression]"));
+        expect(recorded.change).toMatch(/^C-/);
     });
 });

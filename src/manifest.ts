@@ -6,6 +6,8 @@ import { normalizePrefix } from "./scope";
 export const DEFAULT_MAX_FILE_BYTES = 5242880;
 /** The default of `[limits] max_patch_bytes`, and the default ceiling of the hub (`SWARM_MAX_PATCH_BYTES`): 200 MB. */
 export const DEFAULT_MAX_PATCH_BYTES = 209715200;
+/** The default ceiling of the hub for the size of one file (`SWARM_MAX_FILE_BYTES`): 200 MB. */
+export const DEFAULT_MAX_FILE_BYTES_CEILING = 209715200;
 /** The default of `max_file_bytes` of a contained entry: the largest binary file of a patch (50 MB). */
 export const DEFAULT_BINARY_MAX_FILE_BYTES = 52428800;
 
@@ -35,8 +37,21 @@ export interface CheckDefinition extends Partial<CheckResources> { id: string; i
  */
 export interface ContainedPath { prefix: string; types: string[]; binary: boolean; maxFileBytes: number }
 
-/** The size limits of a patch. `maxPatchBytes` is never above the ceiling of the hub. */
+/** The size limits of a patch. `maxPatchBytes` and each file size are never above the ceilings of the hub. */
 export interface ManifestLimits { maxFileBytes: number; maxPatchBytes: number }
+
+/** The ceilings of the hub for the values of the manifest. */
+export interface ManifestCeilings {
+    /** The most for `[limits] max_patch_bytes`. Default: 200 MB. */
+    maxPatchBytes?: number;
+    /** The most for `[limits] max_file_bytes` and for `max_file_bytes` of an entry of `contained`. Default: 200 MB. */
+    maxFileBytes?: number;
+}
+
+export interface ParseOptions extends ManifestCeilings {
+    /** Throw for a value above a ceiling, in place of a cut. For the check of an owner change of the manifest. */
+    strict?: boolean;
+}
 
 export interface Manifest {
     projectId: string;
@@ -49,8 +64,18 @@ export interface Manifest {
     protectedPaths: string[];
     contained: ContainedPath[];
     limits: ManifestLimits;
+    /** The names of the values that the parse cut to a ceiling of the hub, for the log. Empty when no value was cut. */
+    cuts: string[];
     checks: Record<string, CheckDefinition>;
     regressionCheck: string;
+}
+
+/**
+ * The largest file that the manifest allows in a patch: the maximum of `[limits] max_file_bytes` and each
+ * `max_file_bytes` of an entry with `binary = true`. It is the base of the process limits of `git apply`.
+ */
+export function maxApplyFileBytes(m: Manifest): number {
+    return Math.max(m.limits.maxFileBytes, ...m.contained.filter((c) => c.binary).map((c) => c.maxFileBytes));
 }
 
 const prefixList = z.array(z.string().superRefine((p, ctx) => {
@@ -69,6 +94,9 @@ const forbiddenName = z.string().min(1).max(100).superRefine((n, ctx) => {
 });
 
 const positiveInt = z.number().int().positive();
+
+/** The lowest `cpus` of a check. Docker refuses `--cpus` below 0.01. */
+export const MIN_CPUS = 0.01;
 
 const fileType = z.string().regex(/^\.[A-Za-z0-9][A-Za-z0-9._-]*$/, "a type looks like \".json\"");
 
@@ -106,7 +134,7 @@ const schema = z.strictObject({
         command: z.array(z.string()).min(1),
         timeout_s: z.number().int().positive(),
         memory_mb: positiveInt.optional(),
-        cpus: z.number().positive().optional(),
+        cpus: z.number().min(MIN_CPUS).optional(),
         pids: positiveInt.optional(),
         disk_mb: positiveInt.optional(),
     })),
@@ -115,10 +143,11 @@ const schema = z.strictObject({
 
 /**
  * Parse the text of `swarm/project.toml`. Throws an Error whose message names the bad field.
- * `opts.maxPatchBytes` is the ceiling of the hub (default: 200 MB). A `[limits] max_patch_bytes` above it is an
- * error. A manifest with no value gets the ceiling when the ceiling is below the default.
+ * `opts` has the ceilings of the hub (default: 200 MB each). A value above a ceiling is cut to it, and its name is in
+ * `cuts`: a manifest that an old ceiling allowed must not stop the hub. With `opts.strict` it is an error instead.
+ * A manifest with no value gets the default, or the ceiling when the ceiling is below the default.
  */
-export function parseManifest(tomlText: string, opts: { maxPatchBytes?: number } = {}): Manifest {
+export function parseManifest(tomlText: string, opts: ParseOptions = {}): Manifest {
     let raw: unknown;
     try {
         raw = parse(tomlText);
@@ -134,10 +163,18 @@ export function parseManifest(tomlText: string, opts: { maxPatchBytes?: number }
     if (!Object.hasOwn(d.checks, d.regression.check)) {
         throw new Error(`manifest: regression.check: no check named ${JSON.stringify(d.regression.check)}`);
     }
-    const ceiling = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
-    if (d.limits?.max_patch_bytes !== undefined && d.limits.max_patch_bytes > ceiling) {
-        throw new Error(`manifest: limits.max_patch_bytes: ${d.limits.max_patch_bytes} is above the limit of the hub, ${ceiling}`);
-    }
+    const cuts: string[] = [];
+    /** The value, or the ceiling when the value is above it. */
+    const capped = (name: string, value: number, ceiling: number): number => {
+        if (value <= ceiling) return value;
+        if (opts.strict) throw new Error(`manifest: ${name}: ${value} is above the limit of the hub, ${ceiling}`);
+        cuts.push(name);
+        return ceiling;
+    };
+    const patchCeiling = opts.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+    const fileCeiling = opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES_CEILING;
+    const maxPatchBytes = capped("limits.max_patch_bytes", d.limits?.max_patch_bytes ?? Math.min(DEFAULT_MAX_PATCH_BYTES, patchCeiling), patchCeiling);
+    const maxFileBytes = capped("limits.max_file_bytes", d.limits?.max_file_bytes ?? Math.min(DEFAULT_MAX_FILE_BYTES, fileCeiling), fileCeiling);
     const checks: Record<string, CheckDefinition> = {};
     for (const [id, c] of Object.entries(d.checks)) {
         checks[id] = {
@@ -156,7 +193,9 @@ export function parseManifest(tomlText: string, opts: { maxPatchBytes?: number }
         mainBranch: d.project.main_branch,
         public: d.project.public,
         judgeRoot: d.project.judge_root,
-        forbidden: d.paths.forbidden,
+        // The directory `swarm/` (the manifest and the check) is always forbidden, also when the manifest omits it: a
+        // patch must not change the check, the resources, or the limits of its own run (spec 12.3).
+        forbidden: [...new Set(["swarm/", ...d.paths.forbidden])],
         forbiddenNames: d.paths.forbidden_names,
         judge: d.paths.judge,
         protectedPaths: d.paths.protected,
@@ -164,12 +203,14 @@ export function parseManifest(tomlText: string, opts: { maxPatchBytes?: number }
             prefix: c.prefix,
             types: c.types,
             binary: c.binary ?? false,
-            maxFileBytes: c.max_file_bytes ?? DEFAULT_BINARY_MAX_FILE_BYTES,
+            maxFileBytes: capped(
+                `paths.contained[${c.prefix}].max_file_bytes`,
+                c.max_file_bytes ?? Math.min(DEFAULT_BINARY_MAX_FILE_BYTES, fileCeiling),
+                fileCeiling,
+            ),
         })),
-        limits: {
-            maxFileBytes: d.limits?.max_file_bytes ?? DEFAULT_MAX_FILE_BYTES,
-            maxPatchBytes: d.limits?.max_patch_bytes ?? Math.min(DEFAULT_MAX_PATCH_BYTES, ceiling),
-        },
+        limits: { maxFileBytes, maxPatchBytes },
+        cuts,
         checks,
         regressionCheck: d.regression.check,
     };

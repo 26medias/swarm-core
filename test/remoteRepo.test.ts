@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, GitTimeout, LocalGitRepository } from "../src/git/localRepo";
@@ -162,6 +163,22 @@ describe("the fetch cache of a remote", () => {
         expect(await repo.headOfMain()).toBe(foreign);
     });
 
+    it("removes the stale locks where Git makes them (.git/*.lock, refs, worktrees), and does not walk .git/objects", async () => {
+        const repo = remoteOver(u, fake, { fetchIntervalMs: 0 });
+        await repo.headOfMain(); // the clone exists
+        const gitDir = join(scratchOf(repo), "clone/.git");
+        const stale = [join(gitDir, "index.lock"), join(gitDir, "refs/remotes/origin/main.lock"), join(gitDir, "worktrees/w1/index.lock")];
+        const kept = join(gitDir, "objects/ab/not-a-git-lock.lock");
+        for (const file of [...stale, kept]) {
+            await mkdir(dirname(file), { recursive: true });
+            await writeFile(file, "");
+        }
+        await pushForeignCommit(u.f); // the fetch then has a reference to update, and it needs the lock of that reference
+        await repo.headOfMain();
+        for (const file of stale) expect(existsSync(file), file).toBe(false);
+        expect(existsSync(kept), "the objects directory is not walked").toBe(true);
+    });
+
     it("a clone that is killed does not break the next read", async () => {
         const repo = remoteOver(u, fake, { fetchIntervalMs: 0, limits: { cloneMs: 1000 } });
         await fake.setMode("fetch-slow"); // a clone also calls git-upload-pack
@@ -178,4 +195,17 @@ describe("the fetch cache of a remote", () => {
         await fake.setMode("normal");
         await expect(repo.materialize(commit, join(fake.dir, "m"))).resolves.toBeUndefined();
     });
+});
+
+it("no gc --auto or maintenance starts in the clone, whatever the configuration of the clone says (final review, minor 1)", async () => {
+    // The clone asks for a gc at the first loose object, with no detach: without the options of the hub, `git commit` packs.
+    const repo = remoteOver(u, fake, { fetchIntervalMs: 0 });
+    const clone = join(scratchOf(repo), "clone");
+    await repo.headOfMain();
+    await appendFile(join(clone, ".git/config"), "[gc]\n\tauto = 1\n\tautoDetach = false\n[maintenance]\n\tauto = true\n");
+    const packsOf = async () => (await readdir(join(clone, ".git/objects/pack"))).filter((name) => name.endsWith(".pack")).sort();
+    const before = await packsOf(); // the clone itself has one pack
+    await buildOne(repo, u.f.head);
+    await buildOne(repo, u.f.head, "m2");
+    expect(await packsOf()).toEqual(before);
 });

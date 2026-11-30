@@ -1,15 +1,19 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "../errors";
 import { GIT_CLONE_MS, GIT_FETCH_MS, GIT_STAGING_PUSH_MS, MAIN_PUSH_MS } from "../limits";
-import type { BuildResult, ChainResult, ChangedPath, RepositoryBackend } from "./repository";
+import type { BuildOptions, BuildResult, ChainResult, ChangedPath, PatchInput, RepositoryBackend } from "./repository";
 
 // The user's Git configuration must not change a result.
 const GIT_OPTIONS = [
     "-c", "commit.gpgsign=false",
     "-c", "core.autocrlf=false",
     "-c", "core.hooksPath=/dev/null",
+    // The hub runs `git commit` in its clone. No detached `git gc --auto` or maintenance may start there: it would
+    // hold locks that `removeStaleLocks` could remove, and it would use the memory of the hub in the background.
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false",
     "--literal-pathspecs",
 ];
 const PATCH_ARGS = ["--binary", "--src-prefix=a/", "--dst-prefix=b/"];
@@ -18,6 +22,31 @@ export interface GitResult {
     code: number;
     stdout: Buffer;
     stderr: Buffer;
+    /** Set only for a command with `limits` that a signal ended (for example SIGXFSZ). `code` is then -1. */
+    signal?: string;
+}
+
+/** Limits of the process of one Git command. They are set with `prlimit` (util-linux) before Git starts. */
+export interface ProcessLimits {
+    /** The most address space of the process, in bytes (`prlimit --as`). */
+    asBytes: number;
+    /** The largest file that the process can write, in bytes (`prlimit --fsize`). */
+    fileBytes: number;
+}
+
+/** The apply of a patch needs `prlimit`. A hub that cannot find it must not start. It calls `prlimit --version`. */
+export function requirePrlimit(): void {
+    try {
+        execFileSync("prlimit", ["--version"], { stdio: "ignore", timeout: 10000 });
+    } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        throw new Error(`the apply of a patch needs prlimit (util-linux), and "prlimit --version" failed: ${why}`);
+    }
+}
+
+function limited(args: string[], limits: ProcessLimits | undefined): [string, string[]] {
+    if (limits === undefined) return ["git", args];
+    return ["prlimit", [`--as=${limits.asBytes}`, `--fsize=${limits.fileBytes}`, "--", "git", ...args]];
 }
 
 function gitEnv(): NodeJS.ProcessEnv {
@@ -96,20 +125,28 @@ export interface RunGitOptions {
     timeoutMs?: number;
     /** Tests only: called with the process id (and so the process group id) of a timed command. */
     onSpawn?: (pid: number) => void;
+    /** Limits of the address space and of the file size of the process. A signal then gives a result, not an error. */
+    limits?: ProcessLimits;
 }
 
 /** Runs git with an argument list. A non-zero exit code is a result, not an error. */
 export function runGit(args: string[], opts: RunGitOptions = {}): Promise<GitResult> {
     const env = { ...gitEnv(), ...opts.env };
     if (opts.timeoutMs === undefined) {
+        const [program, programArgs] = limited([...GIT_OPTIONS, ...args], opts.limits);
         return new Promise((resolve, reject) => {
             const child = execFile(
-                "git",
-                [...GIT_OPTIONS, ...args],
+                program,
+                programArgs,
                 { cwd: opts.cwd, env, encoding: "buffer", maxBuffer: 1 << 30 },
                 (error, stdout, stderr) => {
-                    if (error && typeof error.code !== "number") reject(error);
-                    else resolve({ code: error ? (error.code as number) : 0, stdout, stderr });
+                    if (error && typeof error.code !== "number") {
+                        if (opts.limits !== undefined && typeof error.signal === "string") {
+                            resolve({ code: -1, stdout, stderr, signal: error.signal });
+                        } else {
+                            reject(error);
+                        }
+                    } else resolve({ code: error ? (error.code as number) : 0, stdout, stderr });
                 },
             );
             if (opts.input !== undefined) {
@@ -120,7 +157,8 @@ export function runGit(args: string[], opts: RunGitOptions = {}): Promise<GitRes
     }
     const timeoutMs = opts.timeoutMs;
     return new Promise((resolve, reject) => {
-        const child = spawn("git", [...GIT_OPTIONS, ...args], {
+        const [program, programArgs] = limited([...GIT_OPTIONS, ...args], opts.limits);
+        const child = spawn(program, programArgs, {
             cwd: opts.cwd,
             env,
             detached: true,
@@ -166,6 +204,40 @@ export async function git(args: string[], opts: RunGitOptions = {}): Promise<Buf
 }
 
 const text = (buffer: Buffer): string => buffer.toString("utf8").trim();
+
+type ApplyOutcome = "ok" | "does_not_apply" | "too_large";
+
+/** The default of `BuildOptions.maxFileBytes`: the default ceiling of the hub for a file, 200 MB. */
+export const DEFAULT_APPLY_FILE_BYTES = 209715200;
+/** The address space of the apply that is not for the patch and the files: Git and its libraries. */
+const APPLY_MEMORY_SLACK = 256 * 1024 * 1024;
+/** A loose object of a file of `max` bytes can be a little larger than the file. */
+const APPLY_FILE_SLACK = 1024 * 1024;
+
+/**
+ * The limits of one `git apply`. Git reads the whole patch, inflates the hunks of all binary files before it writes
+ * any of them, and then writes them. A measure of a patch of 194 MiB with three random files of 50 MiB: peak
+ * RSS 511 MB, and Git needs 591 MiB of address space at the least. So the address space is 2 x the patch + 4 x the
+ * largest allowed file + 256 MiB (844 MiB for that patch). A patch whose files inflate to more than that is refused
+ * as too large. The file size limit is the largest allowed file (+ 1 MiB for the object header and the
+ * compression overhead).
+ */
+export function applyLimits(patchBytes: number, maxFileBytes: number): ProcessLimits {
+    return {
+        asBytes: 2 * patchBytes + 4 * maxFileBytes + APPLY_MEMORY_SLACK,
+        fileBytes: maxFileBytes + APPLY_FILE_SLACK,
+    };
+}
+
+/**
+ * True when an apply of a patch with process limits stopped at one of them. Git then says "Out of memory" or "malloc
+ * failed" (the address space), or a write fails (the file size: SIGXFSZ, or "File too large"). Another failure is a patch
+ * that does not apply.
+ */
+function stoppedByLimit(result: GitResult): boolean {
+    if (result.signal === "SIGXFSZ") return true;
+    return /out of memory|malloc failed|cannot allocate memory|file too large|unable to write|mmap failed/i.test(result.stderr.toString("utf8"));
+}
 
 const COMMIT_ID = /^[0-9a-f]{40}$/;
 
@@ -215,6 +287,7 @@ export class LocalGitRepository implements RepositoryBackend {
         private readonly scratchDir: string,
         private readonly options: RemoteOptions = {},
     ) {
+        requirePrlimit();
         this.mainBranch = options.mainBranch ?? "main";
         this.stagingBranch = options.stagingBranch ?? "swarm-staging";
         for (const name of [this.mainBranch, this.stagingBranch]) {
@@ -287,13 +360,33 @@ export class LocalGitRepository implements RepositoryBackend {
     /**
      * Removes each stale lock file of the clone. A fetch that is killed can leave one, and each later fetch then fails
      * with `cannot lock ref`. This is safe: the queue runs one task at a time, and only this instance runs Git in this
-     * clone, so no other Git process can hold a lock there.
+     * clone. No other Git process can hold a lock there: `GIT_OPTIONS` turns off `gc --auto` and the maintenance
+     * (they start a detached process). It looks only where Git makes locks: `.git/*.lock`, `.git/refs`, and
+     * `.git/worktrees/*`. It does not walk `.git/objects`.
      */
     private async removeStaleLocks(clone: string): Promise<void> {
-        const entries = await readdir(path.join(clone, ".git"), { recursive: true, withFileTypes: true });
-        for (const entry of entries) {
-            if (entry.isFile() && entry.name.endsWith(".lock")) await rm(path.join(entry.parentPath, entry.name), { force: true });
+        const gitDir = path.join(clone, ".git");
+        const lockIn = async (dir: string, recursive: boolean): Promise<void> => {
+            let entries;
+            try {
+                entries = await readdir(dir, { recursive, withFileTypes: true });
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+                throw error;
+            }
+            for (const entry of entries) {
+                if (entry.isFile() && entry.name.endsWith(".lock")) await rm(path.join(entry.parentPath, entry.name), { force: true });
+            }
+        };
+        await lockIn(gitDir, false);
+        await lockIn(path.join(gitDir, "refs"), true);
+        let worktrees: string[] = [];
+        try {
+            worktrees = await readdir(path.join(gitDir, "worktrees"));
+        } catch {
+            // no worktree exists now
         }
+        for (const name of worktrees) await lockIn(path.join(gitDir, "worktrees", name), false);
     }
 
     private cacheIsFresh(): boolean {
@@ -353,16 +446,36 @@ export class LocalGitRepository implements RepositoryBackend {
         });
     }
 
-    async buildCommit(base: string, patches: Buffer[], message: string): Promise<BuildResult> {
+    /**
+     * Applies one patch in `dir` with limits for the address space and the file size of the Git process. A patch of
+     * a few bytes can ask Git for gigabytes (a `GIT binary patch` hunk declares its own result size), so the limit
+     * is a limit of the process (`applyLimits`).
+     */
+    private async applyPatch(dir: string, tmp: string, name: string, patch: PatchInput, maxFileBytes: number): Promise<ApplyOutcome> {
+        let file: string;
+        if (Buffer.isBuffer(patch)) {
+            if (patch.length === 0) return "ok"; // `git apply` exits with 128 for a file of zero bytes
+            file = path.join(tmp, name);
+            await writeFile(file, patch);
+        } else {
+            file = patch.path;
+        }
+        const patchBytes = (await stat(file)).size;
+        if (patchBytes === 0) return "ok";
+        const limits = applyLimits(patchBytes, maxFileBytes);
+        const applied = await runGit(["apply", "--index", "--whitespace=nowarn", file], { cwd: dir, limits });
+        if (applied.code === 0) return "ok";
+        return stoppedByLimit(applied) ? "too_large" : "does_not_apply";
+    }
+
+    async buildCommit(base: string, patches: PatchInput[], message: string, options: BuildOptions = {}): Promise<BuildResult> {
         assertCommit(base);
+        const maxFileBytes = options.maxFileBytes ?? DEFAULT_APPLY_FILE_BYTES;
         return this.enqueue("buildCommit", () =>
             this.withWorktree(base, async (dir, tmp): Promise<BuildResult> => {
                 for (const [index, patch] of patches.entries()) {
-                    if (patch.length === 0) continue; // `git apply` exits with 128 for a file of zero bytes
-                    const file = path.join(tmp, `p${index}.patch`);
-                    await writeFile(file, patch);
-                    const applied = await runGit(["apply", "--index", "--whitespace=nowarn", file], { cwd: dir });
-                    if (applied.code !== 0) return { ok: false, failedIndex: index };
+                    const outcome = await this.applyPatch(dir, tmp, `p${index}.patch`, patch, maxFileBytes);
+                    if (outcome !== "ok") return { ok: false, failedIndex: index, ...(outcome === "too_large" ? { tooLarge: true } : {}) };
                 }
                 await git(["commit", "--quiet", "--allow-empty", "-m", message], { cwd: dir });
                 return { ok: true, commit: text(await git(["rev-parse", "HEAD"], { cwd: dir })) };
@@ -371,18 +484,18 @@ export class LocalGitRepository implements RepositoryBackend {
     }
 
     /** One commit for each item, each on the one before. The first patch that does not apply gives its item and its index. */
-    async buildChain(base: string, items: { patches: Buffer[]; message: string }[]): Promise<ChainResult> {
+    async buildChain(base: string, items: { patches: PatchInput[]; message: string }[], options: BuildOptions = {}): Promise<ChainResult> {
         assertCommit(base);
+        const maxFileBytes = options.maxFileBytes ?? DEFAULT_APPLY_FILE_BYTES;
         return this.enqueue("buildChain", () =>
             this.withWorktree(base, async (dir, tmp): Promise<ChainResult> => {
                 const commits: string[] = [];
                 for (const [itemIndex, item] of items.entries()) {
                     for (const [patchIndex, patch] of item.patches.entries()) {
-                        if (patch.length === 0) continue; // `git apply` exits with 128 for a file of zero bytes
-                        const file = path.join(tmp, `p${itemIndex}-${patchIndex}.patch`);
-                        await writeFile(file, patch);
-                        const applied = await runGit(["apply", "--index", "--whitespace=nowarn", file], { cwd: dir });
-                        if (applied.code !== 0) return { ok: false, failedItem: itemIndex, failedPatch: patchIndex };
+                        const outcome = await this.applyPatch(dir, tmp, `p${itemIndex}-${patchIndex}.patch`, patch, maxFileBytes);
+                        if (outcome !== "ok") {
+                            return { ok: false, failedItem: itemIndex, failedPatch: patchIndex, ...(outcome === "too_large" ? { tooLarge: true } : {}) };
+                        }
                     }
                     await git(["commit", "--quiet", "--allow-empty", "-m", item.message], { cwd: dir });
                     commits.push(text(await git(["rev-parse", "HEAD"], { cwd: dir })));

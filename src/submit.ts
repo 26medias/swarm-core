@@ -6,9 +6,11 @@ import { withTx } from "./db";
 import { resolveLease, takeInbox, useLease, type InboxItem, type LeaseRow } from "./desk";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
+import { maxApplyFileBytes } from "./manifest";
 import type { StagedBlob } from "./patchStore";
 import { scopesOverlap } from "./scope";
 import { lockProject } from "./stops";
+import { loadManifestAt } from "./units";
 
 export type SubmissionState =
     | "queued" | "checking" | "accepted" | "waiting" | "landing" | "landed"
@@ -213,8 +215,12 @@ export async function submit(
     if (late) {
         const patch = await ctx.store.get(input.patchSha256);
         if (patch === null) throw new DomainError("patch", "the patch is not in the store");
-        if (!(await ctx.repo.buildCommit(lease.baseCommit, [patch], "late submission")).ok) {
-            throw new DomainError("does_not_apply", "the patch does not apply on the base of the lease");
+        const manifest = await loadManifestAt(ctx, lease.baseCommit);
+        const built = await ctx.repo.buildCommit(lease.baseCommit, [patch], "late submission", { maxFileBytes: maxApplyFileBytes(manifest) });
+        if (!built.ok) {
+            throw built.tooLarge
+                ? new DomainError("too_large", "the patch needs more memory or file space than the limits allow")
+                : new DomainError("does_not_apply", "the patch does not apply on the base of the lease");
         }
     }
 

@@ -6,11 +6,13 @@ import type { Config, Ctx } from "./ctx";
 import { createPool } from "./db";
 import { LocalGitRepository, PUBLIC_URL, SSH_PATH } from "./git/localRepo";
 import { REMOTE_FETCH_INTERVAL_MS } from "./limits";
-import { DEFAULT_MAX_PATCH_BYTES } from "./manifest";
+import { DEFAULT_MAX_FILE_BYTES_CEILING, DEFAULT_MAX_PATCH_BYTES } from "./manifest";
 import { PatchStore } from "./patchStore";
 import { loadManifestAt } from "./units";
 
 const MIN_SECRET_CHARS = 32;
+/** The default of `SWARM_BATCH_MAX_BYTES`: two patches of the default ceiling, 400 MB. */
+const DEFAULT_BATCH_MAX_BYTES = 2 * DEFAULT_MAX_PATCH_BYTES;
 const DEFAULT_PORT = 8787;
 const REMOTE_URL = /^(git@[A-Za-z0-9.-]+:[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.git|ssh:\/\/[A-Za-z0-9.@-]+\/[A-Za-z0-9._/-]+)$/;
 const GITHUB_SSH_URL = /^git@github\.com:([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+\.git)$/;
@@ -121,6 +123,8 @@ export function loadConfig(
         secret,
         leaseTtlS: 900,
         maxPatchBytes: positive(env, "SWARM_MAX_PATCH_BYTES", DEFAULT_MAX_PATCH_BYTES),
+        maxFileBytes: positive(env, "SWARM_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES_CEILING),
+        maxBatchBytes: positive(env, "SWARM_BATCH_MAX_BYTES", DEFAULT_BATCH_MAX_BYTES),
         maxLeaseUploads: positive(env, "SWARM_LEASE_MAX_UPLOADS", 20),
         maxLeaseUploadBytes: positive(env, "SWARM_LEASE_MAX_UPLOAD_BYTES", 512 * 1024 * 1024),
         maxStoreBytes: positive(env, "SWARM_STORE_MAX_BYTES", 20 * 1024 * 1024 * 1024),
@@ -133,6 +137,7 @@ export function loadConfig(
         checkCeilings: {
             memoryMb: positive(env, "SWARM_CHECK_MAX_MEMORY_MB", DEFAULT_CHECK_CEILINGS.memoryMb),
             cpus: positiveNumber(env, "SWARM_CHECK_MAX_CPUS", DEFAULT_CHECK_CEILINGS.cpus),
+            pids: positive(env, "SWARM_CHECK_MAX_PIDS", DEFAULT_CHECK_CEILINGS.pids),
             diskMb: positive(env, "SWARM_CHECK_MAX_DISK_MB", DEFAULT_CHECK_CEILINGS.diskMb),
         },
     };

@@ -6,9 +6,11 @@ import { DomainError } from "./errors";
 import { guardReadsContent, hasHiddenNameChars, staticGuard, type PathClass } from "./guard";
 import { record } from "./ledger";
 import { SUSPECT_S } from "./limits";
-import type { Manifest } from "./manifest";
+import { maxApplyFileBytes, parseManifest, type Manifest } from "./manifest";
 import { lockProject, stopUnitTx } from "./stops";
-import { loadManifestAt } from "./units";
+import { loadManifestAt, manifestCeilings } from "./units";
+
+const MANIFEST_PATH = "swarm/project.toml";
 
 export type RevertReason = "harm" | "defect" | "other";
 const REVERT_REASONS: readonly string[] = ["harm", "defect", "other"];
@@ -18,8 +20,12 @@ const REVERT_REASONS: readonly string[] = ["harm", "defect", "other"];
  * guard reads the content of each added or modified text file. This is a read of Git objects only.
  */
 async function guardOwnerPatch(ctx: Ctx, manifest: Manifest, patch: Buffer, baseCommit: string): Promise<PathClass> {
-    const built = await ctx.repo.buildCommit(baseCommit, [patch], "owner change");
-    if (!built.ok) throw new DomainError("does_not_apply", "the patch does not apply on the base commit");
+    const built = await ctx.repo.buildCommit(baseCommit, [patch], "owner change", { maxFileBytes: maxApplyFileBytes(manifest) });
+    if (!built.ok) {
+        throw built.tooLarge
+            ? new DomainError("too_large", "the patch needs more memory or file space than the limits allow")
+            : new DomainError("does_not_apply", "the patch does not apply on the base commit");
+    }
     const changes = await ctx.repo.diffPaths(baseCommit, built.commit);
     const contents = new Map<string, Buffer>();
     for (const c of changes) {
@@ -29,6 +35,17 @@ async function guardOwnerPatch(ctx: Ctx, manifest: Manifest, patch: Buffer, base
     }
     const guard = staticGuard(changes, { scopeWrite: [] }, manifest, { contents, owner: true });
     if (!guard.ok) throw new DomainError("guard", guard.code);
+    // A patch that changes the manifest must give a manifest that the hub accepts, with the ceilings of the hub. A
+    // value above a ceiling is an error here (strict): the owner sees it now, and not when a later landing stops.
+    if (changes.some((c) => c.path === MANIFEST_PATH)) {
+        const next = await ctx.repo.readFile(built.commit, MANIFEST_PATH);
+        try {
+            if (next === null) throw new Error("the manifest is deleted");
+            parseManifest(next.toString("utf8"), { ...manifestCeilings(ctx), strict: true });
+        } catch {
+            throw new DomainError("guard", "manifest");
+        }
+    }
     return guard.pathClass;
 }
 

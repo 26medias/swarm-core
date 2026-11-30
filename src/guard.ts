@@ -38,6 +38,16 @@ export function hasControlChars(bytes: Buffer): boolean {
     return HIDDEN_IN_TEXT.test(text);
 }
 
+/** True when the bytes are valid UTF-8. A real PNG, GLB, or OGG file is not: its first bytes are not text. */
+function isUtf8(bytes: Buffer): boolean {
+    try {
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 /** True when the path has any hidden character. Tab, LF, and CR count here. */
 export function hasHiddenNameChars(path: string): boolean {
     return HIDDEN.test(path);
@@ -65,12 +75,24 @@ function containedFor(path: string, m: Manifest): ContainedPath | undefined {
     return best;
 }
 
+/** The entry of `contained` that lets a binary file of this path pass, or undefined. */
+function binaryEntryFor(path: string, m: Manifest): ContainedPath | undefined {
+    if (classifyPath(path, m) !== "contained") return undefined;
+    const entry = containedFor(path, m);
+    return entry?.binary === true ? entry : undefined;
+}
+
 /**
- * True when the guard reads the content of the file (for the hidden characters): an added or modified regular text
- * file that is not larger than `[limits] max_file_bytes`. The caller reads these files from Git objects only.
+ * True when the guard reads the content of the file (for the hidden characters): an added or modified regular file
+ * that is not larger than its limit (`[limits] max_file_bytes` for a text file, `max_file_bytes` of the entry for a
+ * binary file that the entry allows). The caller reads these files from Git objects only. A binary file is read
+ * too: a text file with a NUL byte is binary for Git, and it must not escape the hidden-character rule.
  */
 export function guardReadsContent(c: ChangedPath, m: Manifest): boolean {
-    return (c.status === "A" || c.status === "M") && c.mode === "100644" && !c.binary && c.size <= m.limits.maxFileBytes;
+    if ((c.status !== "A" && c.status !== "M") || c.mode !== "100644") return false;
+    if (!c.binary) return c.size <= m.limits.maxFileBytes;
+    const entry = binaryEntryFor(c.path, m);
+    return entry !== undefined && c.size <= entry.maxFileBytes;
 }
 
 /** The strictest rule first: forbidden, judge, protected, contained, native. */
@@ -89,7 +111,8 @@ export function classifyPath(path: string, m: Manifest): PathClass {
  * relative path, or that has a hidden character, is a forbidden_path.
  * A binary file (Git says so) passes only in a path of class `contained` whose entry has `binary = true`, with a
  * type of the entry and at most `max_file_bytes` of the entry. Each other binary file is a `binary` refusal. The
- * guard checks the name, the type, and the size of a binary file. It does not decode the file.
+ * guard checks the name, the type, and the size of a binary file. It does not decode the file, except to find a text
+ * file with a NUL byte: valid UTF-8 bytes get the hidden-character rule of a text file.
  * A text file can have at most `[limits] max_file_bytes` bytes.
  * `opts.contents` holds the content of each text file (the caller reads it). `opts.owner` skips
  * forbidden_name, judge_path, outside_scope, file_type, and the forbidden prefixes (spec 12.3).
@@ -118,8 +141,12 @@ export function staticGuard(changes: ChangedPath[], unit: { scopeWrite: string[]
         if (c.mode !== "100644" && !(c.status === "D" && c.mode === "000000")) return refuse("bad_mode", c.path);
         if (c.binary && !binaryAllowed) return refuse("binary", c.path);
         if (c.size > (binaryAllowed ? entry.maxFileBytes : m.limits.maxFileBytes)) return refuse("too_large", c.path);
+        // A text file has no hidden character. A binary file of a binary entry is not text, unless its bytes are valid
+        // UTF-8: that is a text file with a NUL byte (Git calls it binary), and it gets the text rule.
         const content = opts.contents?.get(c.path);
-        if (content !== undefined && hasControlChars(content)) return refuse("control_chars", c.path);
+        if (content !== undefined && (!binaryAllowed || isUtf8(content)) && hasControlChars(content)) {
+            return refuse("control_chars", c.path);
+        }
         strictest = Math.max(strictest, PATH_CLASS_ORDER.indexOf(pathClass));
     }
     return { ok: true, pathClass: PATH_CLASS_ORDER[strictest] };

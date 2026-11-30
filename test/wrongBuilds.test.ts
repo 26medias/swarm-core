@@ -107,14 +107,15 @@ it("D (build 31): a stop between the read of the queue and the record of landing
         await u.postFixtureUnits();
         const s = await acceptedSubmission(u, u.ann, writeMul);
         const store = u.ctx.store;
-        const realGet = store.get.bind(store);
+        // The lander reads the store file paths of the batch (it holds no patch in memory): this is the hook.
+        const realPathOf = store.pathOf.bind(store);
         let done = false;
-        store.get = async (sha: string) => {
+        store.pathOf = async (sha: string) => {
             if (!done) {
                 done = true;
                 await stopUnit(u.ctx, u.owner.id, "U-calc-0001", { kind: "withdrawn" });
             }
-            return realGet(sha);
+            return realPathOf(sha);
         };
         await landNext(u.ctx);
         expect(done).toBe(true);

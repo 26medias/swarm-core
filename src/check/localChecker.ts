@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { RepositoryBackend } from "../git/repository";
 import { classifyPath, guardReadsContent, hasHiddenNameChars, staticGuard } from "../guard";
-import { DEFAULT_CHECK_RESOURCES, parseManifest, type CheckDefinition, type CheckResources, type Manifest } from "../manifest";
+import { DEFAULT_CHECK_RESOURCES, maxApplyFileBytes, parseManifest, type CheckDefinition, type CheckResources, type Manifest } from "../manifest";
 import type { CheckerBackend, CommitCheckRequest, SubmissionCheckRequest } from "./checker";
 import { cleanLog, parseVerdictFile, type Failure, type VerdictRecord } from "./verdict";
 
@@ -58,14 +58,13 @@ export const DEFAULT_DISK_LIMITS: DiskLimits = {
 };
 
 /** The ceilings that the hub puts on the resources of a check. A value of a manifest above its ceiling is cut. */
-export interface CheckCeilings { memoryMb: number; cpus: number; diskMb: number }
+export interface CheckCeilings { memoryMb: number; cpus: number; pids: number; diskMb: number }
 
-export const DEFAULT_CHECK_CEILINGS: CheckCeilings = { memoryMb: 4096, cpus: 4, diskMb: 4096 };
+export const DEFAULT_CHECK_CEILINGS: CheckCeilings = { memoryMb: 4096, cpus: 4, pids: 4096, diskMb: 4096 };
 
 /**
  * The resources of one run of a check: the values of the check (the defaults for a missing value), cut to the
  * ceilings. `cut` has one text for each value that the ceiling cut, for example `memory_mb 16384 to 4096`.
- * The number of processes has no ceiling.
  */
 export function effectiveResources(check: CheckDefinition, ceilings: CheckCeilings): { resources: CheckResources; cut: string[] } {
     const asked: CheckResources = {
@@ -83,7 +82,7 @@ export function effectiveResources(check: CheckDefinition, ceilings: CheckCeilin
     const resources: CheckResources = {
         memoryMb: limit("memory_mb", asked.memoryMb, ceilings.memoryMb),
         cpus: limit("cpus", asked.cpus, ceilings.cpus),
-        pids: asked.pids,
+        pids: limit("pids", asked.pids, ceilings.pids),
         diskMb: limit("disk_mb", asked.diskMb, ceilings.diskMb),
     };
     return { resources, cut };
@@ -458,7 +457,7 @@ export class LocalProcessChecker implements CheckerBackend {
             sandbox?: SandboxMode;
             hubId?: string;
             disk?: Partial<DiskLimits>;
-            /** The ceilings for the resources of a check. Default: 4096 MB, 4 CPUs, 4096 MB of disk growth. */
+            /** The ceilings for the resources of a check. Default: 4096 MB, 4 CPUs, 4096 processes, 4096 MB of disk growth. */
             ceilings?: Partial<CheckCeilings>;
             /** Where the log lines go. Default: the standard error of the hub. */
             log?: (line: string) => void;
@@ -508,8 +507,11 @@ export class LocalProcessChecker implements CheckerBackend {
             durationMs: Date.now() - started,
         });
         // The guard runs on the changed paths. No code of the project runs before the guard accepts them.
-        const built = await this.repo.buildCommit(req.baseCommit, [req.patch], "check");
-        if (!built.ok) return refused({ reason: "guard", guardCode: "does_not_apply" });
+        // The apply runs with limits that follow from the manifest, so a patch cannot make Git allocate or write
+        // gigabytes. A stop at a limit is a `too_large` refusal, like a file that the guard measures.
+        const applyOptions = { maxFileBytes: maxApplyFileBytes(req.manifest) };
+        const built = await this.repo.buildCommit(req.baseCommit, [req.patch], "check", applyOptions);
+        if (!built.ok) return refused({ reason: "guard", guardCode: built.tooLarge ? "too_large" : "does_not_apply" });
         const changes = await this.repo.diffPaths(req.baseCommit, built.commit);
         // The guard reads the content of each added or modified text file. This is a read of Git objects only.
         const contents = new Map<string, Buffer>();
@@ -522,7 +524,7 @@ export class LocalProcessChecker implements CheckerBackend {
         if (!guard.ok) return refused({ reason: guard.reason, guardCode: guard.code });
         let commit = built.commit;
         if (req.bundle !== null) {
-            const withBundle = await this.repo.buildCommit(commit, [req.bundle], "bundle");
+            const withBundle = await this.repo.buildCommit(commit, [req.bundle], "bundle", applyOptions);
             if (!withBundle.ok) return fault("the bundle of the unit does not apply to the patched commit");
             commit = withBundle.commit;
         }

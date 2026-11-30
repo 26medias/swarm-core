@@ -7,7 +7,7 @@ import { withTx } from "./db";
 import { DomainError } from "./errors";
 import type { RepositoryBackend } from "./git/repository";
 import { record } from "./ledger";
-import { parseManifest, type CheckDefinition, type Manifest } from "./manifest";
+import { maxApplyFileBytes, parseManifest, type CheckDefinition, type Manifest, type ManifestCeilings } from "./manifest";
 import { normalizePrefix, scopesOverlap } from "./scope";
 import { lockProject } from "./stops";
 
@@ -92,6 +92,11 @@ const MANIFEST_CACHE_MAX = 64;
  */
 const manifestCache = new WeakMap<RepositoryBackend, Map<string, Manifest>>();
 
+/** The ceilings of the hub for the values of a manifest. */
+export function manifestCeilings(ctx: Ctx): ManifestCeilings {
+    return { maxPatchBytes: ctx.config.maxPatchBytes, maxFileBytes: ctx.config.maxFileBytes };
+}
+
 /** Reads and parses `swarm/project.toml` at the commit. */
 export async function loadManifestAt(ctx: Ctx, commit: string): Promise<Manifest> {
     let cache = manifestCache.get(ctx.repo);
@@ -103,7 +108,11 @@ export async function loadManifestAt(ctx: Ctx, commit: string): Promise<Manifest
     if (cached !== undefined) return structuredClone(cached);
     const text = await ctx.repo.readFile(commit, "swarm/project.toml");
     if (text === null) throw new Error(`manifest: swarm/project.toml is not in commit ${commit}`);
-    const manifest = parseManifest(text.toString("utf8"), { maxPatchBytes: ctx.config.maxPatchBytes });
+    const manifest = parseManifest(text.toString("utf8"), manifestCeilings(ctx));
+    // A value above a ceiling of the hub is cut, and the log says so (one line for each commit: the cache holds it).
+    if (manifest.cuts.length > 0) {
+        process.stderr.write(`manifest at ${commit}: ${manifest.cuts.join(", ")} cut to the ceilings of the hub\n`);
+    }
     cache.set(commit, structuredClone(manifest));
     // A Map keeps the order of insertion, so the first key is the oldest entry.
     if (cache.size > MANIFEST_CACHE_MAX) cache.delete(cache.keys().next().value as string);
@@ -181,12 +190,15 @@ export async function checkOnBase(
         base: string;
         bundle: Buffer | null;
         judgeRoot: string;
+        manifest: Manifest;
     },
 ): Promise<{ expectedTests: string[]; baseCheck: BaseCheck | null }> {
     let run: VerdictRecord | null = null;
     if (input.bundle !== null) {
         try {
-            const built = await ctx.repo.buildCommit(input.base, [input.bundle], `bundle of ${input.unitId}`);
+            const built = await ctx.repo.buildCommit(input.base, [input.bundle], `bundle of ${input.unitId}`, {
+                maxFileBytes: maxApplyFileBytes(input.manifest),
+            });
             run = built.ok
                 ? await ctx.checker.checkCommit({ commit: built.commit, check: input.check })
                 : { class: "FAULT", failures: [], tests: [], logTail: "", runner: "units", durationMs: 0 };
@@ -239,7 +251,7 @@ async function makeBundlePatch(
         }
         throw error;
     }
-    const built = await ctx.repo.buildCommit(head, [patch], `bundle of ${unitId}`);
+    const built = await ctx.repo.buildCommit(head, [patch], `bundle of ${unitId}`, { maxFileBytes: maxApplyFileBytes(manifest) });
     if (!built.ok) throw new DomainError("bundle", "the bundle patch does not apply");
     const changes = await ctx.repo.diffPaths(head, built.commit);
     const bad = changes.find((c) => c.status !== "A" || !c.path.startsWith(dir));
@@ -291,6 +303,7 @@ export async function postUnit(
         base: head,
         bundle: patch,
         judgeRoot: manifest.judgeRoot,
+        manifest,
     });
     const bundleSha256 = patch === null ? null : await ctx.store.put(patch);
 
@@ -442,6 +455,7 @@ export async function updateUnit(
         base: head,
         bundle: patch,
         judgeRoot: manifest.judgeRoot,
+        manifest,
     });
     const bundleSha256 = patch === null ? null : await ctx.store.put(patch);
 

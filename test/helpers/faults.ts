@@ -8,8 +8,8 @@ function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}
         cloneUrl: () => repo.cloneUrl(),
         headOfMain: () => repo.headOfMain(),
         readFile: (commit, path) => repo.readFile(commit, path),
-        buildCommit: (base, patches, message) => repo.buildCommit(base, patches, message),
-        buildChain: (base, items) => repo.buildChain(base, items),
+        buildCommit: (base, patches, message, options) => repo.buildCommit(base, patches, message, options),
+        buildChain: (base, items, options) => repo.buildChain(base, items, options),
         makeRevertPatch: (commit) => repo.makeRevertPatch(commit),
         makeAddPatch: (base, files) => repo.makeAddPatch(base, files),
         diffPaths: (base, commit) => repo.diffPaths(base, commit),
@@ -20,6 +20,16 @@ function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}
         isOnMain: (commit) => repo.isOnMain(commit),
         ...over,
     };
+}
+
+/** Each `buildChain` adds its items to `seen`, and then delegates. */
+export function spyChains(repo: RepositoryBackend, seen: { patches: unknown[]; message: string }[]): RepositoryBackend {
+    return wrapRepo(repo, {
+        buildChain(base, items, options) {
+            seen.push(...items);
+            return repo.buildChain(base, items, options);
+        },
+    });
 }
 
 /** The first `fastForwardMain` pushes and then throws, as when the reply of the push is lost. */
@@ -63,13 +73,13 @@ export function chainFailsOnce(
 ): RepositoryBackend {
     let done = false;
     return wrapRepo(repo, {
-        async buildChain(base, items) {
+        async buildChain(base, items, options) {
             if (!done) {
                 done = true;
                 if (before) await before();
                 return { ok: false, failedItem, failedPatch };
             }
-            return repo.buildChain(base, items);
+            return repo.buildChain(base, items, options);
         },
     });
 }
