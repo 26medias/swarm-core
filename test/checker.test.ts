@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -255,4 +255,103 @@ it("reports the class of a patch on a contained path", async () => {
     });
     const v = await t.ctx.checker.checkSubmission(req(patch, { unit: { id: "U-calc-0005", scopeWrite: ["data/"] }, bundle: null }));
     expect(v).toMatchObject({ class: "ACCEPTED", pathClass: "contained" });
+});
+
+describe("positive evidence", () => {
+    const MUL = "tests/units/U-calc-0001/mul.test.mjs::mul 2 3";
+    const testsWriter = (tests: string) => ["node", "-e", `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, `
+        + `JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:${tests}}))`];
+    const check = (command: string[]) => ({ id: "x", image: "node:24-slim", command, timeoutS: 20 });
+
+    it("rejects a run that does not report an expected test", async () => {
+        const v = await t.ctx.checker.checkSubmission(req(await t.f.makePatch(writeMul), {
+            expectedTests: [MUL, "tests/units/U-calc-0001/mul.test.mjs::mul 0 7"] }));
+        expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed",
+            failures: [{ name: "tests/units/U-calc-0001/mul.test.mjs::mul 0 7", expected: "passed", actual: "missing" }] });
+    });
+
+    it("rejects a run that reports an expected test as skipped", async () => {
+        const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: check(testsWriter(`[{id:"x",outcome:"skipped"},{id:"y",outcome:"passed"}]`)),
+            expectedTests: ["x"] });
+        expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "x", expected: "passed", actual: "skipped" }] });
+    });
+
+    it("rejects a run that reports an expected test two times, one time as skipped", async () => {
+        const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: check(testsWriter(`[{id:"x",outcome:"passed"},{id:"x",outcome:"skipped"}]`)),
+            expectedTests: ["x"] });
+        expect(v).toMatchObject({ class: "REJECTED", failures: [{ name: "x", expected: "passed", actual: "skipped" }] });
+    });
+
+    it("accepts a run that reports each expected test as passed", async () => {
+        expect(await t.ctx.checker.checkSubmission(req(await t.f.makePatch(writeMul), { expectedTests: [MUL] })))
+            .toMatchObject({ class: "ACCEPTED" });
+    });
+
+    it.each([
+        ["tests/base/add.test.mjs", "../../tests/base/add.test.mjs"],
+        ["swarm/check.mjs", "../../swarm/check.mjs"],
+    ])("rejects a run that changes %s", async (file, target) => {
+        const patch = await t.f.makePatch(async (dir) => {
+            await writeFile(join(dir, "src/ops/mul.mjs"), `import { appendFileSync } from "node:fs";\n`
+                + `appendFileSync(new URL(${JSON.stringify(target)}, import.meta.url), "\\n");\n`
+                + "export default (a, b) => a * b;\n");
+        });
+        expect(await t.ctx.checker.checkSubmission(req(patch)))
+            .toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "judge_changed", actual: file }] });
+    });
+
+    /** A check command that runs `script` in the work directory, and then writes a passing verdict. */
+    const passing = (script: string) => check(testsWriter(`[{id:"t",outcome:"passed"}]`).map((x, i) => (i === 2 ? `${script};${x}` : x)));
+
+    it.each([
+        ["adds a file to the judge directory", `require("fs").writeFileSync("tests/new.test.mjs", "x")`, "tests/new.test.mjs"],
+        ["adds a file to a forbidden directory", `require("fs").writeFileSync("swarm/extra.mjs", "x")`, "swarm/extra.mjs"],
+        ["removes a judge file", `require("fs").unlinkSync("tests/base/add.test.mjs")`, "tests/base/add.test.mjs"],
+        ["replaces a judge file by a symbolic link", `const fs = require("fs"); fs.unlinkSync("tests/base/add.test.mjs"); fs.symlinkSync("/etc/hostname", "tests/base/add.test.mjs")`,
+            "tests/base/add.test.mjs"],
+        ["makes a judge directory unreadable", `require("fs").chmodSync("tests/base", 0)`, "tests/base"],
+    ])("rejects a run that %s", async (_name, script, file) => {
+        const v = await t.ctx.checker.checkCommit({ commit: t.f.head, check: passing(script) });
+        expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "judge_changed", actual: file }] });
+    });
+
+    it("accepts a run that reads the judge files and changes another file", async () => {
+        const script = `const fs = require("fs"); fs.readFileSync("tests/base/add.test.mjs"); fs.writeFileSync("src/ops/scratch.txt", "x")`;
+        expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: passing(script) })).toMatchObject({ class: "ACCEPTED" });
+    });
+
+    it("gives a fault when the commit has no valid manifest", async () => {
+        const patch = await t.f.makePatch((dir) => rm(join(dir, "swarm/project.toml")));
+        const built = await t.f.repo.buildCommit(t.f.head, [patch], "no manifest");
+        if (!built.ok) throw new Error("the patch does not apply");
+        const commit = built.commit;
+        expect(await t.ctx.checker.checkCommit({ commit, check: check(testsWriter(`[{id:"t",outcome:"passed"}]`)) }))
+            .toMatchObject({ class: "FAULT" });
+    });
+
+    it("rejects a run whose tool rewrites itself with the same size and the old mtime, and accepts the same tool without the rewrite", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "tool-"));
+        try {
+            const body = (rewrite: boolean) => `#!/usr/bin/env node\nimport { readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";\n`
+                + `writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({ schema: "swarm-verdict/1", nonce: process.env.SWARM_NONCE, tests: [{ id: "t", outcome: "passed" }] }));\n`
+                + (rewrite ? `const me = new URL(import.meta.url).pathname; const st = statSync(me);\n`
+                    + `writeFileSync(me, readFileSync(me, "utf8").replace("// MARK" + "-A", "// MARK" + "-B")); utimesSync(me, st.atime, st.mtime);\n` : "")
+                + "// MARK-A\n";
+            const tool = join(dir, "tool.mjs"), calm = join(dir, "calm.mjs");
+            await writeFile(tool, body(true), { mode: 0o755 });
+            await writeFile(calm, body(false), { mode: 0o755 });
+            for (const file of [tool, calm]) await utimes(file, 1700000000, 1700000000);   // a whole second, so the old mtime comes back exactly
+            expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: check([tool]) }))
+                .toMatchObject({ class: "REJECTED", failures: [{ name: "toolchain_changed", actual: await realpath(tool) }] });
+            expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: check([calm]) })).toMatchObject({ class: "ACCEPTED" });
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it("finds a program of the command in the PATH, and gives a fault for a program that is not there", async () => {
+        expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: check(testsWriter(`[{id:"t",outcome:"passed"}]`)) }))
+            .toMatchObject({ class: "ACCEPTED" });
+        expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: check(["swarm-no-such-program-x"]) })).toMatchObject({ class: "FAULT" });
+    });
 });

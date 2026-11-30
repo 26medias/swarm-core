@@ -9,6 +9,7 @@ import { rebuildProjections } from "../src/ledger";
 import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
+import { spyChecker } from "./helpers/faults";
 import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
 import { pushCommitWith } from "./helpers/repo";
 import { withPrivateTmp } from "./helpers/tmp";
@@ -205,4 +206,12 @@ it("gives the author the path class of the patch in the status", async () => {
     await processNextSubmission(ctx);
     const st = await status(ctx, ann.id, s.session, { submissionId: s.submission });
     expect(st.submissions[0].verdict).toMatchObject({ class: "ACCEPTED", pathClass: "native" });
+});
+
+it("checks a submission against the expected tests of its unit", async () => {
+    const { ctx, f, ann } = t;
+    const spy = spyChecker(ctx.checker);
+    await submitPatch(t, ann, await f.makePatch(writeMul));
+    await processNextSubmission({ ...ctx, checker: spy.checker });
+    expect(spy.submissionRuns.map((r) => r.expectedTests)).toEqual([["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"]]);
 });

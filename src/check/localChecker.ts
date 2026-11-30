@@ -1,15 +1,15 @@
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RepositoryBackend } from "../git/repository";
-import { MAX_FILE_BYTES, staticGuard } from "../guard";
-import type { CheckDefinition } from "../manifest";
-import type { CheckerBackend, SubmissionCheckRequest } from "./checker";
-import { cleanLog, parseVerdictFile, type VerdictRecord } from "./verdict";
+import { classifyPath, MAX_FILE_BYTES, staticGuard } from "../guard";
+import { parseManifest, type CheckDefinition, type Manifest } from "../manifest";
+import type { CheckerBackend, CommitCheckRequest, SubmissionCheckRequest } from "./checker";
+import { cleanLog, parseVerdictFile, type Failure, type VerdictRecord } from "./verdict";
 
 const RUNNER = "local-process";
 /** The check keeps this many characters of output in memory. `cleanLog` then keeps the last 4000. */
@@ -86,6 +86,8 @@ interface DockerRunner {
     /** The names of the containers that run now. */
     running: Set<string>;
     stopping(): boolean;
+    /** A test hook: gets the full argument list of `docker run` just before the spawn. */
+    onDockerRun?: (args: string[]) => void;
 }
 
 interface RunResult {
@@ -291,6 +293,7 @@ async function runInDocker(
         "-e", `SWARM_NONCE=${nonce}`, "-e", "SWARM_VERDICT_FILE=/verdict/verdict.json", "-e", "HOME=/tmp",
         check.image, ...check.command,
     ];
+    runner.onDockerRun?.(args);
     runner.running.add(name);
     try {
         const workBefore = await diskUse(work);
@@ -334,7 +337,7 @@ export class LocalProcessChecker implements CheckerBackend {
      */
     constructor(
         private readonly repo: RepositoryBackend,
-        options: { sandbox?: SandboxMode; hubId?: string; disk?: Partial<DiskLimits> } = {},
+        options: { sandbox?: SandboxMode; hubId?: string; disk?: Partial<DiskLimits>; onDockerRun?: (args: string[]) => void } = {},
     ) {
         this.sandbox = options.sandbox ?? "docker";
         this.docker = {
@@ -342,6 +345,7 @@ export class LocalProcessChecker implements CheckerBackend {
             disk: { ...DEFAULT_DISK_LIMITS, ...options.disk },
             running: new Set(),
             stopping: () => this.stopped,
+            onDockerRun: options.onDockerRun,
         };
     }
 
@@ -393,11 +397,11 @@ export class LocalProcessChecker implements CheckerBackend {
             if (!withBundle.ok) return fault("the bundle of the unit does not apply to the patched commit");
             commit = withBundle.commit;
         }
-        const verdict = await this.checkCommit({ commit, check: req.check });
+        const verdict = await this.checkCommit({ commit, check: req.check, expectedTests: req.expectedTests });
         return { ...verdict, pathClass: guard.pathClass };
     }
 
-    async checkCommit(req: { commit: string; check: CheckDefinition }): Promise<VerdictRecord> {
+    async checkCommit(req: CommitCheckRequest): Promise<VerdictRecord> {
         const started = Date.now();
         const done = (fields: Partial<VerdictRecord> & Pick<VerdictRecord, "class">): VerdictRecord => ({
             failures: [],
@@ -416,9 +420,14 @@ export class LocalProcessChecker implements CheckerBackend {
             const nonce = randomBytes(16).toString("hex");
             await Promise.all([mkdir(home), mkdir(out)]);
             await this.repo.materialize(req.commit, work);
+            // The evidence before the run: the judge files, and the tool chain.
+            const manifest = await readTreeManifest(work);
+            const watched = await watchedFiles(work, manifest);
+            const imageId = this.sandbox === "docker" ? await resolveImage(req.check.image) : undefined;
+            const program = this.sandbox === "docker" ? undefined : await fingerprintProgram(req.check.command[0], work);
             const run =
-                this.sandbox === "docker"
-                    ? await runInDocker(req.check, work, out, nonce, this.docker)
+                imageId !== undefined
+                    ? await runInDocker({ ...req.check, image: imageId }, work, out, nonce, this.docker)
                     : await runCommand(
                         req.check.command,
                         work,
@@ -470,6 +479,14 @@ export class LocalProcessChecker implements CheckerBackend {
                     logTail,
                 });
             }
+            // Positive evidence, in this order: the judge files, the tool chain, the expected tests.
+            const evidence = async (failures: Failure[]) => done({ class: "REJECTED", reason: "test_failed", failures, tests: parsed.tests, logTail });
+            const changed = await firstJudgeChange(work, manifest, watched);
+            if (changed !== undefined) return evidence([{ name: "judge_changed", actual: changed }]);
+            const moved = await toolChainChange(req.check.image, imageId, program);
+            if (moved) return evidence([{ name: "toolchain_changed", actual: moved }]);
+            const unmet = unmetExpectedTests(req.expectedTests ?? [], parsed.tests);
+            if (unmet.length > 0) return evidence(unmet);
             return done({ class: "ACCEPTED", tests: parsed.tests, logTail });
         } catch (error) {
             if (error instanceof CheckerStopped) throw error;
@@ -478,6 +495,190 @@ export class LocalProcessChecker implements CheckerBackend {
             await removeTree(root);
         }
     }
+}
+
+/** Reads `swarm/project.toml` of a materialized tree. It throws when the file is missing or not valid. */
+async function readTreeManifest(work: string): Promise<Manifest> {
+    let text: string;
+    try {
+        text = await readFile(path.join(work, "swarm/project.toml"), "utf8");
+    } catch (error) {
+        throw new Error(`the commit has no readable swarm/project.toml: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return parseManifest(text);
+}
+
+/** A file that the project code must not change during a run: the path is a judge path or a forbidden path. */
+const isWatched = (relative: string, manifest: Manifest): boolean => {
+    const pathClass = classifyPath(relative, manifest);
+    return pathClass === "judge" || pathClass === "forbidden";
+};
+
+/** The SHA-256 of a regular file, or null when the path is not a regular file or the hub cannot read it. */
+async function hashFile(file: string): Promise<string | null> {
+    let handle;
+    try {
+        // The open does not follow a link and does not block on a FIFO.
+        handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch {
+        return null;
+    }
+    try {
+        if (!(await handle.stat()).isFile()) return null;
+        const hash = createHash("sha256");
+        const buffer = Buffer.alloc(65536);
+        for (;;) {
+            const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+            if (bytesRead === 0) break;
+            hash.update(buffer.subarray(0, bytesRead));
+        }
+        return hash.digest("hex");
+    } catch {
+        return null;
+    } finally {
+        await handle.close();
+    }
+}
+
+/**
+ * The hash of each watched regular file of the tree, by path. The tree comes from `git archive`, so the hub can
+ * read each directory. A watched file that the hub cannot read before the run is an error (a fault).
+ */
+async function watchedFiles(work: string, manifest: Manifest): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    const walk = async (dir: string): Promise<void> => {
+        for (const entry of await readdir(path.join(work, dir), { withFileTypes: true })) {
+            const relative = dir === "" ? entry.name : `${dir}/${entry.name}`;
+            if (entry.isDirectory()) {
+                await walk(relative);
+            } else if (entry.isFile() && isWatched(relative, manifest)) {
+                const hash = await hashFile(path.join(work, relative));
+                if (hash === null) throw new Error(`the hub cannot read the judge file ${relative}`);
+                found.set(relative, hash);
+            }
+        }
+    };
+    await walk("");
+    return found;
+}
+
+/**
+ * After the run: the first path, in path order, that differs from the list before the run. A file of the list
+ * that has another hash, is not a regular file, is gone, or cannot be read counts as changed. The walk of the
+ * judge and forbidden prefixes finds each new entry. A directory of those prefixes that the hub cannot read
+ * counts as changed. The walk does not enter a directory outside those prefixes.
+ */
+async function firstJudgeChange(work: string, manifest: Manifest, before: Map<string, string>): Promise<string | undefined> {
+    const changed = new Set<string>();
+    for (const [relative, hash] of before) {
+        if ((await hashFile(path.join(work, relative))) !== hash) changed.add(relative);
+    }
+    const scan = async (relative: string): Promise<void> => {
+        const full = path.join(work, relative);
+        let info;
+        try {
+            info = await lstat(full);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") changed.add(relative);
+            return;
+        }
+        if (!info.isDirectory()) {
+            if (!before.has(relative)) changed.add(relative);
+            return;
+        }
+        let names: string[];
+        try {
+            names = await readdir(full);
+        } catch {
+            changed.add(relative);
+            return;
+        }
+        for (const name of names) await scan(`${relative}/${name}`);
+    };
+    for (const prefix of [...manifest.judge, ...manifest.forbidden]) await scan(prefix.endsWith("/") ? prefix.slice(0, -1) : prefix);
+    return [...changed].sort()[0];
+}
+
+/** The id of a local image (`sha256:...`). It throws when the image is not on this machine. It never pulls. */
+async function resolveImage(image: string): Promise<string> {
+    let stdout: string;
+    try {
+        ({ stdout } = await execFileP("docker", ["image", "inspect", "--format", "{{.Id}}", "--", image], {
+            env: dockerClientEnv(),
+            timeout: DOCKER_CALL_MS,
+        }));
+    } catch (error) {
+        const stderr = (error as { stderr?: unknown }).stderr;
+        throw new Error(typeof stderr === "string" && stderr.trim() !== "" ? stderr.trim() : `docker image inspect failed: ${String(error)}`);
+    }
+    const id = stdout.trim();
+    if (!/^sha256:[0-9a-f]{64}$/.test(id)) throw new Error(`docker gave an image id that is not valid: ${JSON.stringify(id)}`);
+    return id;
+}
+
+/** What `lstat` says about a file of the tool chain. The times are in nanoseconds, so a small change shows. */
+interface FileStamp { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }
+
+async function statProgram(real: string): Promise<FileStamp | null> {
+    try {
+        const info = await lstat(real, { bigint: true });
+        return { ino: info.ino, size: info.size, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs };
+    } catch {
+        return null;
+    }
+}
+
+/** A rewrite that restores the old mtime still changes `ctimeNs`: the project code cannot set the change time. */
+const sameFile = (a: FileStamp, b: FileStamp | null): boolean =>
+    b !== null && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+/**
+ * The program of the check command in `none` mode: a name with a "/" is resolved against the run directory; any
+ * other name is the first executable file of that name in the PATH of the run. It returns the real path and
+ * its stamp. It throws when no program is found.
+ */
+async function fingerprintProgram(program: string, work: string): Promise<{ real: string; before: FileStamp }> {
+    const candidates = program.includes("/")
+        ? [path.resolve(work, program)]
+        : (process.env.PATH ?? "").split(path.delimiter).map((dir) => path.resolve(work, dir === "" ? "." : dir, program));
+    for (const candidate of candidates) {
+        try {
+            const real = await realpath(candidate);
+            const before = await statProgram(real);
+            if (before === null || !(await lstat(real)).isFile()) continue;
+            await access(real, constants.X_OK);
+            return { real, before };
+        } catch {
+            // Not here: try the next directory of the PATH.
+        }
+    }
+    throw new Error(`the command did not start: the program ${JSON.stringify(program)} is not found`);
+}
+
+/**
+ * After the run: the name of the tool chain if it changed, else undefined. In `docker` mode this is the image
+ * tag, when it now resolves to another id. In `none` mode this is the real path of the program, when the stamp
+ * of its file changed or the file is gone.
+ */
+async function toolChainChange(
+    image: string,
+    imageId: string | undefined,
+    program: { real: string; before: FileStamp } | undefined,
+): Promise<string | undefined> {
+    if (imageId !== undefined) return (await resolveImage(image)) === imageId ? undefined : image;
+    if (program === undefined) return undefined;
+    return sameFile(program.before, await statProgram(program.real)) ? undefined : program.real;
+}
+
+/** One failure for each expected id that the run does not report as `passed` (each report of the id must be `passed`). */
+function unmetExpectedTests(expected: string[], tests: VerdictRecord["tests"]): Failure[] {
+    const failures: Failure[] = [];
+    for (const id of expected) {
+        const reports = tests.filter((x) => x.id === id);
+        if (reports.length === 0) failures.push({ name: id, expected: "passed", actual: "missing" });
+        else if (reports.some((x) => x.outcome !== "passed")) failures.push({ name: id, expected: "passed", actual: "skipped" });
+    }
+    return failures;
 }
 
 /**

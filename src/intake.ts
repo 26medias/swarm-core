@@ -75,7 +75,7 @@ const exceptionFault = (): VerdictRecord => ({
 
 /** Runs the check of a claimed submission. It holds no transaction. */
 async function runCheck(ctx: Ctx, claimed: Claimed): Promise<VerdictRecord> {
-    const unit = (await ctx.db.query("SELECT scope_write, check_id, bundle_sha256 FROM units WHERE id = $1", [claimed.unit]))
+    const unit = (await ctx.db.query("SELECT scope_write, check_id, bundle_sha256, expected_tests FROM units WHERE id = $1", [claimed.unit]))
         .rows[0];
     if (!unit) throw new Error(`intake: unit ${claimed.unit} is not in the projection`);
     const patch = await ctx.store.get(claimed.patchSha256);
@@ -92,6 +92,7 @@ async function runCheck(ctx: Ctx, claimed: Claimed): Promise<VerdictRecord> {
         unit: { id: claimed.unit, scopeWrite: unit.scope_write },
         manifest,
         check,
+        expectedTests: unit.expected_tests,
     });
 }
 

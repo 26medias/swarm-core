@@ -1,4 +1,4 @@
-import type { CheckerBackend } from "../../src/check/checker";
+import type { CheckerBackend, CommitCheckRequest, SubmissionCheckRequest } from "../../src/check/checker";
 import type { VerdictRecord } from "../../src/check/verdict";
 import type { RepositoryBackend } from "../../src/git/repository";
 
@@ -107,4 +107,22 @@ export function alwaysRejects(checker: CheckerBackend): CheckerBackend {
             return verdict;
         },
     };
+}
+
+/** Records each request of `checkSubmission` and `checkCommit`, then delegates. It sees only the calls through it. */
+export function spyChecker(inner: CheckerBackend): { checker: CheckerBackend; submissionRuns: SubmissionCheckRequest[]; commitRuns: CommitCheckRequest[] } {
+    const submissionRuns: SubmissionCheckRequest[] = [];
+    const commitRuns: CommitCheckRequest[] = [];
+    const checker: CheckerBackend = {
+        checkSubmission(req) {
+            submissionRuns.push(req);
+            return inner.checkSubmission(req);
+        },
+        checkCommit(req) {
+            commitRuns.push(req);
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return { checker, submissionRuns, commitRuns };
 }
