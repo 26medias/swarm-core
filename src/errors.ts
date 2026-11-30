@@ -29,7 +29,8 @@ export type DomainCode =
     | "superseded"
     | "does_not_apply"
     | "public"
-    | "guard";
+    | "guard"
+    | "reason";
 
 /** An error of the domain. The message starts with the code. Only this error reaches a client as a code. */
 export class DomainError extends Error {

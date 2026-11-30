@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { applyRevertEffects } from "./changes";
 import type { Failure, VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
@@ -104,9 +105,13 @@ export async function stopLander(
  * nothing when the change is already `landed`. Returns true when it recorded.
  */
 async function recordChangeLanded(ctx: Ctx, tx: pg.PoolClient, id: string, commit: string): Promise<boolean> {
-    const locked = await tx.query("SELECT state FROM changes WHERE id = $1 FOR UPDATE", [id]);
+    const locked = await tx.query("SELECT state, kind, reverts_unit FROM changes WHERE id = $1 FOR UPDATE", [id]);
     if (!locked.rowCount || locked.rows[0].state === "landed") return false;
     await rec(ctx, tx, { type: "change.landed", subject: id, data: { commit } });
+    // The effects of a revert are in the transaction of `change.landed` (the caller holds the project lock).
+    if (locked.rows[0].kind === "revert" && locked.rows[0].reverts_unit !== null) {
+        await applyRevertEffects(ctx, tx, SYSTEM_ACTOR, locked.rows[0].reverts_unit, id, commit);
+    }
     return true;
 }
 
@@ -115,7 +120,10 @@ async function recordChangeLanded(ctx: Ctx, tx: pg.PoolClient, id: string, commi
  * write only when its `Swarm-Submission` trailer names a submission in `landing` or `accepted`, and its
  * `Swarm-Patch` trailer is the patch of that submission: it marks the submission as landed. The same holds for
  * a `Swarm-Change` trailer and a change. Each other commit is foreign (also a second commit for a `landed`
- * submission or change): the lander stops. Then `known_head` moves to the last commit that it read.
+ * submission or change, and a commit with a `Swarm-Reverts` trailer and no change): the lander stops. Then
+ * `known_head` moves to the last commit that it read, also when the lander stopped. So a stop on a foreign commit
+ * writes the old `known_head` to `lander_state.stopped_from` first (it keeps an older value while the lander stays
+ * stopped): the resume reads its range from there.
  */
 export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: string[] }> {
     const state = await loadState(ctx);
@@ -158,10 +166,17 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
                 foreign.push(commit);
             }
         }
-        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [
-            ctx.config.projectId,
-            commits[commits.length - 1].commit,
-        ]);
+        // In one statement, the right side reads the row from before the update: `stopped_from` gets the old `known_head`.
+        // A lander that was not stopped when this pass began takes a new value (a stale one is from an older stop).
+        await tx.query(
+            `UPDATE lander_state
+             SET stopped_from = CASE WHEN NOT $3::boolean THEN stopped_from
+                                     WHEN $4::boolean THEN COALESCE(stopped_from, known_head)
+                                     ELSE known_head END,
+                 known_head = $2
+             WHERE project = $1`,
+            [ctx.config.projectId, commits[commits.length - 1].commit, foreign.length > 0, state.stopped],
+        );
     });
     return { landed, foreign };
 }
@@ -255,7 +270,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
 
     // Spec 12.2 rule 1: a revert, else an owner change, goes before any swarm batch. A change is a batch of its own.
     const queued = await ctx.db.query(
-        `SELECT id, kind, account, patch_sha256, title FROM changes
+        `SELECT id, kind, account, patch_sha256, title, reverts_unit FROM changes
          WHERE state = 'accepted' AND kind IN ('revert', 'owner')
          ORDER BY (kind = 'revert') DESC, created_seq
          LIMIT 1`,
@@ -517,13 +532,15 @@ async function judgedRun(ctx: Ctx, head: string, at: string, expectedTests?: str
 /**
  * Lands one change of the queue as a batch of its own (spec 12.2 rule 1, 12.3). `head` is `known_head`. The
  * commit has the message `Owner change: <title>` and the trailers `Swarm-Change`, `Swarm-Account`, `Swarm-Patch`.
+ * A revert has the message `Revert <unit id>: <title of the unit>` and the trailer `Swarm-Reverts` too. The effects
+ * of a revert on the units are in `recordChangeLanded`.
  * It runs the regression gate on that commit. A gate that fails is blamed on the change with no search: the head
  * runs alone first, and a head that fails stops the lander (`base_fails`).
  */
 async function landChange(
     ctx: Ctx,
     head: string,
-    row: { id: string; kind: string; account: string; patch_sha256: string; title: string },
+    row: { id: string; kind: string; account: string; patch_sha256: string; title: string; reverts_unit: string | null },
 ): Promise<LandResult> {
     const change = row.id;
     const done = (result: "landed" | "rejected" | "requeued", commit?: string): LandResult =>
@@ -548,12 +565,15 @@ async function landChange(
             if (await changeStillIn(tx, change, "landing")) await rec(ctx, tx, { type: "change.landing_aborted", subject: change, data: {} });
         });
 
+    // A revert has the title `Revert <unit id>: <title of the unit>` and the trailer `Swarm-Reverts` (spec 12.4).
+    const reverting = row.kind === "revert" && row.reverts_unit !== null;
     const message = [
-        `Owner change: ${oneLine(row.title)}`,
+        reverting ? oneLine(row.title) : `Owner change: ${oneLine(row.title)}`,
         "",
         `Swarm-Change: ${change}`,
         `Swarm-Account: ${handle}`,
         `Swarm-Patch: ${row.patch_sha256}`,
+        ...(reverting ? [`Swarm-Reverts: ${row.reverts_unit}`] : []),
     ].join("\n");
     const built = await ctx.repo.buildChain(head, [{ patches: [patch], message }]);
     if (!built.ok) {

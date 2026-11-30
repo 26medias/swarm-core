@@ -2,6 +2,7 @@ import type pg from "pg";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
+import { applyRevertEffects } from "./changes";
 import { record } from "./ledger";
 import { stopLander } from "./lander";
 import { LIVE_SUBMISSION_STATES } from "./states";
@@ -166,7 +167,11 @@ async function alert(ctx: Ctx, tx: pg.PoolClient, kind: string, data: Record<str
  * Ends the stop of a part. It reads the role of the account: `issue` and `intake` need `planner` or `owner`,
  * `lander` needs `owner`, else DomainError("role"). A part that is not stopped records nothing (the resume of
  * the lander moves `known_head`, so it must not run on a lander that is not stopped). The resume of the lander
- * accepts each commit that is on `main` now: `known_head` becomes the head of `main`.
+ * accepts each commit that is on `main` now: `known_head` becomes the head of `main`. First it reads the commits
+ * from `lander_state.stopped_from` (not from `known_head`: `reconcile` moved it when the lander stopped) and applies
+ * the effects of a revert, with no change, for each `Swarm-Reverts` trailer that names a unit that is `landed` or
+ * `suspect`. A human who resumes the lander accepts the push and its revert. Then it clears `stopped_from`. It all
+ * runs in one transaction, with the project lock first.
  */
 export async function resumePart(ctx: Ctx, accountId: string, part: Part): Promise<void> {
     const project = ctx.config.projectId;
@@ -178,10 +183,21 @@ export async function resumePart(ctx: Ctx, accountId: string, part: Part): Promi
         }
         if (!(await partState(tx, project, part)).stopped) return;
         if (part === "lander") {
-            await tx.query("UPDATE lander_state SET stopped = false, cause = NULL, known_head = $2 WHERE project = $1", [
-                project,
-                await ctx.repo.headOfMain(),
-            ]);
+            const from: string | null = (await tx.query("SELECT stopped_from FROM lander_state WHERE project = $1", [project])).rows[0].stopped_from;
+            let known = await ctx.repo.headOfMain();
+            if (from !== null) {
+                const commits = await ctx.repo.trailersSince(from);
+                for (const { commit, trailers } of commits) {
+                    const reverted = trailers["Swarm-Reverts"];
+                    if (reverted !== undefined) await applyRevertEffects(ctx, tx, accountId, reverted, null, commit);
+                }
+                // The head can move while this runs: a commit that was not read must stay after `known_head`.
+                if (commits.length > 0) known = commits[commits.length - 1].commit;
+            }
+            await tx.query(
+                "UPDATE lander_state SET stopped = false, cause = NULL, known_head = $2, stopped_from = NULL WHERE project = $1",
+                [project, known],
+            );
         } else {
             await tx.query("UPDATE hub_switches SET stopped = false, cause = NULL WHERE project = $1 AND part = $2", [project, part]);
         }

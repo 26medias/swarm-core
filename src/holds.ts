@@ -32,8 +32,8 @@ export async function openRepair(
 
 /**
  * Ends each hold whose time passed (now: the repair windows). It records `unit.repair_closed` with the names of
- * the failures of the newest `REJECTED` verdict of the unit. Returns how many holds it ended. The caller holds
- * the project lock. Later tasks add other holds here.
+ * the failures of the newest `REJECTED` verdict of the unit. It also records `unit.confirmed` (cause `time`) for each
+ * `suspect` unit whose time passed. Returns how many holds it ended. The caller holds the project lock.
  */
 export async function closeDueHolds(ctx: Ctx, tx: pg.PoolClient, now: Date): Promise<number> {
     const due = await tx.query(
@@ -55,7 +55,14 @@ export async function closeDueHolds(ctx: Ctx, tx: pg.PoolClient, now: Date): Pro
             now,
         );
     }
-    return due.rowCount ?? 0;
+    const suspect = await tx.query(
+        "SELECT id FROM units WHERE project = $1 AND status = 'suspect' AND suspect_until < $2 ORDER BY posted_seq FOR UPDATE",
+        [ctx.config.projectId, now],
+    );
+    for (const { id } of suspect.rows) {
+        await record(tx, ctx.config.projectId, SYSTEM_ACTOR, { type: "unit.confirmed", subject: id, data: { cause: "time" } }, now);
+    }
+    return (due.rowCount ?? 0) + (suspect.rowCount ?? 0);
 }
 
 /** `closeDueHolds` in its own transaction. It takes the project lock first. Returns how many holds it ended. */

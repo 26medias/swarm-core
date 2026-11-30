@@ -103,6 +103,9 @@ export type LedgerEvent =
     | { type: "submission.landing_aborted"; subject: string; data: Record<string, never> }
     | { type: "submission.landed"; subject: string; data: { commit: string } }
     | { type: "unit.landed"; subject: string; data: { submission: string; commit: string } }
+    | { type: "unit.reverted"; subject: string; data: { change: string | null; commit: string } }
+    | { type: "unit.suspect"; subject: string; data: { revertedUnit: string; until: string } }
+    | { type: "unit.confirmed"; subject: string; data: { cause: "owner" | "time" } }
     | {
         type: "unit.stopped";
         subject: string;
@@ -374,7 +377,21 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             break;
         }
         case "unit.landed": {
-            await tx.query("UPDATE units SET status = 'landed' WHERE id = $1", [event.subject]);
+            const data = event.data as Extract<LedgerEvent, { type: "unit.landed" }>["data"];
+            await tx.query("UPDATE units SET status = 'landed', landed_commit = $2 WHERE id = $1", [event.subject, data.commit]);
+            break;
+        }
+        case "unit.reverted": {
+            await tx.query("UPDATE units SET status = 'reverted', suspect_until = NULL WHERE id = $1", [event.subject]);
+            break;
+        }
+        case "unit.suspect": {
+            const data = event.data as Extract<LedgerEvent, { type: "unit.suspect" }>["data"];
+            await tx.query("UPDATE units SET status = 'suspect', suspect_until = $2 WHERE id = $1", [event.subject, data.until]);
+            break;
+        }
+        case "unit.confirmed": {
+            await tx.query("UPDATE units SET status = 'landed', suspect_until = NULL WHERE id = $1", [event.subject]);
             break;
         }
         case "unit.stopped": {
