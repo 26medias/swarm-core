@@ -518,11 +518,13 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         return { kind: "rejected", submission: suspect.sub.id };
     };
 
-    // The last read before the move (spec 12.2 rule 5): in one transaction, with the project lock first, it reads the
-    // stop of each unit and applies the landing rule again. A submission that no longer qualifies leaves the batch.
-    // A cancelled one (a stop) is already out. A submission that now needs a review starts to wait for a human.
-    // Returns true when the batch changed: the chain and the gate run must start again.
-    const lastRead = (): Promise<boolean> =>
+    // The last read, the push, and the record of `landed` (spec 12.2 rule 5): ONE transaction, with the project lock
+    // first. It reads the stop of each unit and applies the landing rule again. A submission that no longer qualifies
+    // leaves the batch. A cancelled one (a stop) is already out. A submission that now needs a review starts to wait
+    // for a human. When the batch changed, nothing is pushed: the chain and the gate run must start again. When it
+    // did not change, the push and `recordLanded` are in this transaction, so a stop of a unit waits for the lock,
+    // sees `landed`, and gets DomainError("state"). A push is not a check. The lock order holds.
+    const lastReadAndPush = (): Promise<"changed" | "pushed" | "not_pushed"> =>
         withTx(ctx.db, async (tx) => {
             await lockProject(tx, ctx.config.projectId);
             let changed = false;
@@ -542,7 +544,13 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
                 batch.splice(batch.indexOf(member), 1);
                 changed = true;
             }
-            return changed;
+            if (changed) return "changed";
+            const tip = commits[commits.length - 1];
+            const pushed = await ctx.repo.fastForwardMain(tip);
+            if (!pushed.ok) return "not_pushed";
+            for (const [index, member] of batch.entries()) await recordLanded(ctx, tx, member.sub, commits[index]);
+            await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [ctx.config.projectId, tip]);
+            return "pushed";
         });
 
     for (;;) {
@@ -558,22 +566,15 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
             return { kind: "idle" };
         }
         if (outcome) return outcome;
-        if (!(await lastRead())) break;
+        const end = await lastReadAndPush();
+        if (end === "changed") continue;
+        if (end === "not_pushed") {
+            await abortAll();
+            return { kind: "requeued", submission: batch[0].sub.id };
+        }
+        const submissions = batch.map((member) => member.sub.id);
+        return { kind: "landed", submission: submissions[0], submissions, commit: commits[commits.length - 1] };
     }
-
-    const tip = commits[commits.length - 1];
-    const pushed = await ctx.repo.fastForwardMain(tip);
-    if (!pushed.ok) {
-        await abortAll();
-        return { kind: "requeued", submission: batch[0].sub.id };
-    }
-    await withTx(ctx.db, async (tx) => {
-        await lockProject(tx, ctx.config.projectId);
-        for (const [index, member] of batch.entries()) await recordLanded(ctx, tx, member.sub, commits[index]);
-        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [ctx.config.projectId, tip]);
-    });
-    const submissions = batch.map((member) => member.sub.id);
-    return { kind: "landed", submission: submissions[0], submissions, commit: tip };
 }
 
 /**
