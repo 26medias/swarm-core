@@ -148,7 +148,7 @@ export type LedgerEvent =
     | {
         type: "change.rejected";
         subject: string;
-        data: { reason: "does_not_apply" | "test_failed" | "resource"; failures: Failure[] };
+        data: { reason: "does_not_apply" | "test_failed" | "resource" | "public"; failures: Failure[] };
     };
 
 export interface StoredEvent {

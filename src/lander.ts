@@ -627,7 +627,8 @@ async function judgedRun(ctx: Ctx, head: string, at: string, expectedTests?: str
 }
 
 /**
- * Lands one change of the queue as a batch of its own (spec 12.2 rule 1, 12.3). `head` is `known_head`. The
+ * Lands one change of the queue as a batch of its own (spec 12.2 rule 1, 12.3). `head` is `known_head`. A change
+ * that is queued while the project is private is rejected with the reason `public` when the head is public. The
  * commit has the message `Owner change: <title>` and the trailers `Swarm-Change`, `Swarm-Account`, `Swarm-Patch`.
  * A revert has the message `Revert <unit id>: <title of the unit>` and the trailer `Swarm-Reverts` too. The effects
  * of a revert on the units are in `recordChangeLanded`.
@@ -647,6 +648,13 @@ async function landChange(
     if (patch === null || handle === undefined) {
         process.stderr.write(`lander: change ${change} has a missing patch or account\n`);
         await rejectChange(ctx, row, "accepted", "resource", [{ name: "lander_input" }]);
+        return done("rejected");
+    }
+    // A change that was queued while the project was private does not land in a public project: there the owner acts
+    // on the web page (the check of `ownerChange` and `ownerRevert` is at creation only). The manifest at the head
+    // is read again here. This applies to owner changes and to reverts.
+    if ((await loadManifestAt(ctx, head)).public) {
+        await rejectChange(ctx, row, "accepted", "public", [{ name: "public" }]);
         return done("rejected");
     }
     const landing = await withTx(ctx.db, async (tx) => {
@@ -733,7 +741,7 @@ async function rejectChange(
     ctx: Ctx,
     row: { id: string; account: string },
     from: "accepted" | "landing",
-    reason: "does_not_apply" | "test_failed" | "resource",
+    reason: "does_not_apply" | "test_failed" | "resource" | "public",
     failures: Failure[],
 ): Promise<void> {
     await withTx(ctx.db, async (tx) => {
