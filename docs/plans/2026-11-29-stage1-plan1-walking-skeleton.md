@@ -157,7 +157,7 @@ The clock of a test starts at `2026-01-01T00:00:00.000Z` and moves only when the
 - [ ] **Step 1: Create the repository and the scaffold**
 
 ```bash
-cd /home/julien/Projects/swarm-core && git init -b main
+cd swarm-core && git init -b main
 docker compose -f compose.dev.yml up -d db
 npm install
 ```
