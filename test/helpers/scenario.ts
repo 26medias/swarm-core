@@ -155,3 +155,10 @@ export async function alertKinds(t: TestCtx): Promise<string[]> {
     const result = await t.ctx.db.query("SELECT kind FROM alerts ORDER BY id");
     return result.rows.map((row) => row.kind);
 }
+
+/** The newest `verdicts` row of a submission. */
+export async function latestVerdict(t: TestCtx, submission: string): Promise<Record<string, any>> {
+    const result = await t.ctx.db.query("SELECT * FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [submission]);
+    if (!result.rowCount) throw new Error(`no verdict for ${submission}`);
+    return result.rows[0];
+}

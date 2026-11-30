@@ -84,8 +84,9 @@ export type LedgerEvent =
     | {
         type: "submission.requeued";
         subject: string;
-        data: { cause: "fault" | "restart" } | { cause: "base_moved"; baseCommit: string };
+        data: { cause: "fault" | "restart" | "checker_fault" } | { cause: "base_moved"; baseCommit: string };
     }
+    | { type: "submission.superseded"; subject: string; data: { cause: "obsolete" } }
     | { type: "submission.landing"; subject: string; data: Record<string, never> }
     | { type: "submission.landing_aborted"; subject: string; data: Record<string, never> }
     | { type: "submission.landed"; subject: string; data: { commit: string } }
@@ -284,7 +285,7 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             const data = event.data as Extract<LedgerEvent, { type: "submission.requeued" }>["data"];
             await tx.query(
                 `UPDATE submissions
-                 SET state = 'queued', state_since = $2, fault_count = fault_count + $3,
+                 SET state = 'queued', state_since = $2, fault_count = CASE WHEN $5::boolean THEN 0 ELSE fault_count + $3 END,
                      base_commit = COALESCE($4, base_commit)
                  WHERE id = $1`,
                 [
@@ -292,8 +293,16 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     event.time,
                     data.cause === "fault" ? 1 : 0,
                     data.cause === "base_moved" ? data.baseCommit : null,
+                    data.cause === "checker_fault",
                 ],
             );
+            break;
+        }
+        case "submission.superseded": {
+            await tx.query("UPDATE submissions SET state = 'superseded', state_since = $2 WHERE id = $1", [
+                event.subject,
+                event.time,
+            ]);
             break;
         }
         case "submission.landing": {

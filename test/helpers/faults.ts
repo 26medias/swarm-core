@@ -161,3 +161,9 @@ export function diskLow(): CheckerBackend {
     };
     return { checkSubmission: async () => verdict, checkCommit: async () => verdict };
 }
+
+/** `checkSubmission` and `checkCommit` always return a `FAULT`. */
+export function alwaysFaults(): CheckerBackend {
+    const verdict: VerdictRecord = { class: "FAULT", failures: [], tests: [], logTail: "", runner: "test", durationMs: 0 };
+    return { checkSubmission: async () => verdict, checkCommit: async () => verdict };
+}
