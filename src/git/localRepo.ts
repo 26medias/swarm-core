@@ -31,27 +31,132 @@ function gitEnv(): NodeJS.ProcessEnv {
     };
 }
 
+/** Thrown when a git command with a time limit gives no result in time. It carries no URL, no path, and no output. */
+export class GitTimeout extends Error {
+    constructor(
+        readonly operation: string,
+        readonly limitMs: number,
+    ) {
+        super(`git ${operation}: no result in ${limitMs} ms`);
+        this.name = "GitTimeout";
+    }
+}
+
+export interface SshOptions {
+    /** The private key file. */
+    keyPath: string;
+    /** The pinned host keys. */
+    knownHostsPath: string;
+    /** Default "ssh". A test gives the fake program. */
+    program?: string;
+}
+
+const SSH_PATH = /^\/[A-Za-z0-9/._-]+$/;
+
+/** The variable GIT_SSH_COMMAND for these options. Git runs it with a shell, so each path must be safe. */
+export function sshCommand(ssh: SshOptions): string {
+    for (const [name, value] of [["key", ssh.keyPath], ["known hosts", ssh.knownHostsPath], ["program", ssh.program]] as const) {
+        if (value !== undefined && !SSH_PATH.test(value)) {
+            throw new Error(`ssh ${name} path must be an absolute path of the characters A-Z a-z 0-9 / . _ -`);
+        }
+    }
+    return [
+        ssh.program ?? "ssh",
+        "-F /dev/null",
+        `-i ${ssh.keyPath}`,
+        "-o IdentitiesOnly=yes",
+        "-o IdentityAgent=none",
+        "-o BatchMode=yes",
+        "-o StrictHostKeyChecking=yes",
+        `-o UserKnownHostsFile=${ssh.knownHostsPath}`,
+        "-o GlobalKnownHostsFile=/dev/null",
+        "-o ConnectTimeout=10",
+    ].join(" ");
+}
+
+/** The environment of a network command. A global or system Git setting must not change its URL. */
+export function networkEnv(ssh?: SshOptions): Record<string, string> {
+    return {
+        ...(ssh ? { GIT_SSH_COMMAND: sshCommand(ssh) } : {}),
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+    };
+}
+
+export interface RunGitOptions {
+    cwd?: string;
+    input?: Buffer | string;
+    /** Added to the environment of the command. */
+    env?: Record<string, string>;
+    /**
+     * A time limit in ms. The command then runs in its own process group. When the time passes, the group (git, ssh,
+     * and their children) gets SIGKILL, and the promise rejects with `GitTimeout`.
+     */
+    timeoutMs?: number;
+    /** Tests only: called with the process id (and so the process group id) of a timed command. */
+    onSpawn?: (pid: number) => void;
+}
+
 /** Runs git with an argument list. A non-zero exit code is a result, not an error. */
-export function runGit(args: string[], opts: { cwd?: string; input?: Buffer | string } = {}): Promise<GitResult> {
+export function runGit(args: string[], opts: RunGitOptions = {}): Promise<GitResult> {
+    const env = { ...gitEnv(), ...opts.env };
+    if (opts.timeoutMs === undefined) {
+        return new Promise((resolve, reject) => {
+            const child = execFile(
+                "git",
+                [...GIT_OPTIONS, ...args],
+                { cwd: opts.cwd, env, encoding: "buffer", maxBuffer: 1 << 30 },
+                (error, stdout, stderr) => {
+                    if (error && typeof error.code !== "number") reject(error);
+                    else resolve({ code: error ? (error.code as number) : 0, stdout, stderr });
+                },
+            );
+            if (opts.input !== undefined) {
+                child.stdin?.on("error", () => {});
+                child.stdin?.end(opts.input);
+            }
+        });
+    }
+    const timeoutMs = opts.timeoutMs;
     return new Promise((resolve, reject) => {
-        const child = execFile(
-            "git",
-            [...GIT_OPTIONS, ...args],
-            { cwd: opts.cwd, env: gitEnv(), encoding: "buffer", maxBuffer: 1 << 30 },
-            (error, stdout, stderr) => {
-                if (error && typeof error.code !== "number") reject(error);
-                else resolve({ code: error ? (error.code as number) : 0, stdout, stderr });
-            },
-        );
+        const child = spawn("git", [...GIT_OPTIONS, ...args], {
+            cwd: opts.cwd,
+            env,
+            detached: true,
+            stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
+        child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
+        // The timer is the only place that kills. `close` clears it, so a late kill of a gone group cannot happen.
+        const timer = setTimeout(() => {
+            try {
+                process.kill(-(child.pid as number), "SIGKILL");
+            } catch {
+                // The group is already gone (ESRCH). An exception in a timer would stop the hub process.
+            }
+            reject(new GitTimeout(args[0] ?? "git", timeoutMs));
+        }, timeoutMs);
+        child.once("error", (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        child.once("close", (code, signal) => {
+            clearTimeout(timer);
+            if (code === null) reject(new Error(`git ${args[0] ?? ""} ended with the signal ${signal}`));
+            else resolve({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err) });
+        });
         if (opts.input !== undefined) {
             child.stdin?.on("error", () => {});
             child.stdin?.end(opts.input);
         }
+        if (child.pid !== undefined) opts.onSpawn?.(child.pid);
     });
 }
 
 /** Runs git and throws when the exit code is not 0. */
-export async function git(args: string[], opts: { cwd?: string; input?: Buffer | string } = {}): Promise<Buffer> {
+export async function git(args: string[], opts: RunGitOptions = {}): Promise<Buffer> {
     const result = await runGit(args, opts);
     if (result.code !== 0) {
         throw new Error(`git ${args.join(" ")} failed (exit ${result.code}): ${result.stderr.toString().trim()}`);
