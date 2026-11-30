@@ -208,7 +208,11 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
 
     const reject = async (verdict: VerdictRecord & { class: "REJECTED" }): Promise<LandResult> => {
-        await withTx(ctx.db, (tx) => recordVerdict(ctx, tx, sub, verdict));
+        // The project lock comes first (the lock order): a verdict opens the repair window.
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            await recordVerdict(ctx, tx, sub, verdict);
+        });
         return { kind: "rejected", submission: sub.id };
     };
 
@@ -274,7 +278,10 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         // The head passes and the head with this patch fails: the patch breaks landed work. When the run with the
         // patch faults, the patch is the cause too (spec 8.3, fault rule): reason `resource`.
         const reason = result.class === "FAULT" ? "resource" : "interaction";
-        await withTx(ctx.db, (tx) => recordVerdict(ctx, tx, sub, { ...result, class: "REJECTED", reason }));
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            await recordVerdict(ctx, tx, sub, { ...result, class: "REJECTED", reason });
+        });
         return { kind: "rejected", submission: sub.id };
     }
 

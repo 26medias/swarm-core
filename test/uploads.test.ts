@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { loadConfig } from "../src/config";
 import { beat, release } from "../src/desk";
+import { sweepHolds } from "../src/holds";
 import { processNextSubmission } from "../src/intake";
 import { rebuildProjections } from "../src/ledger";
 import { removeEndedUploads, submit } from "../src/submit";
@@ -106,9 +107,13 @@ it("removes the blobs of a lease that ended by a submit, a release, or an expiry
     await workerTick(ctx);
     expect(await inStore(draft), "the draft of the submitted lease").toBe(false);
     expect(await inStore(released), "the blob of the released lease").toBe(false);
-    expect(await inStore(expired), "the blob of the expired lease").toBe(false);
+    expect(await inStore(expired), "the blob of the expired lease stays while its late path is open").toBe(true);
     expect(await inStore(active), "the blob of the active lease").toBe(true);
     expect(await inStore(submitted), "the blob of the submission").toBe(true);
+    // A newer lease of unit 2 closes the late path of the expired lease: the cleanup now removes its blob.
+    expect((await takeUnit(t, cat)).unit.id).toBe("U-calc-0002");
+    await removeEndedUploads(ctx);
+    expect(await inStore(expired), "the blob of the expired lease after a newer lease").toBe(false);
 });
 
 it("keeps the blob of a live submission and the bundle of a unit (R8)", async () => {
@@ -142,6 +147,8 @@ it("does not count the blobs of landed and rejected submissions against the stor
     for (const row of blobs) expect(await inStore(row.patch_sha256), "the patch of a finished submission stays").toBe(true);
     // The store is full with the two finished patches. A new upload of a new lease must work.
     ctx.config.maxStoreBytes = blobs.reduce((sum, row) => sum + Number(row.bytes), 0);
+    t.advance(1801);                                       // the repair window of bob on unit 2 ends
+    await sweepHolds(ctx);
     const next = await takeUnit(t, cat);
     expect((await upload(next.lease, "a new patch after the store is full")).status).toBe(200);
 });

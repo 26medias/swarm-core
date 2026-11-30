@@ -60,7 +60,7 @@ it("rejects with reason interaction when a patch breaks landed work only on the 
         expect(await landNext(u.ctx)).toEqual({ kind: "idle" });              // a rejected submission does not land
         expect((await u.ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s6])).rows[0])
             .toEqual({ class: "REJECTED", reason: "interaction" });
-        expect(await unitStatus(u, "U-calc-0006")).toBe("ready");
+        expect(await unitStatus(u, "U-calc-0006")).toBe("held");                 // the repair window
         expect(await submissionState(u, s6)).toBe("rejected");
         expect((await u.ctx.db.query("SELECT data FROM inbox WHERE account = $1 AND kind = 'verdict' ORDER BY id DESC LIMIT 1", [u.bob.id]))
             .rows[0].data).toMatchObject({ submission: s6, class: "REJECTED", reason: "interaction" });
@@ -205,7 +205,7 @@ it("rejects with reason interaction when the bundle does not apply on the new he
     expect(await landNext({ ...ctx, repo: bundleFailsOnce(ctx.repo) })).toEqual({ kind: "rejected", submission: s });
     expect(await lastVerdict(s)).toEqual({ class: "REJECTED", reason: "interaction", failures: [{ name: "bundle_conflict" }] });
     expect(await submissionState(t, s)).toBe("rejected");
-    expect(await unitStatus(t, "U-calc-0001")).toBe("ready");
+    expect(await unitStatus(t, "U-calc-0001")).toBe("held");                    // the repair window
 });
 
 it.each([

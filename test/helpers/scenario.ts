@@ -90,6 +90,20 @@ export async function acceptedSubmission(
     return s.submission;
 }
 
+/** `submitPatch` with the patch of `edit`, then `processNextSubmission`. Throws unless the verdict is `REJECTED`. Returns the submission id. */
+export async function rejectedSubmission(
+    t: TestCtx,
+    account: TestAccount,
+    edit: (dir: string) => Promise<void>,
+): Promise<string> {
+    const s = await submitPatch(t, account, await t.f.makePatch(edit));
+    const result = await processNextSubmission(t.ctx);
+    if (result.kind !== "checked" || result.verdict !== "REJECTED" || result.submission !== s.submission) {
+        throw new Error(`expected REJECTED for ${s.submission}, got ${JSON.stringify(result)}`);
+    }
+    return s.submission;
+}
+
 /** `acceptedSubmission` with `writeMul` (unit 1 is the first ready unit), then `landNext`. Returns the submission id. */
 export async function landUnit1(t: TestCtx, account: TestAccount): Promise<string> {
     const s = await acceptedSubmission(t, account, writeMul);

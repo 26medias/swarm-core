@@ -53,6 +53,8 @@ export type LedgerEvent =
             baseCommit: string;
             hardDeadline: string;
             price: number;
+            /** True for a lease that the desk gave to the author of a rejected patch inside the repair window. */
+            repair?: boolean;
         };
     }
     | { type: "lease.released"; subject: string; data: { reason: ReleaseReason } }
@@ -67,6 +69,8 @@ export type LedgerEvent =
             patchSha256: string;
             baseCommit: string;
             localCheck: "passed" | "failed" | "not_run";
+            /** True for a submission on an expired lease (spec 10 rule 6). */
+            late?: boolean;
         };
     }
     | { type: "lease.submitted"; subject: string; data: { submission: string } }
@@ -92,6 +96,8 @@ export type LedgerEvent =
         data: { stop: "paused" | "blocked" | "withdrawn"; reason: BlockReason | null; leases: string[]; submissions: string[] };
     }
     | { type: "unit.resumed"; subject: string; data: Record<string, never> }
+    | { type: "unit.repair_opened"; subject: string; data: { account: string; submission: string; until: string } }
+    | { type: "unit.repair_closed"; subject: string; data: { tests: string[] } }
     | {
         type: "unit.updated";
         subject: string;
@@ -207,10 +213,10 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     event.seq,
                 ],
             );
-            await tx.query("UPDATE units SET status = 'held', next_lease_seq = $2 WHERE id = $1", [
-                data.unit,
-                data.seq + 1,
-            ]);
+            await tx.query(
+                "UPDATE units SET status = 'held', next_lease_seq = $2, repair_account = NULL, repair_until = NULL WHERE id = $1",
+                [data.unit, data.seq + 1],
+            );
             break;
         }
         case "lease.released": {
@@ -230,6 +236,8 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                  VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8)`,
                 [event.subject, data.unit, data.lease, data.account, data.patchSha256, data.baseCommit, event.time, event.seq],
             );
+            // A late submission on an expired lease takes a `ready` unit back (spec 10 rule 6).
+            await tx.query("UPDATE units SET status = 'held' WHERE id = $1 AND status = 'ready'", [data.unit]);
             break;
         }
         case "lease.submitted": {
@@ -264,24 +272,12 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     event.seq,
                 ],
             );
-            const updated = await tx.query(
-                "UPDATE submissions SET state = $2, state_since = $3 WHERE id = $1 RETURNING unit",
-                [event.subject, data.class === "ACCEPTED" ? "accepted" : "rejected", event.time],
-            );
-            if (data.class === "REJECTED" && updated.rowCount) {
-                // The unit stays `held` while it has an active lease or another live submission.
-                await tx.query(
-                    `UPDATE units
-                     SET dead = dead || $2::jsonb,
-                         status = CASE WHEN status = 'held'
-                                        AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
-                                        AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
-                                                        AND state = ANY($3::text[]))
-                                       THEN 'ready' ELSE status END
-                     WHERE id = $1`,
-                    [updated.rows[0].unit, JSON.stringify([{ reason: "rejected" }]), [...LIVE_SUBMISSION_STATES]],
-                );
-            }
+            // A rejection does not free the unit: `unit.repair_opened` (the repair window) follows it.
+            await tx.query("UPDATE submissions SET state = $2, state_since = $3 WHERE id = $1", [
+                event.subject,
+                data.class === "ACCEPTED" ? "accepted" : "rejected",
+                event.time,
+            ]);
             break;
         }
         case "submission.requeued": {
@@ -330,7 +326,8 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             // The holds end, so a `held` unit becomes `ready` and the scope lock ends.
             await tx.query(
                 `UPDATE units
-                 SET stop = $2, stop_reason = $3, status = CASE WHEN status = 'held' THEN 'ready' ELSE status END
+                 SET stop = $2, stop_reason = $3, status = CASE WHEN status = 'held' THEN 'ready' ELSE status END,
+                     repair_account = NULL, repair_until = NULL
                  WHERE id = $1`,
                 [event.subject, data.stop, data.reason],
             );
@@ -344,6 +341,31 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
         }
         case "unit.resumed": {
             await tx.query("UPDATE units SET stop = 'none', stop_reason = NULL WHERE id = $1", [event.subject]);
+            break;
+        }
+        case "unit.repair_opened": {
+            const data = event.data as Extract<LedgerEvent, { type: "unit.repair_opened" }>["data"];
+            await tx.query("UPDATE units SET repair_account = $2, repair_until = $3 WHERE id = $1", [
+                event.subject,
+                data.account,
+                data.until,
+            ]);
+            break;
+        }
+        case "unit.repair_closed": {
+            const data = event.data as Extract<LedgerEvent, { type: "unit.repair_closed" }>["data"];
+            // The hold ends. The unit is `ready` again when no lease and no live submission holds it.
+            await tx.query(
+                `UPDATE units
+                 SET repair_account = NULL, repair_until = NULL, dead = dead || $2::jsonb,
+                     status = CASE WHEN status = 'held'
+                                    AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                                    AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
+                                                    AND state = ANY($3::text[]))
+                                   THEN 'ready' ELSE status END
+                 WHERE id = $1`,
+                [event.subject, JSON.stringify([{ reason: "rejected", tests: data.tests }]), [...LIVE_SUBMISSION_STATES]],
+            );
             break;
         }
         case "unit.updated": {

@@ -3,6 +3,7 @@ import type pg from "pg";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
+import { closeDueHolds } from "./holds";
 import { record } from "./ledger";
 import { scopesOverlap } from "./scope";
 import { STOP_RETRY_AFTER_S } from "./limits";
@@ -47,7 +48,7 @@ export interface UnitView {
     interface: string;
     scopeWrite: string[];
     level: string;
-    dead: { reason: string }[];
+    dead: { reason: string; tests?: string[] }[];
 }
 export interface WorkTree {
     repositoryUrl: string;
@@ -423,6 +424,45 @@ async function unitReply(
     };
 }
 
+/** Records `lease.granted` and the timer of the lease, and builds the reply. The lease time is a rule of the hub, so it goes in the event data. */
+async function grantLease(
+    ctx: Ctx,
+    tx: pg.PoolClient,
+    unit: Record<string, any>,
+    accountId: string,
+    sessionId: string,
+    baseCommit: string,
+    repair: boolean,
+): Promise<NextReply> {
+    const grantedAt = ctx.clock();
+    const hardDeadline = new Date(grantedAt.getTime() + unit.time_cap_s * 1000);
+    const leaseId = `L-${randomUUID()}`;
+    await record(
+        tx,
+        ctx.config.projectId,
+        accountId,
+        {
+            type: "lease.granted",
+            subject: leaseId,
+            data: {
+                unit: unit.id,
+                account: accountId,
+                session: sessionId,
+                seq: unit.next_lease_seq,
+                baseCommit,
+                hardDeadline: hardDeadline.toISOString(),
+                price: unit.price,
+                repair,
+            },
+        },
+        grantedAt,
+    );
+    const expiresAt = renewedTime(ctx, grantedAt, hardDeadline);
+    await tx.query("INSERT INTO lease_timers (lease, expires_at) VALUES ($1, $2)", [leaseId, expiresAt]);
+    const lease = toLeaseRow((await tx.query("SELECT * FROM leases WHERE id = $1", [leaseId])).rows[0]);
+    return unitReply(ctx, tx, unit, lease, expiresAt);
+}
+
 /**
  * Gives a unit to the session under a lease. The whole call runs in one transaction that starts with
  * an advisory lock of the project, so two calls never grant two units with overlapping scopes.
@@ -452,6 +492,8 @@ export async function next(
             [now],
         );
         for (const row of due.rows) await expireIfDue(ctx, tx, row, now);
+        // (1b) End the holds whose time passed, also when no sweep ran.
+        await closeDueHolds(ctx, tx, now);
 
         // (2) A session that has an active lease gets its oldest one, unless it asks for another.
         if (!input.another) {
@@ -466,6 +508,20 @@ export async function next(
             }
         }
 
+        // (2b) The repair lease: a unit that is held for this account inside its repair window. It comes before the
+        // lease limit (spec 8.3: `swarm_next` returns it first). The head and the manifest are read one time, for
+        // this step and for step (4).
+        const head = await ctx.repo.headOfMain();
+        const manifest = await loadManifestAt(ctx, head);
+        const repairing = await tx.query(
+            `SELECT * FROM units
+             WHERE project = $1 AND repair_account = $2 AND repair_until > $3 AND stop = 'none' AND status = 'held'
+             ORDER BY posted_seq`,
+            [project, accountId, now],
+        );
+        const repairUnit = repairing.rows.find((u) => Object.hasOwn(manifest.checks, u.check_id));
+        if (repairUnit) return grantLease(ctx, tx, repairUnit, accountId, sessionId, head, true);
+
         // (3) The limit of active leases of an account.
         const active = await tx.query("SELECT count(*) AS n FROM leases WHERE account = $1 AND state = 'active'", [accountId]);
         if (active.rows[0].n >= MAX_ACTIVE_LEASES) {
@@ -475,8 +531,6 @@ export async function next(
         // (4) The first ready unit, by posting order, whose dependencies landed, whose check is in the
         // manifest at head, and whose scope is free. A unit whose check is not in the manifest waits: it
         // must not stop the desk for the other units.
-        const head = await ctx.repo.headOfMain();
-        const manifest = await loadManifestAt(ctx, head);
         const held = (await tx.query("SELECT scope_write FROM units WHERE project = $1 AND status = 'held'", [project])).rows;
         const candidates = await tx.query(
             `SELECT u.* FROM units u
@@ -499,33 +553,7 @@ export async function next(
         // (5) The hook of the tests runs here: after the choice and before the grant.
         await ctx.hooks?.beforeGrant?.();
 
-        // (6) Grant. The lease time is a rule of the hub, so it goes in the event data.
-        const baseCommit = head;
-        const grantedAt = ctx.clock();
-        const hardDeadline = new Date(grantedAt.getTime() + unit.time_cap_s * 1000);
-        const leaseId = `L-${randomUUID()}`;
-        await record(
-            tx,
-            project,
-            accountId,
-            {
-                type: "lease.granted",
-                subject: leaseId,
-                data: {
-                    unit: unit.id,
-                    account: accountId,
-                    session: sessionId,
-                    seq: unit.next_lease_seq,
-                    baseCommit,
-                    hardDeadline: hardDeadline.toISOString(),
-                    price: unit.price,
-                },
-            },
-            grantedAt,
-        );
-        const expiresAt = renewedTime(ctx, grantedAt, hardDeadline);
-        await tx.query("INSERT INTO lease_timers (lease, expires_at) VALUES ($1, $2)", [leaseId, expiresAt]);
-        const lease = toLeaseRow((await tx.query("SELECT * FROM leases WHERE id = $1", [leaseId])).rows[0]);
-        return unitReply(ctx, tx, unit, lease, expiresAt);
+        // (6) Grant.
+        return grantLease(ctx, tx, unit, accountId, sessionId, head, false);
     });
 }

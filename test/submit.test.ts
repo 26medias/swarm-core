@@ -63,14 +63,14 @@ it("renews the lease on an upload", async () => {
     expect(await expireLeases(ctx)).toBe(0);
 });
 
-it("refuses an upload and a submit on an expired lease", async () => {
+it("refuses an upload on an expired lease, and takes the submit as a late submission", async () => {
     const { ctx, f, ann, advance } = t;
     const n = await takeUnit(t, ann);
     const { patchSha256 } = await storePatchForLease(ctx, n.lease.token, await f.makePatch(writeMul));
     advance(901);
     await expireLeases(ctx);
     await expect(storePatchForLease(ctx, n.lease.token, Buffer.from("x"))).rejects.toMatchObject({ code: "lease" });
-    await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).rejects.toMatchObject({ code: "lease" });
+    await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).resolves.toMatchObject({ submission: expect.stringMatching(/^S-/) });
 });
 
 it("refuses a second, different patch on a lease that is submitted", async () => {
@@ -160,13 +160,14 @@ it("keeps the unit held when another lease of the unit ends while a submission i
     expect(await unitStatus(t, "U-calc-0001")).toBe("held");
 });
 
-it("refuses a submit one second after the lease expired, before the expiry sweep runs", async () => {
+it("expires on use a lease that is one second past its time, and takes the submit as a late submission", async () => {
     const { ctx, f, ann, advance } = t;
     const n = await takeUnit(t, ann);
     const { patchSha256 } = await storePatchForLease(ctx, n.lease.token, await f.makePatch(writeMul));
     advance(901);
-    await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).rejects.toMatchObject({ code: "lease" });
-    expect((await ctx.db.query("SELECT count(*) AS n FROM submissions")).rows[0].n).toBe(0);
+    await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).resolves.toMatchObject({ submission: expect.stringMatching(/^S-/) });
+    expect(await leaseState(t, n.lease.id)).toBe("expired");
+    expect((await ctx.db.query("SELECT data FROM ledger WHERE type = 'submission.created'")).rows[0].data).toMatchObject({ late: true });
 });
 
 it("refuses status with the session of another account", async () => {

@@ -25,7 +25,9 @@ export type DomainCode =
     | "role"
     | "capabilities"
     | "stopped"
-    | "state";
+    | "state"
+    | "superseded"
+    | "does_not_apply";
 
 /** An error of the domain. The message starts with the code. Only this error reaches a client as a code. */
 export class DomainError extends Error {

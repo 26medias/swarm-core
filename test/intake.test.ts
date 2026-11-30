@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import type { CheckerBackend } from "../src/check/checker";
 import { CheckerStopped } from "../src/check/localChecker";
 import { processNextSubmission, requeueStuck } from "../src/intake";
+import { sweepHolds } from "../src/holds";
 import { rebuildProjections } from "../src/ledger";
 import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
@@ -41,8 +42,10 @@ it("frees the unit after a rejection and records a typed dead entry", async () =
     const { ctx, f, ann, bob } = t;
     await submitPatch(t, ann, await f.makePatch(writeMulAsAdd));
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", verdict: "REJECTED" });
-    expect(await unitStatus(t, "U-calc-0001")).toBe("ready");
-    expect((await takeUnit(t, bob)).unit.dead).toEqual([{ reason: "rejected" }]);
+    expect(await unitStatus(t, "U-calc-0001")).toBe("held");
+    t.advance(1801);
+    await sweepHolds(ctx);
+    expect((await takeUnit(t, bob)).unit.dead).toEqual([{ reason: "rejected", tests: ["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"] }]);
 });
 
 it("puts a submission back in the queue when the hub stopped during its check", async () => {

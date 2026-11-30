@@ -3,9 +3,10 @@ import type pg from "pg";
 import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
-import { resolveLease, takeInbox, useLease, type InboxItem } from "./desk";
+import { resolveLease, takeInbox, useLease, type InboxItem, type LeaseRow } from "./desk";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
+import { scopesOverlap } from "./scope";
 import { lockProject } from "./stops";
 
 export type SubmissionState =
@@ -70,10 +71,12 @@ export async function storePatchForLease(ctx: Ctx, token: string, bytes: Buffer)
 }
 
 /**
- * Removes the blobs of each lease that ended (submitted, released, or expired): each upload row of such a lease
- * that no submission of the lease references goes, and its blob goes when nothing else uses it (no other upload
- * row, no submission, and no unit bundle). A blob that a submission references is never removed. Returns how
- * many blobs it removed. The worker calls it in each pass.
+ * Removes the blobs of each lease that ended (submitted, released, expired, or withdrawn): each upload row of such
+ * a lease that no submission of the lease references goes, and its blob goes when nothing else uses it (no other
+ * upload row, no submission, and no unit bundle). A blob that a submission references is never removed. An
+ * `expired` lease can still submit (spec 10 rule 6, the late path), so its blobs wait until that path is closed
+ * for good: a lease of the unit with a higher `seq` exists, the unit has the stop `withdrawn`, or the unit is
+ * `landed`, `suspect`, or `reverted`. A `paused` or `blocked` unit does not close it: the stop can end. Returns how many blobs it removed. The worker calls it in each pass.
  */
 export async function removeEndedUploads(ctx: Ctx): Promise<number> {
     return withTx(ctx.db, async (tx) => {
@@ -82,6 +85,10 @@ export async function removeEndedUploads(ctx: Ctx): Promise<number> {
             `DELETE FROM uploads u
              USING leases l
              WHERE l.id = u.lease AND l.state <> 'active'
+               AND (l.state <> 'expired'
+                    OR EXISTS (SELECT 1 FROM leases newer WHERE newer.unit = l.unit AND newer.seq > l.seq)
+                    OR EXISTS (SELECT 1 FROM units un WHERE un.id = l.unit
+                               AND (un.stop = 'withdrawn' OR un.status IN ('landed', 'suspect', 'reverted'))))
                AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.lease = u.lease AND s.patch_sha256 = u.patch_sha256)
              RETURNING u.patch_sha256`,
         );
@@ -135,8 +142,32 @@ async function existingReply(ctx: Ctx, accountId: string, lease: string, patchSh
 }
 
 /**
+ * The checks of the late path, in the transaction of the submit. The caller holds the project lock. It locks the
+ * row of the unit, and refuses when the unit has a stop (`stopped`), when a lease of the unit with a higher `seq`
+ * exists or the unit is not `ready` (`superseded`), or when a `held` unit has an overlapping scope (`scope`:
+ * while the lease was expired, another unit can have taken the scope, and two holds never overlap, spec 8.1).
+ * A repeated call for a submission that exists is not refused: the caller returns the first submission.
+ */
+async function lockLateUnit(tx: pg.PoolClient, lease: LeaseRow, patchSha256: string): Promise<void> {
+    const unit = (await tx.query("SELECT project, status, stop, scope_write FROM units WHERE id = $1 FOR UPDATE", [lease.unit])).rows[0];
+    if (await findSubmission(tx, lease.id, patchSha256)) return;
+    if (unit.stop !== "none") throw new DomainError("stopped", `the unit has the stop ${unit.stop}`);
+    const newer = await tx.query("SELECT 1 FROM leases WHERE unit = $1 AND seq > $2 LIMIT 1", [lease.unit, lease.seq]);
+    if (newer.rowCount) throw new DomainError("superseded", "a newer lease of the unit exists");
+    if (unit.status !== "ready") throw new DomainError("superseded", `the unit is ${unit.status}`);
+    const held = await tx.query("SELECT scope_write FROM units WHERE project = $1 AND status = 'held' AND id <> $2", [
+        unit.project,
+        lease.unit,
+    ]);
+    if (held.rows.some((row) => scopesOverlap(unit.scope_write, row.scope_write))) {
+        throw new DomainError("scope", "another unit holds an overlapping scope");
+    }
+}
+
+/**
  * Hands in the patch of a lease. A repeated call with the same lease and patch returns the first
- * submission, also when the lease is now `submitted`. Another patch needs an active lease.
+ * submission, also when the lease is now `submitted`. Another patch needs an active lease, or an `expired`
+ * lease whose unit nobody took (the late path, spec 10 rule 6; `lockLateUnit` says when it refuses).
  */
 export async function submit(
     ctx: Ctx,
@@ -148,29 +179,40 @@ export async function submit(
     const again = await existingReply(ctx, lease.account, lease.id, input.patchSha256);
     if (again) return again;
 
+    let late = false;
     try {
         await useLease(ctx, token);
     } catch (error) {
+        if (!(error instanceof DomainError) || error.code !== "lease") throw error;
         // A call at the same instant may have submitted the lease after the check above.
-        if (error instanceof DomainError && error.code === "lease") {
-            const first = await existingReply(ctx, lease.account, lease.id, input.patchSha256);
-            if (first) return first;
-        }
-        throw error;
+        const first = await existingReply(ctx, lease.account, lease.id, input.patchSha256);
+        if (first) return first;
+        // An expired lease can still submit when no other agent took the unit (spec 10 rule 6). `useLease` may have
+        // expired the lease in this call, so read it again.
+        if ((await resolveLease(ctx, token))?.state !== "expired") throw error;
+        late = true;
     }
-    if ((await ctx.store.get(input.patchSha256)) === null) throw new DomainError("patch", "the patch is not in the store");
+    const patch = await ctx.store.get(input.patchSha256);
+    if (patch === null) throw new DomainError("patch", "the patch is not in the store");
     if (input.baseCommit !== lease.baseCommit) throw new DomainError("base", "the base commit is not the base of the lease");
+    // The late path checks that the patch applies on the base of the lease. No transaction is open here.
+    if (late && !(await ctx.repo.buildCommit(lease.baseCommit, [patch], "late submission")).ok) {
+        throw new DomainError("does_not_apply", "the patch does not apply on the base of the lease");
+    }
 
     try {
         return await withTx(ctx.db, async (tx) => {
             // The project lock comes first (the lock order). A stop holds it, so a stop and a submit never cross.
             await lockProject(tx, ctx.config.projectId);
+            if (late) await lockLateUnit(tx, lease, input.patchSha256);
             // The row lock makes two calls for one lease run one after the other.
             const locked = await tx.query("SELECT state FROM leases WHERE id = $1 FOR UPDATE", [lease.id]);
             const first = await findSubmission(tx, lease.id, input.patchSha256);
             if (first) return submitReply(tx, lease.account, first);
             if (locked.rows[0]?.state === "withdrawn") throw new DomainError("stopped", "the lease is withdrawn");
-            if (locked.rows[0]?.state !== "active") throw new DomainError("lease", `the lease is ${locked.rows[0]?.state}`);
+            if (locked.rows[0]?.state !== (late ? "expired" : "active")) {
+                throw new DomainError("lease", `the lease is ${locked.rows[0]?.state}`);
+            }
             const id = `S-${randomUUID()}`;
             const now = ctx.clock();
             const seq = await record(
@@ -187,10 +229,12 @@ export async function submit(
                         patchSha256: input.patchSha256,
                         baseCommit: input.baseCommit,
                         localCheck: input.localCheck,
+                        late,
                     },
                 },
                 now,
             );
+            // The projection changes only an `active` lease, so a late submission leaves its lease `expired`.
             await record(
                 tx,
                 ctx.config.projectId,
