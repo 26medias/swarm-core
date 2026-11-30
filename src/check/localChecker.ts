@@ -605,7 +605,7 @@ function safePathText(text: string): string {
 }
 
 /** What the hub knows of a watched file before the run: the hash and the identity (size, inode, change time). */
-interface FileSnapshot {
+export interface FileSnapshot {
     hash: string;
     size: bigint;
     ino: bigint;
@@ -614,9 +614,10 @@ interface FileSnapshot {
 
 /**
  * The hash and the identity of a regular file, or null when the path is not a regular file or the hub cannot
- * read it. The identity is read from the open file, before the hash.
+ * read it. The identity is read from the open file, before the hash. When `maxBytes` is given and the file has
+ * more bytes than this, it returns null (a changed file) and stops the read.
  */
-async function snapshotFile(file: string): Promise<FileSnapshot | null> {
+export async function snapshotFile(file: string, maxBytes?: bigint): Promise<FileSnapshot | null> {
     let handle;
     try {
         // The open does not follow a link and does not block on a FIFO.
@@ -627,11 +628,15 @@ async function snapshotFile(file: string): Promise<FileSnapshot | null> {
     try {
         const info = await handle.stat({ bigint: true });
         if (!info.isFile()) return null;
+        if (maxBytes !== undefined && info.size > maxBytes) return null;
         const hash = createHash("sha256");
         const buffer = Buffer.alloc(65536);
+        let total = 0n;
         for (;;) {
             const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
             if (bytesRead === 0) break;
+            total += BigInt(bytesRead);
+            if (maxBytes !== undefined && total > maxBytes) return null;
             hash.update(buffer.subarray(0, bytesRead));
         }
         return { hash: hash.digest("hex"), size: info.size, ino: info.ino, ctimeNs: info.ctimeNs };
@@ -647,7 +652,11 @@ async function snapshotFile(file: string): Promise<FileSnapshot | null> {
  * changed with NO read: a sparse file of a huge size has no blocks, so a hash of it would take hours. The hash is
  * read only when the identity is the same. The user code cannot set the change time.
  */
-async function watchedFileUnchanged(file: string, before: FileSnapshot): Promise<boolean> {
+export async function watchedFileUnchanged(
+    file: string,
+    before: FileSnapshot,
+    snapshot: typeof snapshotFile = snapshotFile,
+): Promise<boolean> {
     let info;
     try {
         info = await lstat(file, { bigint: true });
@@ -655,7 +664,9 @@ async function watchedFileUnchanged(file: string, before: FileSnapshot): Promise
         return false;
     }
     if (!info.isFile() || info.size !== before.size || info.ino !== before.ino || info.ctimeNs !== before.ctimeNs) return false;
-    return (await snapshotFile(file))?.hash === before.hash;
+    // A file that grew after the lstat has more than `before.size` bytes: the read stops and the file counts as changed.
+    const now = await snapshot(file, before.size);
+    return now !== null && now.hash === before.hash && now.size === before.size && now.ino === before.ino && now.ctimeNs === before.ctimeNs;
 }
 
 /**

@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SubmissionCheckRequest } from "../src/check/checker";
+import { snapshotFile, watchedFileUnchanged } from "../src/check/localChecker";
 import { cleanLog } from "../src/check/verdict";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
 import { testCtx, type TestCtx } from "./helpers/ctx";
@@ -354,4 +355,35 @@ describe("positive evidence", () => {
             .toMatchObject({ class: "ACCEPTED" });
         expect(await t.ctx.checker.checkCommit({ commit: t.f.head, check: check(["swarm-no-such-program-x"]) })).toMatchObject({ class: "FAULT" });
     });
+});
+
+it("stops the read of a file at the size limit, and a sparse file of 20 GB takes less than 1 s", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "snap-"));
+    try {
+        const file = join(dir, "big");
+        await writeFile(file, "");
+        await truncate(file, 20e9);
+        const started = Date.now();
+        expect(await snapshotFile(file, 10n)).toBeNull();
+        expect(Date.now() - started).toBeLessThan(1000);
+        await writeFile(file, "abc");
+        expect(await snapshotFile(file, 10n)).toMatchObject({ size: 3n });                // twin
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 5000);
+
+it("compares a watched file with a read limit of its size before the run", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "snap-"));
+    try {
+        const file = join(dir, "judge.mjs");
+        await writeFile(file, "export const x = 1;\n");
+        const before = (await snapshotFile(file))!;
+        const limits: (bigint | undefined)[] = [];
+        const spy: typeof snapshotFile = (f, max) => { limits.push(max); return snapshotFile(f, max); };
+        expect(await watchedFileUnchanged(file, before, spy)).toBe(true);
+        expect(limits).toEqual([before.size]);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
 });

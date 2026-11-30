@@ -215,7 +215,7 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
  * The key of the advisory lock of the lander. Advisory locks are for the whole database. The schema is in the
  * key, so two hubs (or two test files) in two schemas of one database do not block each other.
  */
-const LANDER_LOCK = "hashtext('swarm.lander:' || current_schema() || ':' || $1)";
+export const LANDER_LOCK = "hashtext('swarm.lander:' || current_schema() || ':' || $1)";
 
 /**
  * Lands the oldest accepted submissions, up to `BATCH_MAX`, in one batch: one commit for each submission, one gate

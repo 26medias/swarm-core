@@ -4,7 +4,7 @@ import { withTx } from "./db";
 import { DomainError } from "./errors";
 import { applyRevertEffects } from "./changes";
 import { record } from "./ledger";
-import { stopLander } from "./lander";
+import { LANDER_LOCK, stopLander } from "./lander";
 import { LIVE_SUBMISSION_STATES } from "./states";
 
 export type BlockReason = "needs_decision" | "missing_dependency" | "obsolete" | "check_unstable" | "dependency_reverted";
@@ -183,6 +183,9 @@ export async function resumePart(ctx: Ctx, accountId: string, part: Part): Promi
         }
         if (!(await partState(tx, project, part)).stopped) return;
         if (part === "lander") {
+            // The lock order holds: the project lock first. The lander lock is only tried, never waited for.
+            const free = await tx.query(`SELECT pg_try_advisory_xact_lock(${LANDER_LOCK}) AS ok`, [project]);
+            if (!free.rows[0].ok) throw new DomainError("busy", "a lander pass runs now; call owner_resume again");
             const from: string | null = (await tx.query("SELECT stopped_from FROM lander_state WHERE project = $1", [project])).rows[0].stopped_from;
             let known = await ctx.repo.headOfMain();
             if (from !== null) {

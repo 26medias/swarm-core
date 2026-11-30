@@ -4,11 +4,13 @@ import { beat, join, next } from "../src/desk";
 import { createApp } from "../src/http/app";
 import { processNextSubmission } from "../src/intake";
 import { rebuildProjections } from "../src/ledger";
-import { lockProject, resumeUnit, stopUnit, stopUnitTx } from "../src/stops";
+import { LANDER_LOCK, landerState, landNext } from "../src/lander";
+import { lockProject, resumePart, resumeUnit, stopUnit, stopUnitTx } from "../src/stops";
 import { status, storePatchForLease } from "../src/submit";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
+import { pushForeignCommit } from "./helpers/repo";
 import { beforeRun } from "./helpers/faults";
 import {
     joinInput,
@@ -119,4 +121,26 @@ it("rebuilds the stops from the ledger", async () => {
     await rebuildProjections(ctx.db);
     expect(await projectionRows(t)).toEqual(before);
     expect(await unitRow(t, "U-calc-0001")).toMatchObject({ stop: "blocked", stop_reason: "missing_dependency", status: "ready" });
+});
+
+it("refuses to resume the lander while a pass holds the lander lock; twin: it resumes after the pass", async () => {
+    const u = await testCtx();
+    try {
+        await landerState(u.ctx);                                                   // the lander knows the head
+        await pushForeignCommit(u.f);
+        expect(await landNext(u.ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+        const pass = await u.ctx.db.connect();
+        try {
+            await pass.query(`SELECT pg_advisory_lock(${LANDER_LOCK})`, [u.ctx.config.projectId]);
+            await expect(resumePart(u.ctx, u.owner.id, "lander")).rejects.toMatchObject({ code: "busy" });
+            expect((await landerState(u.ctx)).stopped).toBe(true);
+            await pass.query(`SELECT pg_advisory_unlock(${LANDER_LOCK})`, [u.ctx.config.projectId]);
+        } finally {
+            pass.release();
+        }
+        await resumePart(u.ctx, u.owner.id, "lander");                                       // twin
+        expect((await landerState(u.ctx)).stopped).toBe(false);
+    } finally {
+        await u.drop();
+    }
 });

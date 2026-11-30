@@ -10,6 +10,9 @@ import { parseManifest, type CheckDefinition, type Manifest } from "./manifest";
 import { normalizePrefix, scopesOverlap } from "./scope";
 import { lockProject } from "./stops";
 
+/** The actor of the hub CLI. The CLI runs on the hub machine with the database URL, so it acts as the owner. */
+export const OWNER_CLI_ACTOR = "owner-cli";
+
 const PG_UNIQUE_VIOLATION = "23505";
 export const UNIT_ID = /^U-[a-z0-9]+-\d{4}$/;
 const BUNDLE_FILE = /^[A-Za-z0-9._-]{1,100}$/;
@@ -225,6 +228,18 @@ async function makeBundlePatch(
 }
 
 /**
+ * Throws DomainError("role") unless the actor is the hub CLI, or an account with the role `planner` or `owner`.
+ * The tool list guards the MCP tools too, but the domain function does not trust its caller.
+ */
+async function requirePlanner(ctx: Ctx, actor: string): Promise<void> {
+    if (actor === OWNER_CLI_ACTOR) return;
+    const found = await ctx.db.query("SELECT role FROM accounts WHERE id = $1", [actor]);
+    if (!found.rowCount || !["planner", "owner"].includes(found.rows[0].role)) {
+        throw new DomainError("role", "the role of the account cannot post or update units");
+    }
+}
+
+/**
  * Posts a unit. The bundle (the acceptance tests of the unit) becomes one patch in the patch store.
  * The bundle does not go to `main`: a later lease merges it with the patch of the agent.
  * Before it records the unit, the hub runs the check of the unit on the head of main with the bundle
@@ -236,6 +251,7 @@ export async function postUnit(
     spec: UnitSpec,
     bundleFiles: { name: string; content: Buffer }[],
 ): Promise<{ unit: string; bundleSha256: string | null; expectedTests: string[] }> {
+    await requirePlanner(ctx, actor);
     const head = await ctx.repo.headOfMain();
     const manifest = await loadManifestAt(ctx, head);
     const scope = validate(spec, manifest);
@@ -343,6 +359,7 @@ export async function updateUnit(
     changes: Partial<Omit<UnitSpec, "id" | "kind">>,
     bundleFiles?: { name: string; content: Buffer }[],
 ): Promise<{ bundleSha256: string | null; expectedTests: string[] }> {
+    await requirePlanner(ctx, actor);
     if (Object.hasOwn(changes, "id") || Object.hasOwn(changes, "kind")) {
         throw new DomainError("id", "the id and the kind of a unit do not change");
     }
