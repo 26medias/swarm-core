@@ -7,6 +7,8 @@ import net from "node:net";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { LocalProcessChecker } from "../src/check/localChecker";
+import { authenticate } from "../src/accounts";
+import { runCli } from "../src/cli";
 import { buildCtx, hubIdOf } from "../src/config";
 import { git } from "../src/git/localRepo";
 import { hubEnv, killAll, startCli, stopCli } from "./helpers/cli";
@@ -156,3 +158,9 @@ it("buildCtx gives the checker the sandbox of SWARM_CHECK_SANDBOX (I6, W28)", as
         }
     }
 }, 60000);
+
+it("account:create prints the token as the last line, and the token works (W26)", async () => {
+    const output = await runCli(["account:create", "--handle", "dan"], t.ctx);
+    const token = output.split("\n").pop()!;
+    expect((await authenticate(t.ctx, token))?.handle).toBe("dan");
+});

@@ -1,6 +1,9 @@
 // The checker in `docker` mode. Each probe runs two times: in `none` mode it must see the leak (this proves
 // that the probe can fail), and in `docker` mode it must not see it.
 import { execFile, spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -172,6 +175,17 @@ it("accepts a correct patch of the fixture in docker mode, with the two expected
     ]);
 }, 60000);
 
+it("does not pull an image that is not on the machine (W35)", async () => {
+    // A registry on a closed local port: a pull cannot leave the machine, and it fails.
+    const v = await checker("docker").checkCommit({
+        commit: t.f.head,
+        check: { id: "x", image: "127.0.0.1:9/swarm-no-such-image:0", command: ["true"], timeoutS: 20 },
+    });
+    expect(v.class).toBe("FAULT");
+    expect(v.logTail).toContain("No such image");
+    expect(v.logTail).not.toContain("Unable to find image");
+}, 60000);
+
 it("reports a fault in docker mode when the image is not on the machine", async () => {
     const v = await checker("docker").checkCommit({
         commit: t.f.head,
@@ -199,6 +213,20 @@ describe("the disk watchdog of a check (I4)", () => {
         const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(endless("/verdict", 256 * 1024), 20) }));
         expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
         expect(left).toEqual([]);
+    }, 60000);
+
+    it("does not follow a symbolic link from /work to a large host file", async () => {
+        const host = await mkdtemp(path.join(tmpdir(), "i4-host-"));
+        try {
+            await writeFile(path.join(host, "large"), Buffer.alloc(16 * MB, 0x61));      // twice the limit of /work
+            const verdict = `{"schema":"swarm-verdict/1","nonce":"'"$SWARM_NONCE"'","tests":[{"id":"t","outcome":"passed"}]}`;
+            const script = `ln -s ${host}/large /work/large-link; ln -s ${host} /work/dir-link; sleep 1; echo '${verdict}' > /verdict/verdict.json`;
+            const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(script, 30) }));
+            expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
+            expect(left).toEqual([]);
+        } finally {
+            await rm(host, { recursive: true, force: true });
+        }
     }, 60000);
 
     it("does not kill a check that writes less than the limits", async () => {
@@ -256,3 +284,22 @@ describe("the labels of a check container (I5)", () => {
         await expect(checker.checkCommit({ commit: t.f.head, check: sh("true", 20) })).rejects.toBeInstanceOf(CheckerStopped);
     }, 120000);
 });
+
+it("runs the check with a read-only root, no capability, no-new-privileges, a process limit, and a memory limit (I6)", async () => {
+    const script = [
+        // The user of the check is not root, so the test writes to /var/tmp (mode 1777 in the image), not to /.
+        "touch /var/tmp/x 2>/dev/null && echo root=writable || echo root=read-only",
+        "awk '$2 == \"/\" { split($4, o, \",\"); print \"root.mount=\" o[1] }' /proc/self/mounts",
+        "grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status | tr -s '\\t ' '='",
+        "echo pids.max=$(cat /sys/fs/cgroup/pids.max)",
+        "echo memory.max=$(cat /sys/fs/cgroup/memory.max)",
+    ].join("; ");
+    const v = await checker("docker").checkCommit({ commit: t.f.head, check: { id: "x", image: IMAGE, command: ["sh", "-c", script], timeoutS: 30 } });
+    const lines = v.logTail.split("\n");
+    expect(lines).toContain("root=read-only");
+    expect(lines).toContain("root.mount=ro");
+    for (const set of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) expect(lines).toContain(`${set}:=0000000000000000`);
+    expect(lines).toContain("NoNewPrivs:=1");
+    expect(lines).toContain("pids.max=256");
+    expect(lines).toContain(`memory.max=${1024 * 1024 * 1024}`);
+}, 60000);

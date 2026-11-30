@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
 import http from "node:http";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { DomainError } from "../src/errors";
 import { createApp } from "../src/http/app";
 import { toToolError } from "../src/mcp/handler";
 import { workTreeSteps } from "../src/mcp/steps";
+import { PatchStore } from "../src/patchStore";
+import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
 import { joinInput, takeUnit } from "./helpers/scenario";
@@ -184,4 +188,55 @@ it("refuses a unit id that is not safe in a shell line", () => {
     for (const unitId of ["", "work", "U-calc-1", "U-calc-0001; rm -rf ~", "U-calc-0001 ", "../U-calc-0001", "U-CALC-0001", "U-calc-0001\n"]) {
         expect(() => workTreeSteps({ ...stepsInput, unitId }), JSON.stringify(unitId)).toThrow("unit id");
     }
+});
+
+it("answers 500 internal with no detail to an internal error of an HTTP route (W02)", async () => {
+    const n = await takeUnit(t, t.ann);
+    // The patch store is under a regular file, so the write of the patch fails with a plain Error.
+    const file = join(t.ctx.config.dataDir, "not-a-dir");
+    await writeFile(file, "x");
+    const broken = await startTestServer({ ...t.ctx, store: new PatchStore(join(file, "patches"), t.ctx.config.maxPatchBytes) });
+    const saved = console.error;
+    console.error = () => {};                    // the route writes the error to standard error
+    try {
+        const r = await fetch(`${broken.url}/v1/leases/${n.lease.id}/patch`, { method: "PUT", body: "diff", headers: { authorization: `Bearer ${n.lease.token}` } });
+        expect([r.status, await r.text()]).toEqual([500, "internal"]);
+    } finally {
+        console.error = saved;
+        await broken.close();
+    }
+});
+
+it("answers 404 to a bundle request for a unit with no bundle (W05)", async () => {
+    await postUnit(t.ctx, t.owner.id, { ...t.unit3, id: "U-calc-0007", scopeWrite: ["docs/"] }, []);
+    await takeUnit(t, t.ann);                    // unit 1
+    await takeUnit(t, t.bob);                    // unit 2; unit 3 overlaps both, so cat gets unit 7
+    const n = await takeUnit(t, t.cat);
+    expect(n.unit.id).toBe("U-calc-0007");
+    expect(n.workTree.bundleUrl).toBeNull();
+    const r = await fetch(`${server.url}/v1/leases/${n.lease.id}/bundle`, { headers: { authorization: `Bearer ${n.lease.token}` } });
+    expect([r.status, await r.text()]).toEqual([404, "no bundle"]);
+});
+
+it("refuses swarm_context with a lease that is not active (W08)", async () => {
+    const client = await connect(server.url, t.ann.token);
+    const n = await takeUnit(t, t.ann);
+    expect(await call(client, "swarm_release", { lease: n.lease.token, reason: "too_hard" })).toEqual({ state: "released" });
+    const r = await callRaw(client, "swarm_context", { lease: n.lease.token, path: "src/ops/add.mjs" });
+    expect(r.isError).toBe(true);
+    expect(JSON.parse(r.content[0]!.text)).toEqual({ error: "lease" });
+});
+
+it("refuses swarm_status with the session of another account, also when the session id is public (W10)", async () => {
+    const ann = await connect(server.url, t.ann.token);
+    const bob = await connect(server.url, t.bob.token);
+    const j = await call(ann, "swarm_join", { capabilities: joinInput.capabilities, client_name: "test-cli", model_name: "test-model" });
+    const n = await call(ann, "swarm_next", { session: j.session });
+    const up = await fetch(n.workTree.uploadUrl, { method: "PUT", body: new Uint8Array(await t.f.makePatch(writeMul)), headers: { authorization: `Bearer ${n.lease.token}` } });
+    const { patch_sha256 } = await up.json() as { patch_sha256: string };
+    await call(ann, "swarm_submit", { lease: n.lease.token, patch_sha256, base_commit: n.workTree.baseCommit, local_check: "passed" });
+    // The board shows the session id. Bob must still not see the submissions of ann with it.
+    const r = await callRaw(bob, "swarm_status", { session: j.session });
+    expect(r.isError).toBe(true);
+    expect(JSON.parse(r.content[0]!.text)).toEqual({ error: "session" });
 });
