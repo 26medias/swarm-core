@@ -8,8 +8,8 @@ import { removeEndedUploads, submit } from "../src/submit";
 import { postUnit } from "../src/units";
 import { workerTick } from "../src/worker";
 import { testCtx, type TestCtx } from "./helpers/ctx";
-import { writeMul } from "./helpers/edits";
-import { takeUnit } from "./helpers/scenario";
+import { writeMul, writeMulAsAdd } from "./helpers/edits";
+import { landUnit1, submissionState, submitPatch, takeUnit } from "./helpers/scenario";
 import { startTestServer } from "./helpers/wire";
 
 let t: TestCtx;
@@ -128,6 +128,22 @@ it("keeps the blob of a live submission and the bundle of a unit (R8)", async ()
     expect(await inStore(sha), "the blob of a submission is never removed").toBe(true);
     expect(await processNextSubmission(ctx)).toEqual({ kind: "idle" });
     expect((await ctx.db.query("SELECT state FROM submissions")).rows[0].state).toBe("landed");
+});
+
+it("does not count the blobs of landed and rejected submissions against the store limit, and keeps them on disk (D4)", async () => {
+    const { ctx, ann, bob, cat } = t;
+    const landed = await landUnit1(t, ann);
+    const wrong = await submitPatch(t, bob, await t.f.makePatch(writeMulAsAdd));
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: wrong.submission, verdict: "REJECTED" });
+    expect([await submissionState(t, landed), await submissionState(t, wrong.submission)]).toEqual(["landed", "rejected"]);
+    await removeEndedUploads(ctx);
+    const blobs = (await ctx.db.query("SELECT patch_sha256, bytes FROM uploads")).rows;
+    expect(blobs).toHaveLength(2);
+    for (const row of blobs) expect(await inStore(row.patch_sha256), "the patch of a finished submission stays").toBe(true);
+    // The store is full with the two finished patches. A new upload of a new lease must work.
+    ctx.config.maxStoreBytes = blobs.reduce((sum, row) => sum + Number(row.bytes), 0);
+    const next = await takeUnit(t, cat);
+    expect((await upload(next.lease, "a new patch after the store is full")).status).toBe(200);
 });
 
 it("keeps a blob that the submission of another lease references, when the lease that uploaded it ends (R8)", async () => {

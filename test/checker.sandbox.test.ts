@@ -1,13 +1,14 @@
 // The checker in `docker` mode. Each probe runs two times: in `none` mode it must see the leak (this proves
 // that the probe can fail), and in `docker` mode it must not see it.
 import { execFile, spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { CheckerStopped, LocalProcessChecker, removeHubChecks } from "../src/check/localChecker";
+import { CheckerStopped, LocalProcessChecker, parseDu, removeHubChecks } from "../src/check/localChecker";
 import type { VerdictRecord } from "../src/check/verdict";
 import type { CheckDefinition } from "../src/manifest";
 import { testCtx, type TestCtx } from "./helpers/ctx";
@@ -236,6 +237,144 @@ describe("the disk watchdog of a check (I4)", () => {
         expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
         expect(left).toEqual([]);
     }, 60000);
+
+    // The check swaps /work/d between a directory with mode 0500 and a symbolic link to a host directory, for
+    // the full time of the run. The watchdog measures with no pause (interval 1 ms). The swaps start when the
+    // container starts, so a slow start does not shorten the window.
+    const swapper = (target: string, seconds: number) => `
+const fs = require("fs");
+fs.mkdirSync("/work/A"); fs.symlinkSync(${JSON.stringify(target)}, "/work/L");
+const end = Date.now() + ${seconds * 1000};
+let n = 0;
+while (Date.now() < end) {
+    try { fs.chmodSync("/work/A", 0o500); fs.renameSync("/work/A", "/work/d"); fs.renameSync("/work/d", "/work/A");
+          fs.renameSync("/work/L", "/work/d"); fs.renameSync("/work/d", "/work/L"); n++; } catch (e) {}
+}
+console.log("swaps " + n);
+${verdictWriter}`;
+
+    it("does not change the mode of a host directory through a swapped symbolic link (D1)", async () => {
+        const host = await mkdtemp(path.join(tmpdir(), "d1-host-"));
+        const victim = path.join(host, "victim");
+        const inner = path.join(victim, "inner");
+        await mkdir(inner, { recursive: true });
+        await chmod(inner, 0o500);
+        await chmod(victim, 0o500);
+        const modes = async () => [(await stat(victim)).mode & 0o777, (await stat(inner)).mode & 0o777].map((m) => m.toString(8));
+        try {
+            const v = await new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { intervalMs: 1 } })
+                .checkCommit({ commit: t.f.head, check: nodeCheck(swapper(victim, 20), 120) });
+            expect(await modes()).toEqual(["500", "500"]);
+            expect(v.class).toBe("ACCEPTED");
+            expect(Number(/swaps (\d+)/.exec(v.logTail)?.[1] ?? 0), "the check swapped the entry").toBeGreaterThan(0);
+        } finally {
+            await chmod(victim, 0o755).catch(() => {});
+            await chmod(inner, 0o755).catch(() => {});
+            await rm(host, { recursive: true, force: true });
+        }
+    }, 180000);
+
+    it("does not give disk_limit to a check that puts a file in place of a directory (D2)", async () => {
+        const script = `
+const fs = require("fs");
+const end = Date.now() + 15000;
+let n = 0;
+while (Date.now() < end) {
+    try { fs.mkdirSync("/work/x"); fs.rmdirSync("/work/x"); fs.writeFileSync("/work/x", "1"); fs.unlinkSync("/work/x"); n++; } catch (e) {}
+}
+console.log("flips " + n);
+${verdictWriter}`;
+        const v = await new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { intervalMs: 1 } })
+            .checkCommit({ commit: t.f.head, check: nodeCheck(script, 120) });
+        expect(v).toMatchObject({ class: "ACCEPTED", failures: [] });
+        expect(Number(/flips (\d+)/.exec(v.logTail)?.[1] ?? 0), "the check flipped the entry").toBeGreaterThan(0);
+    }, 180000);
+
+    it("does not kill a check with an unreadable directory, does not change its mode, and removes it after the run", async () => {
+        const verdict = `{"schema":"swarm-verdict/1","nonce":"'"$SWARM_NONCE"'","tests":[{"id":"t","outcome":"passed"}]}`;
+        const script = `mkdir /work/locked && echo x > /work/locked/f && chmod 000 /work/locked; sleep 1; echo "mode=$(stat -c %a /work/locked)"; echo '${verdict}' > /verdict/verdict.json`;
+        const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(script, 30) }));
+        expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
+        expect(result.logTail.split("\n"), "the hub does not change a mode while the container runs").toContain("mode=0");
+        expect(left).toEqual([]);
+    }, 60000);
+
+    it("does not kill a check when each measure fails (unknown is not over the limit)", async () => {
+        const verdict = `{"schema":"swarm-verdict/1","nonce":"'"$SWARM_NONCE"'","tests":[{"id":"t","outcome":"passed"}]}`;
+        const script = `sleep 2; echo '${verdict}' > /verdict/verdict.json`;
+        // A time limit of 1 ms: du is stopped before it prints, so the measures are unknown. A measure that
+        // completes in time is far below the default limits, so it cannot kill the check either.
+        const checker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { intervalMs: 10, measureTimeoutMs: 1 } });
+        const result = await checker.checkCommit({ commit: t.f.head, check: sh(script, 30) });
+        expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
+    }, 60000);
+
+    it("kills the container and gives FAULT disk_low when the free space is below the floor", async () => {
+        const asked: string[] = [];
+        const checker = new LocalProcessChecker(t.f.repo, {
+            sandbox: "docker",
+            disk: { intervalMs: 100, floorBytes: 1024 * MB, freeBytes: async (dir) => { asked.push(dir); return 1024 * MB - 1; } },
+        });
+        const { result, left } = await withPrivateTmp(() => checker.checkCommit({ commit: t.f.head, check: sh("sleep 600", 60) }));
+        expect(result).toMatchObject({ class: "FAULT", failures: [{ name: "disk_low" }] });
+        expect(asked.length).toBeGreaterThan(0);
+        expect(left).toEqual([]);
+    }, 120000);
+
+    it("does not kill the container when the free space is above the floor", async () => {
+        const asked: string[] = [];
+        const verdict = `{"schema":"swarm-verdict/1","nonce":"'"$SWARM_NONCE"'","tests":[{"id":"t","outcome":"passed"}]}`;
+        const checker = new LocalProcessChecker(t.f.repo, {
+            sandbox: "docker",
+            disk: { intervalMs: 100, floorBytes: 1024 * MB, freeBytes: async (dir) => { asked.push(dir); return 1024 * MB; } },
+        });
+        const result = await checker.checkCommit({ commit: t.f.head, check: sh(`sleep 1; echo '${verdict}' > /verdict/verdict.json`, 30) });
+        expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
+        expect(asked.length, "the watchdog read the free space").toBeGreaterThan(0);
+    }, 60000);
+
+    it("gives disk_limit, not disk_low, when the limit and the floor hit in the same measure", async () => {
+        // The free space goes below the floor only when the large file is in /work. The watchdog reads the free
+        // space before it measures, so the measure after a low reading always sees the large file too.
+        const checker = new LocalProcessChecker(t.f.repo, {
+            sandbox: "docker",
+            disk: {
+                workGrowthBytes: 8 * MB, intervalMs: 100, floorBytes: 1024 * MB,
+                freeBytes: async (dir) => (existsSync(path.join(dir, "work", "big")) ? 0 : 1024 * 1024 * MB),
+            },
+        });
+        const script = `head -c ${16 * MB} /dev/zero > /work/big.tmp && mv /work/big.tmp /work/big; sleep 600`;
+        const result = await checker.checkCommit({ commit: t.f.head, check: sh(script, 60) });
+        expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
+    }, 120000);
+
+    it("fails at construction in docker mode when du is not installed", () => {
+        const saved = process.env.PATH;
+        process.env.PATH = "/swarm-no-such-dir";
+        try {
+            expect(() => new LocalProcessChecker(t.f.repo, { sandbox: "docker" })).toThrow(/du --version/);
+            expect(() => new LocalProcessChecker(t.f.repo, { sandbox: "none" })).not.toThrow();
+        } finally {
+            process.env.PATH = saved;
+        }
+    });
+});
+
+describe("the parse of the du output", () => {
+    it("reads the first field of a normal line", () => {
+        expect(parseDu("123456\t/tmp/swarm-check-x/work\n", "ok")).toBe(123456);
+    });
+    it("uses the number of a non-zero exit as a lower bound", () => {
+        expect(parseDu("4096\t/tmp/swarm-check-x/work\n", "failed")).toBe(4096);
+    });
+    it("gives unknown when there is no number", () => {
+        expect(parseDu("", "failed")).toBeUndefined();
+        expect(parseDu("", "ok")).toBeUndefined();
+        expect(parseDu("du: cannot read directory\n", "failed")).toBeUndefined();
+    });
+    it("gives unknown at a time limit, also with a number", () => {
+        expect(parseDu("4096\t/tmp/swarm-check-x/work\n", "killed")).toBeUndefined();
+    });
 });
 
 describe("the labels of a check container (I5)", () => {
@@ -275,13 +414,18 @@ describe("the labels of a check container (I5)", () => {
     it("kills its running containers at stop, and the check gives CheckerStopped (I5 c)", async () => {
         const hub = newHub();
         const checker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", hubId: hub });
-        const running = checker.checkCommit({ commit: t.f.head, check: sh("sleep 600", 600) });
-        const outcome = running.then(() => "returned", (error) => (error instanceof CheckerStopped ? "stopped" : String(error)));
-        expect(await waitForContainer(hub)).toHaveLength(1);
-        await checker.stop();
-        expect(await outcome).toBe("stopped");
-        expect(idsWith(hub)).toEqual([]);
-        await expect(checker.checkCommit({ commit: t.f.head, check: sh("true", 20) })).rejects.toBeInstanceOf(CheckerStopped);
+        try {
+            const running = checker.checkCommit({ commit: t.f.head, check: sh("sleep 600", 600) });
+            const outcome = running.then(() => "returned", (error) => (error instanceof CheckerStopped ? "stopped" : String(error)));
+            expect(await waitForContainer(hub)).toHaveLength(1);
+            await checker.stop();
+            expect(await outcome).toBe("stopped");
+            expect(idsWith(hub)).toEqual([]);
+            await expect(checker.checkCommit({ commit: t.f.head, check: sh("true", 20) })).rejects.toBeInstanceOf(CheckerStopped);
+        } finally {
+            const left = idsWith(hub);
+            if (left.length > 0) spawnSync("docker", ["rm", "-f", ...left]);
+        }
     }, 120000);
 });
 
