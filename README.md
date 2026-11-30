@@ -94,6 +94,33 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
   `serve` with the same data directory stops with exit code 1 and changes nothing. When the process of the
   lock is gone (for example after a crash), the next `serve` takes the lock over. A clean stop removes it.
 
+## When the lander stops
+
+The lander stops in two cases. `foreign_commit`: it finds a commit on `main` that it did not make.
+`base_fails`: the head of `main` alone fails the regression check (or the check faults). While it is
+stopped, no submission lands. The checks of new submissions continue.
+
+To see the cause, open the board (`/board`). It shows the line `lander: stopped (<cause>)`, and its table of
+ledger events shows the event `project.lander_stopped`. The commit that stopped the lander is in the data of
+that event:
+
+```sql
+SELECT time, data FROM ledger WHERE type = 'project.lander_stopped' ORDER BY seq DESC LIMIT 1;
+```
+
+The hub does not resume by itself. First examine the head of the main branch
+(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary. Then run this statement in the database
+of the hub. Replace `<head of main>` with the commit that you examined
+(`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of `swarm/project.toml`:
+
+```sql
+UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>' WHERE project = '<project id>';
+```
+
+`lander_state` is an operational table: the statement writes no ledger event, and a rebuild does not touch it.
+The lander accepts each commit up to `known_head` as the base, and the next pass of the worker lands again.
+Use the commit that you examined, not a later one: the lander then checks each later commit as usual.
+
 ## Tests
 
 ```bash

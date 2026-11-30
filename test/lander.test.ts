@@ -1,5 +1,6 @@
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { processNextSubmission } from "../src/intake";
 import { landerState, landNext } from "../src/lander";
@@ -233,4 +234,25 @@ it("sends a patch back with the new head as its base when main moved", async () 
     expect(head).not.toBe(f.head);
     expect(await landNext({ ...ctx, repo: failsToApplyOnce(ctx.repo) })).toEqual({ kind: "requeued", submission: s2 });
     expect((await ctx.db.query("SELECT base_commit FROM submissions WHERE id = $1", [s2])).rows[0].base_commit).toBe(head);
+});
+
+it("resumes after the owner runs the statement of the README on lander_state (N2)", async () => {
+    const { ctx, f, ann } = t;
+    const readme = await readFile(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8");
+    const section = readme.slice(readme.indexOf("## When the lander stops"));
+    const statement = section.split("\n").find((line) => line.startsWith("UPDATE lander_state"));
+    expect(statement).toBe("UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>' WHERE project = '<project id>';");
+
+    await landerState(ctx);                               // the lander knows the head
+    await pushForeignCommit(f);                           // a commit that the lander did not make
+    const s = await acceptedSubmission(t, ann, writeMul);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+
+    // The owner examined the head of main and accepts it.
+    const head = await ctx.repo.headOfMain();
+    await ctx.db.query(statement!.replace("<head of main>", head).replace("<project id>", ctx.config.projectId));
+    expect(await landerState(ctx)).toEqual({ stopped: false, knownHead: head });
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
+    expect(await submissionState(t, s)).toBe("landed");
 });
