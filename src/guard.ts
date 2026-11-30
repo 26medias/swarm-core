@@ -19,11 +19,15 @@ const refuse = (code: GuardCode, path: string): GuardResult => ({ ok: false, rea
 
 /**
  * The characters that a reader cannot see or that change how text shows: the categories Cc and Cf, the line
- * and paragraph separators, and the invisible letters (Hangul fillers, the Mongolian vowel separator).
+ * and paragraph separators, the invisible letters (Hangul fillers, the Mongolian vowel separator), the variation
+ * selectors (U+FE00 to U+FE0F and U+E0100 to U+E01EF, category Mn: a payload can hide in them), the combining
+ * grapheme joiner U+034F, and the Khmer inherent vowels U+17B4 and U+17B5.
  * Each one is an escape: this file holds no literal invisible character.
  */
-const HIDDEN = /[\p{Cc}\p{Cf}\u{2028}\u{2029}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{180E}]/u;
-const HIDDEN_IN_TEXT = /(?![\t\n\r])[\p{Cc}\p{Cf}\u{2028}\u{2029}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{180E}]/u;
+const HIDDEN_SET = "\\p{Cc}\\p{Cf}\\u{2028}\\u{2029}\\u{115F}\\u{1160}\\u{3164}\\u{FFA0}\\u{180E}"
+    + "\\u{FE00}-\\u{FE0F}\\u{E0100}-\\u{E01EF}\\u{034F}\\u{17B4}\\u{17B5}";
+const HIDDEN = new RegExp(`[${HIDDEN_SET}]`, "u");
+const HIDDEN_IN_TEXT = new RegExp(`(?![\\t\\n\\r])[${HIDDEN_SET}]`, "u");
 
 /** True when the bytes are not UTF-8, or the text has a hidden character other than tab, LF, and CR. */
 export function hasControlChars(bytes: Buffer): boolean {
@@ -41,12 +45,13 @@ export function hasHiddenNameChars(path: string): boolean {
     return HIDDEN.test(path);
 }
 
-const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+/** A name in its folded form: NFKC, then lower case. The Kelvin sign and the long s fold to k and s. */
+const fold = (s: string): string => s.normalize("NFKC").toLowerCase();
 
-/** True when any segment of the path (a directory or the file) is a forbidden name, in any ASCII case. */
+/** True when any segment of the path (a directory or the file) is a forbidden name, after folding. */
 function hasForbiddenName(path: string, m: Manifest): boolean {
-    const names = new Set(m.forbiddenNames.map(asciiLower));
-    return path.split("/").some((segment) => names.has(asciiLower(segment)));
+    const names = new Set(m.forbiddenNames.map(fold));
+    return path.split("/").some((segment) => names.has(fold(segment)));
 }
 
 function isForbiddenPathRule(path: string, m: Manifest): boolean {

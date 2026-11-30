@@ -142,6 +142,7 @@ it.each([
 it.each([
     ["src/ops/deep/package.json", "forbidden_name"],
     ["src/ops/x/Package.json", "forbidden_name"],
+    ["src/ops/pac\u212Aage.json", "forbidden_name"],
     ["src/ops/makefile", "forbidden_name"],
     ["src/ops/GNUmakefile", "forbidden_name"],
     ["src/ops/build.rs", "forbidden_name"],
@@ -204,6 +205,8 @@ it.each([
     ["U+3164", "\u3164"], ["U+115F", "\u115F"], ["U+1160", "\u1160"], ["U+FFA0", "\uFFA0"], ["U+202E", "\u202E"],
     ["U+200B", "\u200B"], ["U+200D", "\u200D"], ["U+2066", "\u2066"], ["U+0000", "\0"], ["U+001B", "\x1b"],
     ["U+007F", "\x7f"], ["U+0085", "\u0085"], ["U+000B", "\x0b"], ["U+000C", "\x0c"],
+    ["U+FE00", "\u{FE00}"], ["U+FE0F", "\u{FE0F}"], ["U+E0100", "\u{E0100}"], ["U+E01EF", "\u{E01EF}"],
+    ["U+034F", "\u{034F}"], ["U+17B4", "\u{17B4}"], ["U+17B5", "\u{17B5}"],
 ])("hasControlChars refuses %s and hasHiddenNameChars refuses it in a name", (_n, ch) => {
     expect(hasControlChars(Buffer.from(`a${ch}b`))).toBe(true);
     expect(hasHiddenNameChars(`src/a${ch}b`)).toBe(true);
