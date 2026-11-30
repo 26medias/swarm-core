@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RepositoryBackend } from "../git/repository";
-import { classifyPath, MAX_FILE_BYTES, staticGuard } from "../guard";
+import { classifyPath, hasHiddenNameChars, MAX_FILE_BYTES, staticGuard } from "../guard";
 import { parseManifest, type CheckDefinition, type Manifest } from "../manifest";
 import type { CheckerBackend, CommitCheckRequest, SubmissionCheckRequest } from "./checker";
 import { cleanLog, parseVerdictFile, type Failure, type VerdictRecord } from "./verdict";
@@ -563,7 +563,7 @@ export class LocalProcessChecker implements CheckerBackend {
             // Positive evidence, in this order: the judge files, the tool chain, the expected tests.
             const evidence = async (failures: Failure[]) => done({ class: "REJECTED", reason: "test_failed", failures, tests: parsed.tests, logTail });
             const changed = await firstJudgeChange(work, manifest, watched);
-            if (changed !== undefined) return evidence([{ name: "judge_changed", actual: changed }]);
+            if (changed !== undefined) return evidence([{ name: "judge_changed", actual: safePathText(changed) }]);
             const moved = await toolChainChange(req.check.image, imageId, program);
             if (moved) return evidence([{ name: "toolchain_changed", actual: moved }]);
             const unmet = unmetExpectedTests(req.expectedTests ?? [], parsed.tests);
@@ -595,8 +595,28 @@ const isWatched = (relative: string, manifest: Manifest): boolean => {
     return pathClass === "judge" || pathClass === "forbidden";
 };
 
-/** The SHA-256 of a regular file, or null when the path is not a regular file or the hub cannot read it. */
-async function hashFile(file: string): Promise<string | null> {
+/**
+ * A path that project code made, as text for the ledger and for the reader of a verdict: each hidden or control
+ * character (also a line break) becomes "?", and the text has 200 characters at most.
+ */
+function safePathText(text: string): string {
+    const clean = [...text].map((ch) => (hasHiddenNameChars(ch) ? "?" : ch)).join("");
+    return clean.length > 200 ? `${clean.slice(0, 200)}...` : clean;
+}
+
+/** What the hub knows of a watched file before the run: the hash and the identity (size, inode, change time). */
+interface FileSnapshot {
+    hash: string;
+    size: bigint;
+    ino: bigint;
+    ctimeNs: bigint;
+}
+
+/**
+ * The hash and the identity of a regular file, or null when the path is not a regular file or the hub cannot
+ * read it. The identity is read from the open file, before the hash.
+ */
+async function snapshotFile(file: string): Promise<FileSnapshot | null> {
     let handle;
     try {
         // The open does not follow a link and does not block on a FIFO.
@@ -605,7 +625,8 @@ async function hashFile(file: string): Promise<string | null> {
         return null;
     }
     try {
-        if (!(await handle.stat()).isFile()) return null;
+        const info = await handle.stat({ bigint: true });
+        if (!info.isFile()) return null;
         const hash = createHash("sha256");
         const buffer = Buffer.alloc(65536);
         for (;;) {
@@ -613,7 +634,7 @@ async function hashFile(file: string): Promise<string | null> {
             if (bytesRead === 0) break;
             hash.update(buffer.subarray(0, bytesRead));
         }
-        return hash.digest("hex");
+        return { hash: hash.digest("hex"), size: info.size, ino: info.ino, ctimeNs: info.ctimeNs };
     } catch {
         return null;
     } finally {
@@ -622,20 +643,36 @@ async function hashFile(file: string): Promise<string | null> {
 }
 
 /**
- * The hash of each watched regular file of the tree, by path. The tree comes from `git archive`, so the hub can
+ * True when the file is still the file of the snapshot. A different type, size, inode, or change time counts as
+ * changed with NO read: a sparse file of a huge size has no blocks, so a hash of it would take hours. The hash is
+ * read only when the identity is the same. The user code cannot set the change time.
+ */
+async function watchedFileUnchanged(file: string, before: FileSnapshot): Promise<boolean> {
+    let info;
+    try {
+        info = await lstat(file, { bigint: true });
+    } catch {
+        return false;
+    }
+    if (!info.isFile() || info.size !== before.size || info.ino !== before.ino || info.ctimeNs !== before.ctimeNs) return false;
+    return (await snapshotFile(file))?.hash === before.hash;
+}
+
+/**
+ * The snapshot of each watched regular file of the tree, by path. The tree comes from `git archive`, so the hub can
  * read each directory. A watched file that the hub cannot read before the run is an error (a fault).
  */
-async function watchedFiles(work: string, manifest: Manifest): Promise<Map<string, string>> {
-    const found = new Map<string, string>();
+async function watchedFiles(work: string, manifest: Manifest): Promise<Map<string, FileSnapshot>> {
+    const found = new Map<string, FileSnapshot>();
     const walk = async (dir: string): Promise<void> => {
         for (const entry of await readdir(path.join(work, dir), { withFileTypes: true })) {
             const relative = dir === "" ? entry.name : `${dir}/${entry.name}`;
             if (entry.isDirectory()) {
                 await walk(relative);
             } else if (entry.isFile() && isWatched(relative, manifest)) {
-                const hash = await hashFile(path.join(work, relative));
-                if (hash === null) throw new Error(`the hub cannot read the judge file ${relative}`);
-                found.set(relative, hash);
+                const snapshot = await snapshotFile(path.join(work, relative));
+                if (snapshot === null) throw new Error(`the hub cannot read the judge file ${relative}`);
+                found.set(relative, snapshot);
             }
         }
     };
@@ -645,14 +682,15 @@ async function watchedFiles(work: string, manifest: Manifest): Promise<Map<strin
 
 /**
  * After the run: the first path, in path order, that differs from the list before the run. A file of the list
- * that has another hash, is not a regular file, is gone, or cannot be read counts as changed. The walk of the
+ * that has another size, inode, change time, or hash, is not a regular file, is gone, or cannot be read counts as
+ * changed (the identity is compared first, with no read of the content). The walk of the
  * judge and forbidden prefixes finds each new entry. A directory of those prefixes that the hub cannot read
  * counts as changed. The walk does not enter a directory outside those prefixes.
  */
-async function firstJudgeChange(work: string, manifest: Manifest, before: Map<string, string>): Promise<string | undefined> {
+async function firstJudgeChange(work: string, manifest: Manifest, before: Map<string, FileSnapshot>): Promise<string | undefined> {
     const changed = new Set<string>();
-    for (const [relative, hash] of before) {
-        if ((await hashFile(path.join(work, relative))) !== hash) changed.add(relative);
+    for (const [relative, snapshot] of before) {
+        if (!(await watchedFileUnchanged(path.join(work, relative), snapshot))) changed.add(relative);
     }
     const scan = async (relative: string): Promise<void> => {
         const full = path.join(work, relative);
