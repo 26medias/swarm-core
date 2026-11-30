@@ -3,7 +3,7 @@ import type pg from "pg";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
-import { hasHiddenNameChars, MAX_FILE_BYTES, staticGuard, type PathClass } from "./guard";
+import { guardReadsContent, hasHiddenNameChars, staticGuard, type PathClass } from "./guard";
 import { record } from "./ledger";
 import { SUSPECT_S } from "./limits";
 import type { Manifest } from "./manifest";
@@ -23,7 +23,7 @@ async function guardOwnerPatch(ctx: Ctx, manifest: Manifest, patch: Buffer, base
     const changes = await ctx.repo.diffPaths(baseCommit, built.commit);
     const contents = new Map<string, Buffer>();
     for (const c of changes) {
-        if ((c.status !== "A" && c.status !== "M") || c.mode !== "100644" || c.binary || c.size > MAX_FILE_BYTES) continue;
+        if (!guardReadsContent(c, manifest)) continue;
         const content = await ctx.repo.readFile(built.commit, c.path);
         if (content !== null) contents.set(c.path, content);
     }

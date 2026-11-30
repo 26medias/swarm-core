@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RepositoryBackend } from "../git/repository";
-import { classifyPath, hasHiddenNameChars, MAX_FILE_BYTES, staticGuard } from "../guard";
-import { parseManifest, type CheckDefinition, type Manifest } from "../manifest";
+import { classifyPath, guardReadsContent, hasHiddenNameChars, staticGuard } from "../guard";
+import { DEFAULT_CHECK_RESOURCES, parseManifest, type CheckDefinition, type CheckResources, type Manifest } from "../manifest";
 import type { CheckerBackend, CommitCheckRequest, SubmissionCheckRequest } from "./checker";
 import { cleanLog, parseVerdictFile, type Failure, type VerdictRecord } from "./verdict";
 
@@ -23,19 +23,20 @@ const DOCKER_START_FAILED = new Set([125, 126, 127]);
 /** The time limit of one `docker kill` or `docker rm` call. */
 const DOCKER_CALL_MS = 30000;
 
+const MEBIBYTE = 1024 * 1024;
+
 const execFileP = promisify(execFile);
 
 export type SandboxMode = "docker" | "none";
 
 /**
  * The disk limits of a check in `docker` mode. The hub measures the two host directories of the bind mounts
- * while the container runs. The limit is soft: between two measures a check can write more. The floor is a
+ * while the container runs. The growth limit of `/work` is not here: it is `disk_mb` of the check (see
+ * `effectiveResources`). The limit is soft: between two measures a check can write more. The floor is a
  * second guard: `du` cannot see a file that the check deleted and keeps open, or the contents of a directory
  * that the check made unreadable, but the free space of the disk shows them.
  */
 export interface DiskLimits {
-    /** The most that `/work` can grow above its size before the run, in bytes. */
-    workGrowthBytes: number;
     /** The most that `/verdict` can hold, in bytes. */
     verdictBytes: number;
     /** The time from the end of one measure to the start of the next, in milliseconds. */
@@ -49,13 +50,44 @@ export interface DiskLimits {
 }
 
 export const DEFAULT_DISK_LIMITS: DiskLimits = {
-    workGrowthBytes: 512 * 1024 * 1024,
     verdictBytes: 4 * 1024 * 1024,
     intervalMs: 250,
     measureTimeoutMs: 60000,
     floorBytes: 1024 * 1024 * 1024,
     freeBytes: statfsFreeBytes,
 };
+
+/** The ceilings that the hub puts on the resources of a check. A value of a manifest above its ceiling is cut. */
+export interface CheckCeilings { memoryMb: number; cpus: number; diskMb: number }
+
+export const DEFAULT_CHECK_CEILINGS: CheckCeilings = { memoryMb: 4096, cpus: 4, diskMb: 4096 };
+
+/**
+ * The resources of one run of a check: the values of the check (the defaults for a missing value), cut to the
+ * ceilings. `cut` has one text for each value that the ceiling cut, for example `memory_mb 16384 to 4096`.
+ * The number of processes has no ceiling.
+ */
+export function effectiveResources(check: CheckDefinition, ceilings: CheckCeilings): { resources: CheckResources; cut: string[] } {
+    const asked: CheckResources = {
+        memoryMb: check.memoryMb ?? DEFAULT_CHECK_RESOURCES.memoryMb,
+        cpus: check.cpus ?? DEFAULT_CHECK_RESOURCES.cpus,
+        pids: check.pids ?? DEFAULT_CHECK_RESOURCES.pids,
+        diskMb: check.diskMb ?? DEFAULT_CHECK_RESOURCES.diskMb,
+    };
+    const cut: string[] = [];
+    const limit = (name: string, value: number, ceiling: number): number => {
+        if (value <= ceiling) return value;
+        cut.push(`${name} ${value} to ${ceiling}`);
+        return ceiling;
+    };
+    const resources: CheckResources = {
+        memoryMb: limit("memory_mb", asked.memoryMb, ceilings.memoryMb),
+        cpus: limit("cpus", asked.cpus, ceilings.cpus),
+        pids: asked.pids,
+        diskMb: limit("disk_mb", asked.diskMb, ceilings.diskMb),
+    };
+    return { resources, cut };
+}
 
 /** The most standard output that the hub reads from one `du` process. More stops it, and the measure is unknown. */
 const DU_MAX_OUTPUT = 4 * 1024 * 1024;
@@ -97,6 +129,9 @@ export async function removeHubChecks(hubId: string): Promise<number> {
 interface DockerRunner {
     hubId: string;
     disk: DiskLimits;
+    ceilings: CheckCeilings;
+    /** Writes one line of the log of the hub. */
+    log: (line: string) => void;
     /** The names of the containers that run now. */
     running: Set<string>;
     stopping(): boolean;
@@ -283,6 +318,7 @@ async function measureOnce(
     work: string,
     out: string,
     workBefore: number | undefined,
+    workGrowthBytes: number,
     limits: DiskLimits,
     signal: AbortSignal,
 ): Promise<DiskHit> {
@@ -296,7 +332,7 @@ async function measureOnce(
         measureDir(work, limits.measureTimeoutMs, signal),
         measureDir(out, limits.measureTimeoutMs, signal),
     ]);
-    if (workBefore !== undefined && workNow !== undefined && workNow - workBefore > limits.workGrowthBytes) return "disk_limit";
+    if (workBefore !== undefined && workNow !== undefined && workNow - workBefore > workGrowthBytes) return "disk_limit";
     if (outNow !== undefined && outNow > limits.verdictBytes) return "disk_limit";
     if (free !== undefined && free < limits.floorBytes) return "disk_low";
     return null;
@@ -313,6 +349,7 @@ function watchDisk(
     work: string,
     out: string,
     workBefore: number | undefined,
+    workGrowthBytes: number,
     limits: DiskLimits,
     kill: () => Promise<void>,
 ): { stop(): Promise<DiskHit> } {
@@ -322,7 +359,7 @@ function watchDisk(
     let timer: NodeJS.Timeout | undefined;
     const loop = (async () => {
         while (!abort.signal.aborted) {
-            if (hit === null) hit = await measureOnce(work, out, workBefore, limits, abort.signal);
+            if (hit === null) hit = await measureOnce(work, out, workBefore, workGrowthBytes, limits, abort.signal);
             if (hit !== null && !abort.signal.aborted) await kill();
             if (abort.signal.aborted) return;
             await new Promise<void>((resolve) => {
@@ -358,13 +395,15 @@ async function runInDocker(
     if (runner.stopping()) throw new CheckerStopped();
     const name = `swarm-check-${randomBytes(8).toString("hex")}`;
     const limits = runner.disk;
+    const { resources, cut } = effectiveResources(check, runner.ceilings);
+    if (cut.length > 0) runner.log(`check ${JSON.stringify(check.id)}: ${cut.join(", ")} (cut to the ceilings of the hub)`);
     const uid = process.getuid?.() ?? 0;
     const gid = process.getgid?.() ?? 0;
     const args = [
         "run", "--rm", "--pull", "never", "--name", name,
         "--label", CHECK_LABEL, "--label", hubLabel(runner.hubId),
         "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", "256", "--memory", "1g", "--cpus", "2",
+        "--pids-limit", String(resources.pids), "--memory", `${resources.memoryMb}m`, "--cpus", String(resources.cpus),
         "--read-only", "--tmpfs", "/tmp:rw,size=256m", "--user", `${uid}:${gid}`,
         "-v", `${work}:/work:rw`, "-v", `${out}:/verdict:rw`, "-w", "/work",
         "-e", `SWARM_NONCE=${nonce}`, "-e", "SWARM_VERDICT_FILE=/verdict/verdict.json", "-e", "HOME=/tmp",
@@ -374,7 +413,7 @@ async function runInDocker(
     runner.running.add(name);
     try {
         const workBefore = await measureDir(work, limits.measureTimeoutMs);
-        const watch = watchDisk(work, out, workBefore, limits, () => dockerQuiet(["kill", name]));
+        const watch = watchDisk(work, out, workBefore, resources.diskMb * MEBIBYTE, limits, () => dockerQuiet(["kill", name]));
         let diskHit: DiskHit = null;
         let run: RunResult;
         try {
@@ -415,13 +454,24 @@ export class LocalProcessChecker implements CheckerBackend {
      */
     constructor(
         private readonly repo: RepositoryBackend,
-        options: { sandbox?: SandboxMode; hubId?: string; disk?: Partial<DiskLimits>; onDockerRun?: (args: string[]) => void } = {},
+        options: {
+            sandbox?: SandboxMode;
+            hubId?: string;
+            disk?: Partial<DiskLimits>;
+            /** The ceilings for the resources of a check. Default: 4096 MB, 4 CPUs, 4096 MB of disk growth. */
+            ceilings?: Partial<CheckCeilings>;
+            /** Where the log lines go. Default: the standard error of the hub. */
+            log?: (line: string) => void;
+            onDockerRun?: (args: string[]) => void;
+        } = {},
     ) {
         this.sandbox = options.sandbox ?? "docker";
         if (this.sandbox === "docker") requireDu();
         this.docker = {
             hubId: options.hubId ?? `checker-${randomBytes(8).toString("hex")}`,
             disk: { ...DEFAULT_DISK_LIMITS, ...options.disk },
+            ceilings: { ...DEFAULT_CHECK_CEILINGS, ...options.ceilings },
+            log: options.log ?? ((line) => void process.stderr.write(`${line}\n`)),
             running: new Set(),
             stopping: () => this.stopped,
             onDockerRun: options.onDockerRun,
@@ -464,7 +514,7 @@ export class LocalProcessChecker implements CheckerBackend {
         // The guard reads the content of each added or modified text file. This is a read of Git objects only.
         const contents = new Map<string, Buffer>();
         for (const c of changes) {
-            if ((c.status !== "A" && c.status !== "M") || c.mode !== "100644" || c.binary || c.size > MAX_FILE_BYTES) continue;
+            if (!guardReadsContent(c, req.manifest)) continue;
             const content = await this.repo.readFile(built.commit, c.path);
             if (content !== null) contents.set(c.path, content);
         }

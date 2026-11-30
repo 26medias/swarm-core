@@ -14,7 +14,10 @@ const add = (path: string, over: Partial<ChangedPath> = {}): ChangedPath =>
 it("parses the fixture manifest", () => {
     expect(m.projectId).toBe("calc");
     expect(m.judgeRoot).toBe("tests");
-    expect(m.checks.default).toEqual({ id: "default", image: "node:24-slim", command: ["node", "swarm/check.mjs"], timeoutS: 120 });
+    expect(m.checks.default).toEqual({
+        id: "default", image: "node:24-slim", command: ["node", "swarm/check.mjs"], timeoutS: 120,
+        memoryMb: 4096, cpus: 4, pids: 512, diskMb: 4096,
+    });
     expect(m.regressionCheck).toBe("default");
     expect(m.public).toBe(false);
 });
@@ -64,7 +67,7 @@ it.each([
     [[add("src/ops/mul.mjs", { mode: "160000" })], "guard", "bad_mode", "src/ops/mul.mjs"],
     [[add("src/ops/mul.mjs", { mode: "100755" })], "guard", "bad_mode", "src/ops/mul.mjs"],
     [[add("src/ops/mul.mjs", { binary: true })], "guard", "binary", "src/ops/mul.mjs"],
-    [[add("src/ops/mul.mjs", { size: 524289 })], "guard", "too_large", "src/ops/mul.mjs"],
+    [[add("src/ops/mul.mjs", { size: 5242881 })], "guard", "too_large", "src/ops/mul.mjs"],
 ])("refuses %j", (changes, reason, code, path) => {
     expect(staticGuard(changes as ChangedPath[], unit, m)).toEqual({ ok: false, reason, code, path });
 });
@@ -99,8 +102,8 @@ it("does not let a path escape with dot segments, a double slash, or a backslash
     }
 });
 
-it("accepts a size of exactly MAX_FILE_BYTES", () => {
-    expect(staticGuard([add("src/ops/mul.mjs", { size: 524288 })], unit, m)).toMatchObject({ ok: true });
+it("accepts a size of exactly max_file_bytes of [limits] (5 MB by default)", () => {
+    expect(staticGuard([add("src/ops/mul.mjs", { size: 5242880 })], unit, m)).toMatchObject({ ok: true });
 });
 
 it("refuses a regression check named like a property of Object.prototype", () => {
@@ -114,7 +117,10 @@ it("parses the path classes of the fixture manifest", () => {
     expect(m.forbiddenNames).toContain("build.rs");
     expect(m.forbiddenNames).toContain("GNUmakefile");
     expect(m.protectedPaths).toEqual(["bin/"]);
-    expect(m.contained).toEqual([{ prefix: "data/", types: [".json"] }]);
+    expect(m.contained).toEqual([
+        { prefix: "data/", types: [".json"], binary: false, maxFileBytes: 52428800 },
+        { prefix: "assets/", types: [".png", ".bin"], binary: true, maxFileBytes: 3145728 },
+    ]);
 });
 
 it.each([

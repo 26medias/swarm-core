@@ -40,9 +40,10 @@ async function upload(lease: { id: string; token: string }, body: Buffer | strin
 const shaOf = (text: string): string => JSON.parse(text).patch_sha256;
 const inStore = async (sha: string): Promise<boolean> => (await t.ctx.store.get(sha)) !== null;
 
-it("has the defaults 20 uploads and 8 MB for each lease, and 1 GB for the store", () => {
+it("has the defaults 20 uploads and 512 MB for each lease, and 20 GB for the store", () => {
     const config = loadConfig({ DATABASE_URL: "postgres://x", SWARM_REPO: "/r.git", SWARM_SECRET: "s".repeat(32) });
-    expect([config.maxLeaseUploads, config.maxLeaseUploadBytes, config.maxStoreBytes]).toEqual([20, 8 * MB, 1024 * MB]);
+    expect([config.maxLeaseUploads, config.maxLeaseUploadBytes, config.maxStoreBytes]).toEqual([20, 512 * MB, 20480 * MB]);
+    // The test fixture uses small limits, so that the tests of the limits stay fast (see `testCtx`).
     expect([t.ctx.config.maxLeaseUploads, t.ctx.config.maxLeaseUploadBytes, t.ctx.config.maxStoreBytes]).toEqual([20, 8 * MB, 1024 * MB]);
 });
 

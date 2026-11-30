@@ -11,7 +11,7 @@ forbidden_names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "
     ".mcp.json", "CLAUDE.md", "AGENTS.md", ".gitattributes", ".gitmodules"]
 judge = ["tests/"]
 protected = ["bin/"]
-contained = [{ prefix = "data/", types = [".json"] }]
+contained = [{ prefix = "data/", types = [".json"] }, { prefix = "assets/", types = [".png", ".bin"], binary = true, max_file_bytes = 3145728 }]
 
 [checks.default]
 image = "node:24-slim"

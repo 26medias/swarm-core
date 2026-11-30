@@ -233,7 +233,7 @@ async function countingManifests(): Promise<{ ctx: Ctx; text: string; reads: () 
             return Buffer.from(text);
         },
     } as unknown as RepositoryBackend;
-    return { ctx: { repo: counting } as unknown as Ctx, text, reads: () => reads };
+    return { ctx: { repo: counting, config: { maxPatchBytes: 209715200 } } as unknown as Ctx, text, reads: () => reads };
 }
 
 const commitId = (n: number) => n.toString(16).padStart(40, "0");

@@ -199,7 +199,8 @@ it("reports a fault in docker mode when the image is not on the machine", async 
 describe("the disk watchdog of a check (I4)", () => {
     const MB = 1024 * 1024;
     // Small limits, so that the test writes little. The interval is short, so a pass of the limit is seen soon.
-    const limited = () => new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { workGrowthBytes: 8 * MB, verdictBytes: 1 * MB, intervalMs: 100 } });
+    // The growth limit of /work is disk_mb of the check, cut to the ceiling of the hub: here 8 MB.
+    const limited = () => new LocalProcessChecker(t.f.repo, { sandbox: "docker", ceilings: { diskMb: 8 }, log: () => {}, disk: { verdictBytes: 1 * MB, intervalMs: 100 } });
     const sh = (script: string, timeoutS: number): CheckDefinition => ({ id: "x", image: IMAGE, command: ["sh", "-c", script], timeoutS });
     // A writer with no end. It writes slowly (about 10 files each second), so a build with no watchdog writes
     // at most a few hundred megabytes before the time limit.
@@ -330,7 +331,7 @@ fs.mkdirSync("/work/u");
 for (let i = 0; i < 50000; i++) fs.mkdirSync("/work/u/" + "d".repeat(30) + i, { mode: 0 });
 fs.writeFileSync("/work/big", Buffer.alloc(${100 * MB}, 0x61));
 setTimeout(() => {}, 600000);`;
-        const checker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { workGrowthBytes: 256 * MB, intervalMs: 100 } });
+        const checker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", ceilings: { diskMb: 256 }, log: () => {}, disk: { intervalMs: 100 } });
         const { result, left } = await withPrivateTmp(() => checker.checkCommit({ commit: t.f.head, check: nodeCheck(script, 60) }));
         expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
         expect(left).toEqual([]);
@@ -365,8 +366,10 @@ setTimeout(() => {}, 600000);`;
         // space before it measures, so the measure after a low reading always sees the large file too.
         const checker = new LocalProcessChecker(t.f.repo, {
             sandbox: "docker",
+            ceilings: { diskMb: 8 },
+            log: () => {},
             disk: {
-                workGrowthBytes: 8 * MB, intervalMs: 100, floorBytes: 1024 * MB,
+                intervalMs: 100, floorBytes: 1024 * MB,
                 freeBytes: async (dir) => (existsSync(path.join(dir, "work", "big")) ? 0 : 1024 * 1024 * MB),
             },
         });
@@ -471,8 +474,8 @@ it("runs the check with a read-only root, no capability, no-new-privileges, a pr
     expect(lines).toContain("root.mount=ro");
     for (const set of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) expect(lines).toContain(`${set}:=0000000000000000`);
     expect(lines).toContain("NoNewPrivs:=1");
-    expect(lines).toContain("pids.max=256");
-    expect(lines).toContain(`memory.max=${1024 * 1024 * 1024}`);
+    expect(lines).toContain("pids.max=512");
+    expect(lines).toContain(`memory.max=${4096 * 1024 * 1024}`);
 }, 60000);
 
 describe("the evidence of the tool chain in docker mode", () => {

@@ -97,7 +97,7 @@ describe("review.guard", () => {
     probe("21 contained path .JSON upper", () => t.f.makePatch(add("data/x.JSON", "{}\n")));
     probe("22 .git dir in scope", async () =>
         raw("diff --git a/src/.git/config b/src/.git/config\nnew file mode 100644\n--- /dev/null\n+++ b/src/.git/config\n@@ -0,0 +1 @@\n+x\n"));
-    probe("23 too large text file", () => t.f.makePatch(add("src/ops/big.mjs", "// " + "a".repeat(600000) + "\n")));
+    probe("23 too large text file (above the 5 MB of [limits])", () => t.f.makePatch(add("src/ops/big.mjs", "// " + "a".repeat(5300000) + "\n")));
     probe("24 C1 control U+0085 in content", () => t.f.makePatch(add("src/ops/x.mjs", "// \u0085 x\n")));
     probe("25 invalid UTF-8", () => t.f.makePatch(add("src/ops/x.mjs", Buffer.from([0x2f, 0x2f, 0xc3, 0x28, 0x0a]))));
     probe("26 delete judge file", () => t.f.makePatch(async (dir) => {

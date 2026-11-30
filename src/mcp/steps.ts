@@ -28,6 +28,9 @@ export interface WorkTreeStepsInput {
  * that takes a second unit, or the same unit again after a rejection, a release, or an expiry, finds no
  * directory in use. The unit id and the seq go into a shell line, so a value that does not match its rule is
  * an error.
+ * Step 7 writes the patch to a file with `--binary` (a binary file of the work tree is in the patch) and then
+ * uploads the file with `curl -T`. The patch can have 200 MB: `curl` reads the file as it sends it, and the shell
+ * holds nothing in memory (`--data-binary @-` reads all of standard input into memory first).
  */
 export function workTreeSteps(w: WorkTreeStepsInput): string[] {
     if (!UNIT_ID.test(w.unitId)) throw new Error(`workTreeSteps: unit id ${JSON.stringify(w.unitId)} does not match ${UNIT_ID}`);
@@ -45,7 +48,7 @@ export function workTreeSteps(w: WorkTreeStepsInput): string[] {
             : `curl -fsS ${bearer} ${w.bundleUrl} | git apply --index && git -c user.name=swarm-agent -c user.email=agent@localhost -c commit.gpgsign=false commit -q -m "judge bundle"`,
         "Do the work of the unit. Change only the paths in scopeWrite.",
         `SWARM_NONCE=local SWARM_VERDICT_FILE=.swarm/verdict.json ${w.checkCommand.map(shellQuote).join(" ")}`,
-        `git add -A && git diff --cached --binary --src-prefix=a/ --dst-prefix=b/ HEAD | curl -fsS -X PUT --data-binary @- ${bearer} ${w.uploadUrl}`,
+        `git add -A && git diff --cached --binary --src-prefix=a/ --dst-prefix=b/ HEAD > .swarm/patch.diff && curl -fsS -T .swarm/patch.diff ${bearer} ${w.uploadUrl}`,
         `Call swarm_submit with the patch_sha256 from the upload reply and base_commit ${w.baseCommit}`,
     ];
 }

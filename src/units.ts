@@ -103,7 +103,7 @@ export async function loadManifestAt(ctx: Ctx, commit: string): Promise<Manifest
     if (cached !== undefined) return structuredClone(cached);
     const text = await ctx.repo.readFile(commit, "swarm/project.toml");
     if (text === null) throw new Error(`manifest: swarm/project.toml is not in commit ${commit}`);
-    const manifest = parseManifest(text.toString("utf8"));
+    const manifest = parseManifest(text.toString("utf8"), { maxPatchBytes: ctx.config.maxPatchBytes });
     cache.set(commit, structuredClone(manifest));
     // A Map keeps the order of insertion, so the first key is the oldest entry.
     if (cache.size > MANIFEST_CACHE_MAX) cache.delete(cache.keys().next().value as string);

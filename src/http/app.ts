@@ -2,40 +2,28 @@ import { Hono, type Context } from "hono";
 import { authenticate } from "../accounts";
 import { renderBoard } from "../board";
 import type { Ctx } from "../ctx";
-import { resolveLease } from "../desk";
+import { resolveLease, type LeaseRow } from "../desk";
 import { DomainError } from "../errors";
 import { createMcp } from "../mcp/handler";
 import { bundleForLease, storePatchForLease } from "../submit";
+import { loadManifestAt } from "../units";
 
 const bearer = (c: Context): string | null => /^Bearer (.+)$/.exec(c.req.header("authorization") ?? "")?.[1] ?? null;
 
-/** The token of the request when it is a good token for the lease `:id`, or null. */
-async function leaseToken(ctx: Ctx, c: Context): Promise<string | null> {
+/** The token and the lease of the request when it is a good token for the lease `:id`, or null. */
+async function leaseAuth(ctx: Ctx, c: Context): Promise<{ token: string; lease: LeaseRow } | null> {
     const token = bearer(c);
     if (token === null) return null;
     const lease = await resolveLease(ctx, token);
-    return lease && lease.id === c.req.param("id") ? token : null;
+    return lease && lease.id === c.req.param("id") ? { token, lease } : null;
 }
 
 /**
- * Reads the body of a request and counts the bytes as they arrive. When the count passes `max`, it stops the
- * read and returns null: the rest of the body is not read. A body with no content length is read this way too.
+ * The most bytes of a patch of the lease: `[limits] max_patch_bytes` of the manifest at the base commit of the lease.
+ * The manifest never has more than the ceiling of the hub (`loadManifestAt` refuses it).
  */
-async function readBodyUpTo(request: Request, max: number): Promise<Buffer | null> {
-    if (request.body === null) return Buffer.alloc(0);
-    const reader = request.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return Buffer.concat(chunks, total);
-        total += value.byteLength;
-        if (total > max) {
-            await reader.cancel().catch(() => {});
-            return null;
-        }
-        chunks.push(value);
-    }
+async function patchLimit(ctx: Ctx, lease: LeaseRow): Promise<number> {
+    return (await loadManifestAt(ctx, lease.baseCommit)).limits.maxPatchBytes;
 }
 
 /** The answer to a body that is too large. The hub closes the connection, so it reads no more of the body. */
@@ -70,15 +58,16 @@ export function createApp(ctx: Ctx): Hono {
     });
 
     app.put("/v1/leases/:id/patch", async (c) => {
-        const token = await leaseToken(ctx, c);
-        if (token === null) return c.text("unauthorized", 401);
-        const max = ctx.config.maxPatchBytes;
+        const auth = await leaseAuth(ctx, c);
+        if (auth === null) return c.text("unauthorized", 401);
+        const max = await patchLimit(ctx, auth.lease);
         const declared = Number(c.req.header("content-length"));
         if (Number.isFinite(declared) && declared > max) return tooLarge(c);
-        const body = await readBodyUpTo(c.req.raw, max);
-        if (body === null) return tooLarge(c);
+        // The body goes to a temporary file as it arrives: the hub never holds the whole patch in memory.
+        const staged = await ctx.store.stage(c.req.raw.body, max);
+        if (staged === null) return tooLarge(c);
         try {
-            const { patchSha256 } = await storePatchForLease(ctx, token, body);
+            const { patchSha256 } = await storePatchForLease(ctx, auth.token, staged);
             return c.json({ patch_sha256: patchSha256 });
         } catch (error) {
             const status = leaseErrorStatus(error);
@@ -96,17 +85,22 @@ export function createApp(ctx: Ctx): Hono {
         const max = ctx.config.maxPatchBytes;
         const declared = Number(c.req.header("content-length"));
         if (Number.isFinite(declared) && declared > max) return tooLarge(c);
-        const body = await readBodyUpTo(c.req.raw, max);
-        if (body === null) return tooLarge(c);
+        const staged = await ctx.store.stage(c.req.raw.body, max);
+        if (staged === null) return tooLarge(c);
         // The store is content-addressed: a second put of the same bytes gives the same hash. No event.
-        return c.json({ patch_sha256: await ctx.store.put(body) });
+        try {
+            await staged.commit();
+        } finally {
+            await staged.discard();
+        }
+        return c.json({ patch_sha256: staged.sha256 });
     });
 
     app.get("/v1/leases/:id/bundle", async (c) => {
-        const token = await leaseToken(ctx, c);
-        if (token === null) return c.text("unauthorized", 401);
+        const auth = await leaseAuth(ctx, c);
+        if (auth === null) return c.text("unauthorized", 401);
         try {
-            const bundle = await bundleForLease(ctx, token);
+            const bundle = await bundleForLease(ctx, auth.token);
             if (bundle === null) return c.text("no bundle", 404);
             return c.body(new Uint8Array(bundle), 200, { "content-type": "application/octet-stream" });
         } catch (error) {
