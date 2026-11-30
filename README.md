@@ -16,12 +16,19 @@ docker pull node:24-slim
 
 A check in a container writes to two host directories: the work tree (`/work`) and the verdict directory
 (`/verdict`). The hub must see the work tree after the run, so these are bind mounts and have no quota of
-their own. While the container runs, the hub measures the disk use of the two directories every 250 ms. It
+their own. While the container runs, the hub measures the disk use of the two directories with GNU `du`
+(`du -sxP`, so it does not follow a symbolic link). The first measure starts with the container, and the
+next one starts 250 ms after the end of the last one. The hub never changes a mode during the run. It
 kills the container when `/work` grows more than 512 MB above its size before the run, or when `/verdict`
 holds more than 4 MB. The verdict is then `REJECTED` with the reason `resource` and the failure `disk_limit`.
-This limit is soft: between two measures a check can write more (one interval of writes). A file that the
-check deletes while it keeps the file open is not seen either. A hard quota on the data directory and on the
-temporary directory of the hub is a decision of the deployment.
+This limit is soft: between two measures a check can write more (one interval of writes). The limit does not
+see a file that the check deletes while it keeps the file open, or the contents of a directory that the check
+makes unreadable. A measure that fails is unknown, and an unknown measure never kills a check. Thus the hub
+also reads the free space of the file system of the check directories at each measure. When it is below 1 GB,
+the hub kills the container, and the verdict is `FAULT` with the failure `disk_low`. When the limit and the
+floor hit at the same measure, the verdict is `disk_limit`. In `docker` mode the hub needs GNU `du`, and the
+checker does not start without it. A hard quota on the data directory and on the temporary directory of the
+hub is a decision of the deployment.
 
 Each check container has two labels: `swarm-core.check=1` and `swarm-core.hub=<hub id>`. The hub id is a
 hash of the absolute data directory and the database URL, so it is stable for one hub and holds no secret.

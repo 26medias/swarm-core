@@ -1,7 +1,7 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -29,7 +29,9 @@ export type SandboxMode = "docker" | "none";
 
 /**
  * The disk limits of a check in `docker` mode. The hub measures the two host directories of the bind mounts
- * while the container runs. The limit is soft: between two measures a check can write more.
+ * while the container runs. The limit is soft: between two measures a check can write more. The floor is a
+ * second guard: `du` cannot see a file that the check deleted and keeps open, or the contents of a directory
+ * that the check made unreadable, but the free space of the disk shows them.
  */
 export interface DiskLimits {
     /** The most that `/work` can grow above its size before the run, in bytes. */
@@ -38,13 +40,25 @@ export interface DiskLimits {
     verdictBytes: number;
     /** The time from the end of one measure to the start of the next, in milliseconds. */
     intervalMs: number;
+    /** The time limit of one `du` process, in milliseconds. A `du` that passes it gives an unknown measure. */
+    measureTimeoutMs: number;
+    /** The least free space of the file system of the check directories, in bytes. Below it: FAULT `disk_low`. */
+    floorBytes: number;
+    /** Reads the free space of the file system that holds a directory, in bytes. A test can replace it. */
+    freeBytes: (dir: string) => Promise<number>;
 }
 
 export const DEFAULT_DISK_LIMITS: DiskLimits = {
     workGrowthBytes: 512 * 1024 * 1024,
     verdictBytes: 4 * 1024 * 1024,
     intervalMs: 250,
+    measureTimeoutMs: 60000,
+    floorBytes: 1024 * 1024 * 1024,
+    freeBytes: statfsFreeBytes,
 };
+
+/** The most output that the hub reads from one `du` process. More stops it, and the measure is unknown. */
+const DU_MAX_OUTPUT = 4 * 1024 * 1024;
 
 /**
  * The error of a check that the hub stopped (see `LocalProcessChecker.stop`). It is not a verdict: the intake
@@ -94,6 +108,8 @@ interface RunResult {
     timedOut: boolean;
     /** The disk watchdog killed the container. */
     diskLimit?: boolean;
+    /** The disk watchdog killed the container because the free space of the disk was below the floor. */
+    diskLow?: boolean;
     exitCode: number | null;
     output: string;
 }
@@ -176,86 +192,124 @@ function dockerClientEnv(): Record<string, string> {
     return env;
 }
 
-/**
- * The disk use of the entries under `dir` (not `dir` itself), in bytes: the allocated blocks of each entry.
- * It does not follow a symbolic link, and it counts a file with more than one hard link one time. The project
- * code can remove the rights on a directory, so the hub gives the owner all rights again before it reads the
- * directory. A directory that the hub still cannot read gives Infinity: it is not possible to measure it.
- */
-export async function diskUse(dir: string): Promise<number> {
-    const seen = new Set<string>();
-    let total = 0;
-    const walk = async (at: string): Promise<void> => {
-        let names: string[];
-        try {
-            names = await readdir(at);
-        } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (code === "ENOENT") return;
-            if (code !== "EACCES" && code !== "EPERM") throw error;
-            await chmod(at, 0o700);
-            names = await readdir(at);
-        }
-        for (const name of names) {
-            const entry = path.join(at, name);
-            let info;
-            try {
-                info = await lstat(entry);
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // the check removed it
-                throw error;
-            }
-            const key = `${info.dev}:${info.ino}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            total += info.blocks * 512;
-            if (info.isDirectory()) {
-                if ((info.mode & 0o700) !== 0o700) await chmod(entry, 0o700).catch(() => {});
-                await walk(entry);
-            }
-        }
-    };
+/** The free space of the file system that holds `dir`, in bytes: the blocks that a user who is not root can use. */
+async function statfsFreeBytes(dir: string): Promise<number> {
+    const info = await statfs(dir);
+    return info.bavail * info.bsize;
+}
+
+/** The disk watchdog needs GNU `du`. In `docker` mode the checker calls `du --version` one time when it starts. */
+function requireDu(): void {
     try {
-        await walk(dir);
-    } catch {
-        return Number.POSITIVE_INFINITY;
+        execFileSync("du", ["--version"], { stdio: "ignore", timeout: DOCKER_CALL_MS });
+    } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        throw new Error(`the disk watchdog of the checker needs GNU du, and "du --version" failed: ${why}`);
     }
-    return total;
+}
+
+/** How a `du` process ended: exit 0, a non-zero exit, or a stop (time limit, abort, or no start). */
+export type DuEnd = "ok" | "failed" | "killed";
+
+/**
+ * The bytes in the output of `du -s`: the first field of the first line. Undefined ("unknown") when there is no
+ * number or when `du` was stopped. After a non-zero exit (for example a directory that `du` cannot read, or a
+ * file that the check removed) the number is a lower bound, and the hub uses it.
+ */
+export function parseDu(stdout: string, end: DuEnd): number | undefined {
+    if (end === "killed") return undefined;
+    const match = /^(\d+)\t/.exec(stdout);
+    if (!match) return undefined;
+    const bytes = Number(match[1]);
+    return Number.isSafeInteger(bytes) ? bytes : undefined;
 }
 
 /**
- * While the container runs, measures the disk use of the two host directories of the bind mounts. When `/work`
- * grows more than its limit above the size before the run, or `/verdict` holds more than its limit, it calls
- * `kill` one time and its result becomes true. `stop` ends the watch and gives the result.
+ * The disk use of `dir` and all that is in it, in bytes of allocated blocks, or undefined ("unknown"). One `du`
+ * process walks the tree. GNU `du -P` does not follow a symbolic link and opens each directory with a handle, so
+ * a check that swaps an entry for a link cannot send the hub to a host directory. `-x` stays on one file system.
+ * The hub never changes a mode for the measure: a directory that `du` cannot read counts as its own blocks.
+ */
+async function measureDir(dir: string, timeoutMs: number, signal?: AbortSignal): Promise<number | undefined> {
+    try {
+        const { stdout } = await execFileP("du", ["-sxP", "--block-size=1", "--", dir], {
+            env: { PATH: process.env.PATH ?? "", LC_ALL: "C" },
+            timeout: timeoutMs,
+            signal,
+            maxBuffer: DU_MAX_OUTPUT,
+        });
+        return parseDu(stdout, "ok");
+    } catch (error) {
+        const failure = error as { stdout?: unknown; killed?: boolean; code?: unknown };
+        // A number in `code` is the exit code. A text code (for example ABORT_ERR or ENOENT) is a stop or no start.
+        const end: DuEnd = failure.killed !== true && typeof failure.code === "number" ? "failed" : "killed";
+        return parseDu(typeof failure.stdout === "string" ? failure.stdout : "", end);
+    }
+}
+
+type DiskHit = "disk_limit" | "disk_low" | null;
+
+/**
+ * One measure of the watchdog. It reads the free space first and then runs `du`: thus when the free space is low
+ * because the check wrote more than its limit, `du` sees that data too, and `disk_limit` wins (it names the cause).
+ * An unknown measure never gives a hit.
+ */
+async function measureOnce(
+    work: string,
+    out: string,
+    workBefore: number | undefined,
+    limits: DiskLimits,
+    signal: AbortSignal,
+): Promise<DiskHit> {
+    let free: number | undefined;
+    try {
+        free = await limits.freeBytes(path.dirname(work));
+    } catch {
+        free = undefined;
+    }
+    const [workNow, outNow] = await Promise.all([
+        measureDir(work, limits.measureTimeoutMs, signal),
+        measureDir(out, limits.measureTimeoutMs, signal),
+    ]);
+    if (workBefore !== undefined && workNow !== undefined && workNow - workBefore > limits.workGrowthBytes) return "disk_limit";
+    if (outNow !== undefined && outNow > limits.verdictBytes) return "disk_limit";
+    if (free !== undefined && free < limits.floorBytes) return "disk_low";
+    return null;
+}
+
+/**
+ * While the container runs, measures the two host directories of the bind mounts and the free space of their
+ * file system. The first measure starts at once, and one measure runs at a time. `disk_limit`: `/work` grew more
+ * than its limit above the size before the run, or `/verdict` holds more than its limit. `disk_low`: the free
+ * space is below the floor. After a hit it calls `kill` at each interval until `stop`: the first kill can come
+ * before Docker made the container. `stop` ends the watch, stops a `du` that runs, and gives the hit.
  */
 function watchDisk(
     work: string,
     out: string,
-    workBefore: number,
+    workBefore: number | undefined,
     limits: DiskLimits,
     kill: () => Promise<void>,
-): { stop(): Promise<boolean> } {
-    let watching = true;
-    let hit = false;
+): { stop(): Promise<DiskHit> } {
+    const abort = new AbortController();
+    let hit: DiskHit = null;
     let wake: (() => void) | undefined;
+    let timer: NodeJS.Timeout | undefined;
     const loop = (async () => {
-        while (watching) {
+        while (!abort.signal.aborted) {
+            if (hit === null) hit = await measureOnce(work, out, workBefore, limits, abort.signal);
+            if (hit !== null && !abort.signal.aborted) await kill();
+            if (abort.signal.aborted) return;
             await new Promise<void>((resolve) => {
                 wake = resolve;
-                setTimeout(resolve, limits.intervalMs);
+                timer = setTimeout(resolve, limits.intervalMs);
             });
-            if (!watching) return;
-            const [workNow, outNow] = await Promise.all([diskUse(work), diskUse(out)]);
-            if (workNow - workBefore > limits.workGrowthBytes || outNow > limits.verdictBytes) {
-                hit = true;
-                await kill();
-                return;
-            }
         }
     })();
     return {
         async stop() {
-            watching = false;
+            abort.abort();
+            clearTimeout(timer);
             wake?.();
             await loop;
             return hit;
@@ -266,8 +320,8 @@ function watchDisk(
 /**
  * Runs the check command in a new container: no network, no capability, a read-only root, a user with the
  * uid and gid of the hub, and write access only to the work directory, the verdict directory, and `/tmp`.
- * At the time limit the hub kills the container. The disk watchdog kills it at a disk limit. After the run the
- * hub removes it, also on an error path.
+ * At the time limit the hub kills the container. The disk watchdog kills it at a disk limit or below the disk
+ * floor. After the run the hub removes it, also on an error path.
  */
 async function runInDocker(
     check: CheckDefinition,
@@ -293,20 +347,21 @@ async function runInDocker(
     ];
     runner.running.add(name);
     try {
-        const workBefore = await diskUse(work);
+        const workBefore = await measureDir(work, limits.measureTimeoutMs);
         const watch = watchDisk(work, out, workBefore, limits, () => dockerQuiet(["kill", name]));
-        let diskLimit = false;
+        let diskHit: DiskHit = null;
         let run: RunResult;
         try {
             run = await runCommand(["docker", ...args], work, dockerClientEnv(), check.timeoutS, () =>
                 dockerQuiet(["kill", name]),
             );
         } finally {
-            diskLimit = await watch.stop();
+            diskHit = await watch.stop();
         }
         // The hub stopped the container: the result says nothing about the patch.
         if (runner.stopping()) throw new CheckerStopped();
-        if (diskLimit) return { ...run, diskLimit: true };
+        if (diskHit === "disk_limit") return { ...run, diskLimit: true };
+        if (diskHit === "disk_low") return { ...run, diskLow: true };
         if (run.started && !run.timedOut && run.exitCode !== null && DOCKER_START_FAILED.has(run.exitCode)) {
             return { ...run, started: false, startError: `docker run exited with code ${run.exitCode}: ${run.output}` };
         }
@@ -337,6 +392,7 @@ export class LocalProcessChecker implements CheckerBackend {
         options: { sandbox?: SandboxMode; hubId?: string; disk?: Partial<DiskLimits> } = {},
     ) {
         this.sandbox = options.sandbox ?? "docker";
+        if (this.sandbox === "docker") requireDu();
         this.docker = {
             hubId: options.hubId ?? `checker-${randomBytes(8).toString("hex")}`,
             disk: { ...DEFAULT_DISK_LIMITS, ...options.disk },
@@ -428,6 +484,8 @@ export class LocalProcessChecker implements CheckerBackend {
             if (run.timedOut) return done({ class: "REJECTED", reason: "resource", logTail });
             // The same class and reason as the time limit, with a failure code that names the disk.
             if (run.diskLimit) return done({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }], logTail });
+            // The disk of the hub is almost full: the hub could not complete the check. The fault rule decides.
+            if (run.diskLow) return done({ class: "FAULT", failures: [{ name: "disk_low" }], logTail });
             const text = await readVerdict(verdictFile);
             if (text === null) {
                 return done({ class: "REJECTED", reason: "test_failed", failures: [{ name: "verdict_missing" }], logTail });
