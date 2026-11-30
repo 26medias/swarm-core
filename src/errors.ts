@@ -19,6 +19,9 @@ export type DomainCode =
     | "check"
     | "parallel"
     | "bundle"
+    | "passes_on_base"
+    | "fails_on_base"
+    | "base_check"
     | "role"
     | "capabilities";
 

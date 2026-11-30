@@ -21,6 +21,7 @@ export type LedgerEvent =
             scopeWrite: string[];
             check: string;
             bundleSha256: string | null;
+            expectedTests: string[];
             expectOnBase: "fail" | "pass";
             level: "warmup" | "solid" | "hard" | "open";
             parallel: number;
@@ -28,6 +29,11 @@ export type LedgerEvent =
             timeCapS: number;
             price: number;
         };
+    }
+    | {
+        type: "bundle.base_checked";
+        subject: string;
+        data: { baseCommit: string; bundleSha256: string; class: "ACCEPTED" | "REJECTED"; failedTests: string[] };
     }
     | {
         type: "session.joined";
@@ -115,8 +121,8 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             await tx.query(
                 `INSERT INTO units (id, project, kind, title, statement, interface, area, scope_write, check_id,
                                     bundle_sha256, expect_on_base, level, parallel, deps, time_cap_s, price,
-                                    status, posted_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'ready', $17)`,
+                                    status, posted_seq, expected_tests)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'ready', $17, $18)`,
                 [
                     event.subject,
                     event.project,
@@ -135,7 +141,18 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     data.timeCapS,
                     data.price,
                     event.seq,
+                    data.expectedTests ?? [],
                 ],
+            );
+            break;
+        }
+        case "bundle.base_checked": {
+            const data = event.data as Extract<LedgerEvent, { type: "bundle.base_checked" }>["data"];
+            await tx.query(
+                `INSERT INTO base_checks (base_commit, bundle_sha256, class, failed_tests, seq)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (base_commit, bundle_sha256) DO NOTHING`,
+                [data.baseCommit, data.bundleSha256, data.class, JSON.stringify(data.failedTests), event.seq],
             );
             break;
         }
