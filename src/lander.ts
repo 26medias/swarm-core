@@ -247,10 +247,22 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         if (!check) throw new Error(`lander: check ${manifest.regressionCheck} is not in the manifest at ${at}`);
         return ctx.checker.checkCommit({ commit: at, check });
     };
+    // A disk that is nearly full is not a fault of the patch or of the main branch. The pass ends, the lander
+    // does not stop, and the submission goes back to `accepted` for the next pass.
+    const diskLow = (run: VerdictRecord): boolean =>
+        run.class === "FAULT" && run.failures.some((failure) => failure.name === "disk_low");
     const result = await regression(commit);
+    if (diskLow(result)) {
+        await abort();
+        return { kind: "idle" };
+    }
     if (result.class !== "ACCEPTED") {
         // Spec 12.2 rule 6: the head alone. If it also fails or faults, the main branch or the checker is the cause.
         const alone = await regression(head);
+        if (diskLow(alone)) {
+            await abort();
+            return { kind: "idle" };
+        }
         if (alone.class !== "ACCEPTED") {
             await withTx(ctx.db, async (tx) => {
                 await stop(ctx, tx, "base_fails", head);

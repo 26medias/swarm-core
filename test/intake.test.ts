@@ -9,6 +9,7 @@ import { rebuildProjections } from "../src/ledger";
 import { status } from "../src/submit";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
+import { diskLow } from "./helpers/faults";
 import { FAULT, markChecking, submissionState, submitPatch, takeUnit, unitStatus } from "./helpers/scenario";
 import { pushCommitWith } from "./helpers/repo";
 import { withPrivateTmp } from "./helpers/tmp";
@@ -194,6 +195,20 @@ it("puts the submission back in queued with no fault when the hub stops during t
     expect(await processNextSubmission({ ...ctx, checker: stopping })).toEqual({ kind: "idle" });
     const row = (await ctx.db.query("SELECT state, fault_count FROM submissions WHERE id = $1", [s.submission])).rows[0];
     expect(row).toEqual({ state: "queued", fault_count: 0 });
+    const last = (await ctx.db.query("SELECT type, data FROM ledger WHERE subject = $1 ORDER BY seq DESC LIMIT 1", [s.submission])).rows[0];
+    expect(last).toEqual({ type: "submission.requeued", data: { cause: "restart" } });
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
+});
+
+it("puts the submission back in queued with no fault when the checker has a disk_low fault (W2)", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    // Three results are more than the limit of 2 faults: a disk_low fault does not count.
+    for (let i = 0; i < 3; i++) {
+        expect(await processNextSubmission({ ...ctx, checker: diskLow() })).toEqual({ kind: "idle" });
+        const row = (await ctx.db.query("SELECT state, fault_count FROM submissions WHERE id = $1", [s.submission])).rows[0];
+        expect(row).toEqual({ state: "queued", fault_count: 0 });
+    }
     const last = (await ctx.db.query("SELECT type, data FROM ledger WHERE subject = $1 ORDER BY seq DESC LIMIT 1", [s.submission])).rows[0];
     expect(last).toEqual({ type: "submission.requeued", data: { cause: "restart" } });
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
