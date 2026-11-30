@@ -1,0 +1,324 @@
+import type pg from "pg";
+import type { VerdictRecord } from "./check/verdict";
+import type { Capabilities, ReleaseReason } from "./desk";
+
+/** One member for each kind of event. Each later task adds its members here. */
+export type LedgerEvent =
+    | {
+        type: "account.created";
+        subject: string;
+        data: { handle: string; role: "contributor" | "owner" };
+    }
+    | {
+        type: "unit.posted";
+        subject: string;
+        data: {
+            kind: "build";
+            title: string;
+            statement: string;
+            interface: string;
+            area: string;
+            scopeWrite: string[];
+            check: string;
+            bundleSha256: string | null;
+            expectOnBase: "fail" | "pass";
+            level: "warmup" | "solid" | "hard" | "open";
+            parallel: number;
+            deps: string[];
+            timeCapS: number;
+            price: number;
+        };
+    }
+    | {
+        type: "session.joined";
+        subject: string;
+        data: { account: string; capabilities: Capabilities; clientName: string; modelName: string };
+    }
+    | {
+        type: "lease.granted";
+        subject: string;
+        data: {
+            unit: string;
+            account: string;
+            session: string;
+            seq: number;
+            baseCommit: string;
+            hardDeadline: string;
+            price: number;
+        };
+    }
+    | { type: "lease.released"; subject: string; data: { reason: ReleaseReason } }
+    | { type: "lease.expired"; subject: string; data: Record<string, never> }
+    | {
+        type: "submission.created";
+        subject: string;
+        data: {
+            unit: string;
+            lease: string;
+            account: string;
+            patchSha256: string;
+            baseCommit: string;
+            localCheck: "passed" | "failed" | "not_run";
+        };
+    }
+    | { type: "lease.submitted"; subject: string; data: { submission: string } }
+    | { type: "submission.checking"; subject: string; data: Record<string, never> }
+    | {
+        type: "verdict.recorded";
+        subject: string;
+        /** No log tail: it is output of the project code. It goes to the operational table `check_logs`. */
+        data: Omit<VerdictRecord, "class" | "logTail"> & { class: "ACCEPTED" | "REJECTED" };
+    }
+    | {
+        type: "submission.requeued";
+        subject: string;
+        data: { cause: "fault" | "restart" } | { cause: "base_moved"; baseCommit: string };
+    }
+    | { type: "submission.landing"; subject: string; data: Record<string, never> }
+    | { type: "submission.landing_aborted"; subject: string; data: Record<string, never> }
+    | { type: "submission.landed"; subject: string; data: { commit: string } }
+    | { type: "unit.landed"; subject: string; data: { submission: string; commit: string } }
+    | {
+        type: "project.lander_stopped";
+        subject: string;
+        data: { cause: "foreign_commit" | "base_fails"; commit: string };
+    };
+
+export interface StoredEvent {
+    seq: number;
+    time: Date;
+    project: string;
+    type: string;
+    actor: string;
+    subject: string;
+    data: unknown;
+}
+
+/**
+ * Updates the projection tables for one event. A projection takes each time from the
+ * event row or from the event data, and never from now().
+ */
+export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise<void> {
+    switch (event.type) {
+        case "account.created": {
+            const data = event.data as Extract<LedgerEvent, { type: "account.created" }>["data"];
+            await tx.query("INSERT INTO accounts (id, handle, role, created_seq) VALUES ($1, $2, $3, $4)", [
+                event.subject,
+                data.handle,
+                data.role,
+                event.seq,
+            ]);
+            break;
+        }
+        case "unit.posted": {
+            const data = event.data as Extract<LedgerEvent, { type: "unit.posted" }>["data"];
+            await tx.query(
+                `INSERT INTO units (id, project, kind, title, statement, interface, area, scope_write, check_id,
+                                    bundle_sha256, expect_on_base, level, parallel, deps, time_cap_s, price,
+                                    status, posted_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'ready', $17)`,
+                [
+                    event.subject,
+                    event.project,
+                    data.kind,
+                    data.title,
+                    data.statement,
+                    data.interface,
+                    data.area,
+                    data.scopeWrite,
+                    data.check,
+                    data.bundleSha256,
+                    data.expectOnBase,
+                    data.level,
+                    data.parallel,
+                    data.deps,
+                    data.timeCapS,
+                    data.price,
+                    event.seq,
+                ],
+            );
+            break;
+        }
+        case "session.joined": {
+            const data = event.data as Extract<LedgerEvent, { type: "session.joined" }>["data"];
+            await tx.query(
+                `INSERT INTO sessions (id, account, client_name, model_name, capabilities, joined_at, created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+                [
+                    event.subject,
+                    data.account,
+                    data.clientName,
+                    data.modelName,
+                    JSON.stringify(data.capabilities),
+                    event.time,
+                    event.seq,
+                ],
+            );
+            break;
+        }
+        case "lease.granted": {
+            const data = event.data as Extract<LedgerEvent, { type: "lease.granted" }>["data"];
+            await tx.query(
+                `INSERT INTO leases (id, unit, account, session, seq, state, base_commit, granted_at, hard_deadline,
+                                     price, granted_seq)
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10)`,
+                [
+                    event.subject,
+                    data.unit,
+                    data.account,
+                    data.session,
+                    data.seq,
+                    data.baseCommit,
+                    event.time,
+                    data.hardDeadline,
+                    data.price,
+                    event.seq,
+                ],
+            );
+            await tx.query("UPDATE units SET status = 'held', next_lease_seq = $2 WHERE id = $1", [
+                data.unit,
+                data.seq + 1,
+            ]);
+            break;
+        }
+        case "lease.released": {
+            const data = event.data as Extract<LedgerEvent, { type: "lease.released" }>["data"];
+            await endLease(tx, event.subject, "released", data.reason);
+            break;
+        }
+        case "lease.expired": {
+            await endLease(tx, event.subject, "expired", "expired");
+            break;
+        }
+        case "submission.created": {
+            const data = event.data as Extract<LedgerEvent, { type: "submission.created" }>["data"];
+            await tx.query(
+                `INSERT INTO submissions (id, unit, lease, account, patch_sha256, base_commit, state, state_since,
+                                          created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8)`,
+                [event.subject, data.unit, data.lease, data.account, data.patchSha256, data.baseCommit, event.time, event.seq],
+            );
+            break;
+        }
+        case "lease.submitted": {
+            // The unit stays `held`: nothing changes in `units`.
+            await tx.query("UPDATE leases SET state = 'submitted' WHERE id = $1 AND state = 'active'", [event.subject]);
+            break;
+        }
+        case "submission.checking": {
+            await tx.query("UPDATE submissions SET state = 'checking', state_since = $2, checking_seq = $3 WHERE id = $1", [
+                event.subject,
+                event.time,
+                event.seq,
+            ]);
+            break;
+        }
+        case "verdict.recorded": {
+            const data = event.data as Extract<LedgerEvent, { type: "verdict.recorded" }>["data"];
+            await tx.query(
+                `INSERT INTO verdicts (submission, class, reason, guard_code, failures, tests, runner,
+                                       duration_ms, path_class, created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+                [
+                    event.subject,
+                    data.class,
+                    data.reason ?? null,
+                    data.guardCode ?? null,
+                    JSON.stringify(data.failures),
+                    JSON.stringify(data.tests),
+                    data.runner,
+                    data.durationMs,
+                    data.pathClass ?? null,
+                    event.seq,
+                ],
+            );
+            const updated = await tx.query(
+                "UPDATE submissions SET state = $2, state_since = $3 WHERE id = $1 RETURNING unit",
+                [event.subject, data.class === "ACCEPTED" ? "accepted" : "rejected", event.time],
+            );
+            if (data.class === "REJECTED" && updated.rowCount) {
+                // The unit stays `held` while it has an active lease or another live submission.
+                await tx.query(
+                    `UPDATE units
+                     SET dead = dead || $2::jsonb,
+                         status = CASE WHEN status = 'held'
+                                        AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                                        AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
+                                                        AND state IN ('queued', 'checking', 'accepted', 'landing'))
+                                       THEN 'ready' ELSE status END
+                     WHERE id = $1`,
+                    [updated.rows[0].unit, JSON.stringify([{ reason: "rejected" }])],
+                );
+            }
+            break;
+        }
+        case "submission.requeued": {
+            const data = event.data as Extract<LedgerEvent, { type: "submission.requeued" }>["data"];
+            await tx.query(
+                `UPDATE submissions
+                 SET state = 'queued', state_since = $2, fault_count = fault_count + $3,
+                     base_commit = COALESCE($4, base_commit)
+                 WHERE id = $1`,
+                [
+                    event.subject,
+                    event.time,
+                    data.cause === "fault" ? 1 : 0,
+                    data.cause === "base_moved" ? data.baseCommit : null,
+                ],
+            );
+            break;
+        }
+        case "submission.landing": {
+            await tx.query("UPDATE submissions SET state = 'landing', state_since = $2 WHERE id = $1", [
+                event.subject,
+                event.time,
+            ]);
+            break;
+        }
+        case "submission.landing_aborted": {
+            await tx.query(
+                "UPDATE submissions SET state = 'accepted', state_since = $2 WHERE id = $1 AND state = 'landing'",
+                [event.subject, event.time],
+            );
+            break;
+        }
+        case "submission.landed": {
+            await tx.query("UPDATE submissions SET state = 'landed', state_since = $2 WHERE id = $1", [
+                event.subject,
+                event.time,
+            ]);
+            break;
+        }
+        case "unit.landed": {
+            await tx.query("UPDATE units SET status = 'landed' WHERE id = $1", [event.subject]);
+            break;
+        }
+        case "project.lander_stopped": {
+            // `lander_state` is an operational table. The lander writes it next to `record()`.
+            break;
+        }
+    }
+}
+
+/**
+ * Ends an active lease. The unit goes back to `ready` when it has no other active lease and no live
+ * submission (`queued`, `checking`, `accepted`, or `landing`), and its `dead` list gets a typed record.
+ */
+async function endLease(tx: pg.PoolClient, leaseId: string, state: "released" | "expired", reason: string): Promise<void> {
+    const ended = await tx.query("UPDATE leases SET state = $2 WHERE id = $1 AND state = 'active' RETURNING unit", [
+        leaseId,
+        state,
+    ]);
+    if (!ended.rowCount) return;
+    await tx.query(
+        `UPDATE units
+         SET dead = dead || $2::jsonb,
+             status = CASE WHEN status = 'held'
+                            AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                            AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
+                                            AND state IN ('queued', 'checking', 'accepted', 'landing'))
+                           THEN 'ready' ELSE status END
+         WHERE id = $1`,
+        [ended.rows[0].unit, JSON.stringify([{ reason }])],
+    );
+}

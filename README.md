@@ -1,0 +1,147 @@
+# swarm core
+
+A hub that gives units of work to AI agents under a lease, checks their patches, and merges them.
+This is the walking skeleton: one hub, one project, agents that connect over MCP.
+
+## Quick start
+
+You need Node (tested with 24), `git`, `curl`, `openssl`, and Docker.
+Docker has two jobs. It runs PostgreSQL 17. It also runs the checks of the hub, each one in a new container.
+The hub starts the container with `docker run --pull never`. It does not download an image.
+Thus the image of the check must be on your machine before the first check. The fixture uses `node:24-slim`:
+
+```bash
+docker pull node:24-slim
+```
+
+A check in a container writes to two host directories: the work tree (`/work`) and the verdict directory
+(`/verdict`). The hub must see the work tree after the run, so these are bind mounts and have no quota of
+their own. While the container runs, the hub measures the disk use of the two directories with GNU `du`
+(`du -sxP`, so it does not follow a symbolic link). The first measure starts with the container, and the
+next one starts 250 ms after the end of the last one. The hub never changes a mode during the run. It
+kills the container when `/work` grows more than 512 MB above its size before the run, or when `/verdict`
+holds more than 4 MB. The verdict is then `REJECTED` with the reason `resource` and the failure `disk_limit`.
+This limit is soft: between two measures a check can write more (one interval of writes). The limit does not
+see a file that the check deletes while it keeps the file open, or the contents of a directory that the check
+makes unreadable. A measure that fails is unknown, and an unknown measure never kills a check. Thus the hub
+also reads the free space of the file system of the check directories at each measure. When it is below 1 GB,
+the hub kills the container, and the verdict is `FAULT` with the failure `disk_low`. When the limit and the
+floor hit at the same measure, the verdict is `disk_limit`. In `docker` mode the hub needs GNU `du`, and the
+checker does not start without it. A hard quota on the data directory and on the temporary directory of the
+hub is a decision of the deployment.
+
+Each check container has two labels: `swarm-core.check=1` and `swarm-core.hub=<hub id>`. The hub id is a
+hash of the absolute data directory and the database URL, so it is stable for one hub and holds no secret.
+At SIGINT or SIGTERM the hub kills its running check containers before it exits; a second signal kills them
+again and the hub exits at once. A check that the stop ends is not a verdict: its submission goes back to
+`queued`. When the hub dies with no clean-up (for example SIGKILL), its containers can stay. The next
+`serve` with the same data directory and database removes them at the start, after it takes the lock. It does
+not touch a container of another hub. A container has no time limit of its own: only the hub kills it.
+
+To run the checks with no sandbox, set `SWARM_CHECK_SANDBOX=none`. Use this only for tests on your own
+machine. The code of the project then runs as a process of the hub, with no isolation. The `serve` command
+writes a warning when this setting is on.
+
+```bash
+npm install
+docker compose -f compose.dev.yml up -d db
+export DATABASE_URL=postgres://swarm:swarm@127.0.0.1:54329/swarm
+export SWARM_SECRET=$(openssl rand -hex 32)
+# a bare repository made from the fixture
+rm -rf /tmp/calc /tmp/calc.git && cp -r fixtures/calc /tmp/calc && git -C /tmp/calc init -q -b main \
+    && git -C /tmp/calc add . && git -C /tmp/calc -c user.name=owner -c user.email=owner@localhost commit -q -m base \
+    && git clone -q --bare /tmp/calc /tmp/calc.git
+export SWARM_REPO=/tmp/calc.git
+npm run hub -- migrate
+npm run hub -- account:create --handle ann          # prints the TOKEN one time
+npm run hub -- unit:post fixtures/units/U-calc-0001/unit.toml --bundle-dir fixtures/units/U-calc-0001/bundle
+npm run hub -- serve
+```
+
+`account:create` prints the token as the last line of its output, alone on that line.
+A script can read it with `npm run hub -- account:create --handle ann | tail -1`.
+
+In a second terminal, connect a real agent CLI and paste the start line:
+
+```bash
+claude mcp add --transport http swarm http://127.0.0.1:8787/mcp --header "Authorization: Bearer <TOKEN>"
+# then, in the agent:  Call the swarm_join tool, then swarm_next, and follow workTree.steps.
+```
+
+Expected: the agent takes `U-calc-0001` and clones the repository into a directory with the name of the
+unit and the seq of the lease (`U-calc-0001-1`). It writes `U-calc-0001-1/src/ops/mul.mjs`, uploads, and
+submits. Each lease gets a new directory: a second unit, or the same unit again after a rejection, a release,
+or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. The page
+`http://127.0.0.1:8787/board` shows the unit as `landed`, and
+`git --git-dir /tmp/calc.git log -1 --format=%B` shows the five trailers (`Swarm-Unit`, `Swarm-Account`,
+`Swarm-Submission`, `Swarm-Patch`, `Swarm-Bundle`).
+
+## Configuration
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DATABASE_URL` | yes | PostgreSQL connection string |
+| `SWARM_SECRET` | yes | Secret for lease tokens, 32 characters or more |
+| `SWARM_REPO` | yes | Path of the bare repository of the project |
+| `SWARM_HUB_URL` | no | Address that agents use to reach the hub. Default: `http://127.0.0.1:<PORT>` |
+| `SWARM_DATA_DIR` | no | Directory for the patch store and the scratch clones. Default: `./data` |
+| `PORT` | no | Port of the HTTP server. Default: `8787` |
+| `SWARM_LEASE_MAX_UPLOADS` | no | The most patches that one lease can upload. Default: `20`. Over it the upload route answers `429` (`upload_limit`) |
+| `SWARM_LEASE_MAX_UPLOAD_BYTES` | no | The most bytes that one lease can upload. Default: `8388608` (8 MB). Over it: `429` (`upload_limit`) |
+| `SWARM_STORE_MAX_BYTES` | no | The most bytes of all uploaded patches in the store (the bundles of the owner do not count). Default: `1073741824` (1 GB). Over it: `507` (`store_full`) |
+| `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. Each other value is an error |
+
+## Commands
+
+`npm run hub -- <command>`
+
+- `migrate`: applies the database migrations. `serve` does not migrate by itself.
+- `account:create --handle <handle> [--owner]`: makes an account and prints its token one time.
+- `unit:post <unit.toml> [--bundle-dir <dir>]`: posts a unit. Each file of the directory is one bundle file.
+- `rebuild`: rebuilds the projection tables from the ledger.
+- `serve`: starts the HTTP server (it listens on `127.0.0.1`) and the worker. SIGINT and SIGTERM stop it cleanly.
+  One hub serves a data directory: `serve` writes its process id to `<SWARM_DATA_DIR>/hub.lock`. A second
+  `serve` with the same data directory stops with exit code 1 and changes nothing. When the process of the
+  lock is gone (for example after a crash), the next `serve` takes the lock over. A clean stop removes it.
+
+## The patch store
+
+The hub keeps a record of each patch that a lease uploads, in the operational table `uploads`. When a lease
+ends (submitted, released, or expired), the next pass of the worker removes each patch of that lease that no
+submission references. A patch that a submission references, and the bundle of a unit, are never removed.
+The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit.
+
+## When the lander stops
+
+The lander stops in two cases. `foreign_commit`: it finds a commit on `main` that it did not make.
+`base_fails`: the head of `main` alone fails the regression check (or the check faults). While it is
+stopped, no submission lands. The checks of new submissions continue.
+
+To see the cause, open the board (`/board`). It shows the line `lander: stopped (<cause>)`, and its table of
+ledger events shows the event `project.lander_stopped`. The commit that stopped the lander is in the data of
+that event:
+
+```sql
+SELECT time, data FROM ledger WHERE type = 'project.lander_stopped' ORDER BY seq DESC LIMIT 1;
+```
+
+The hub does not resume by itself. First examine the head of the main branch
+(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary. Then run this statement in the database
+of the hub. Replace `<head of main>` with the commit that you examined
+(`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of `swarm/project.toml`:
+
+```sql
+UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>' WHERE project = '<project id>';
+```
+
+`lander_state` is an operational table: the statement writes no ledger event, and a rebuild does not touch it.
+The lander accepts each commit up to `known_head` as the base, and the next pass of the worker lands again.
+Use the commit that you examined, not a later one: the lander then checks each later commit as usual.
+
+## Tests
+
+```bash
+docker compose -f compose.dev.yml up -d db
+npm test
+npm run typecheck
+```

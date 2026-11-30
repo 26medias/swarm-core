@@ -1,0 +1,13 @@
+id = "U-calc-0002"
+kind = "build"
+title = "Add the sub operation"
+statement = "The command `calc sub <a> <b>` prints a minus b."
+interface = "src/ops/sub.mjs has a default export (a, b) => number."
+area = "ops"
+scope_write = ["src/ops/sub.mjs"]
+check = "default"
+expect_on_base = "fail"
+level = "warmup"
+parallel = 1
+deps = []
+time_cap_s = 3600
