@@ -20,12 +20,15 @@ export interface BuildOptions {
     maxFileBytes?: number;
 }
 
-/** `tooLarge` is true when the apply stopped at a limit of the process (memory or file size), not at a conflict. */
-export type BuildResult = { ok: true; commit: string } | { ok: false; failedIndex: number; tooLarge?: boolean };
+/**
+ * `tooLarge` is true when the apply stopped at a limit of the process (memory or file size), not at a conflict.
+ * `fault` is true when the hub could not do the work (a full disk, no memory): it is not the fault of the patch.
+ */
+export type BuildResult = { ok: true; commit: string } | { ok: false; failedIndex: number; tooLarge?: boolean; fault?: boolean };
 
 export type ChainResult =
     | { ok: true; commits: string[] }
-    | { ok: false; failedItem: number; failedPatch: number; tooLarge?: boolean };
+    | { ok: false; failedItem: number; failedPatch: number; tooLarge?: boolean; fault?: boolean };
 
 export interface RepositoryBackend {
     cloneUrl(): string;

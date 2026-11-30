@@ -113,6 +113,7 @@ export async function loadManifestAt(ctx: Ctx, commit: string): Promise<Manifest
     if (manifest.cuts.length > 0) {
         process.stderr.write(`manifest at ${commit}: ${manifest.cuts.join(", ")} cut to the ceilings of the hub\n`);
     }
+    for (const warning of manifest.warnings) process.stderr.write(`manifest at ${commit}: warning: ${warning}\n`);
     cache.set(commit, structuredClone(manifest));
     // A Map keeps the order of insertion, so the first key is the oldest entry.
     if (cache.size > MANIFEST_CACHE_MAX) cache.delete(cache.keys().next().value as string);

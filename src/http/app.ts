@@ -5,7 +5,7 @@ import type { Ctx } from "../ctx";
 import { resolveLease, type LeaseRow } from "../desk";
 import { DomainError } from "../errors";
 import { createMcp } from "../mcp/handler";
-import { bundleForLease, storePatchForLease } from "../submit";
+import { bundleForLease, storedBytes, storePatchForLease } from "../submit";
 import { loadManifestAt } from "../units";
 
 const bearer = (c: Context): string | null => /^Bearer (.+)$/.exec(c.req.header("authorization") ?? "")?.[1] ?? null;
@@ -117,16 +117,16 @@ export function createApp(ctx: Ctx): Hono {
         try {
             const leaseLeft = ctx.config.maxLeaseUploadBytes - (await leaseBytes(ctx, auth.lease.id));
             if (leaseLeft <= 0) return c.text(`upload_limit: a lease can upload at most ${ctx.config.maxLeaseUploadBytes} bytes`, 429, CLOSE);
-            // A blob that the store has already adds no bytes, so the hub cannot tell before the end of the body
-            // whether the store has room. It limits the temporary files instead: the open uploads together can
-            // hold at most `maxStoreBytes` bytes. `storePatchForLease` checks the store itself.
+            // A blob that the store already has adds no bytes, so the hub cannot tell before the end of the body
+            // whether the store has room. The temporary files are limited instead: the stored blobs and the open
+            // uploads together stay inside `maxStoreBytes`. A body over its part is hashed and not written; it passes
+            // only if the store already has its bytes (`StagedBlob.commit`), else it gets 507.
             const cap = Math.min(max, leaseLeft);
-            if (gate.openBytes > 0 && gate.openBytes + cap > ctx.config.maxStoreBytes) {
-                return c.text(`store_full: the open uploads hold ${gate.openBytes} bytes, the limit is ${ctx.config.maxStoreBytes}`, 507, CLOSE);
-            }
-            gate.reserve(cap);
-            reserved = cap;
-            const staged = await ctx.store.stage(c.req.raw.body, cap);
+            const room = Math.max(0, ctx.config.maxStoreBytes - (await storedBytes(ctx.db)) - gate.openBytes);
+            const soft = Math.min(cap, room);
+            gate.reserve(soft);
+            reserved = soft;
+            const staged = await ctx.store.stage(c.req.raw.body, cap, soft);
             if (staged === null) {
                 if (cap === max) return tooLarge(c);
                 return c.text(`upload_limit: a lease can upload at most ${ctx.config.maxLeaseUploadBytes} bytes`, 429, CLOSE);

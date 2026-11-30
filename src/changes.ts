@@ -19,8 +19,15 @@ const REVERT_REASONS: readonly string[] = ["harm", "defect", "other"];
  * Builds the patch on `baseCommit` and runs the guard in owner mode on the result (`does_not_apply`, `guard`). The
  * guard reads the content of each added or modified text file. This is a read of Git objects only.
  */
-async function guardOwnerPatch(ctx: Ctx, manifest: Manifest, patch: Buffer, baseCommit: string): Promise<PathClass> {
+async function guardOwnerPatch(
+    ctx: Ctx,
+    manifest: Manifest,
+    patch: Buffer,
+    baseCommit: string,
+    manifestMode: "strict" | "cut",
+): Promise<PathClass> {
     const built = await ctx.repo.buildCommit(baseCommit, [patch], "owner change", { maxFileBytes: maxApplyFileBytes(manifest) });
+    if (!built.ok && built.fault) throw new Error("the hub could not apply the patch (a fault of the hub, not of the patch)");
     if (!built.ok) {
         throw built.tooLarge
             ? new DomainError("too_large", "the patch needs more memory or file space than the limits allow")
@@ -35,13 +42,17 @@ async function guardOwnerPatch(ctx: Ctx, manifest: Manifest, patch: Buffer, base
     }
     const guard = staticGuard(changes, { scopeWrite: [] }, manifest, { contents, owner: true });
     if (!guard.ok) throw new DomainError("guard", guard.code);
-    // A patch that changes the manifest must give a manifest that the hub accepts, with the ceilings of the hub. A
-    // value above a ceiling is an error here (strict): the owner sees it now, and not when a later landing stops.
+    // A patch that changes the manifest must give a manifest that the hub accepts, with the ceilings of the hub. For an
+    // owner change a value above a ceiling is an error (strict): the owner sees it now, and not when a later landing
+    // stops. A revert puts back an old manifest that the owner did not write now: its values are cut and the log says so.
     if (changes.some((c) => c.path === MANIFEST_PATH)) {
         const next = await ctx.repo.readFile(built.commit, MANIFEST_PATH);
         try {
             if (next === null) throw new Error("the manifest is deleted");
-            parseManifest(next.toString("utf8"), { ...manifestCeilings(ctx), strict: true });
+            const parsed = parseManifest(next.toString("utf8"), { ...manifestCeilings(ctx), strict: manifestMode === "strict" });
+            if (parsed.cuts.length > 0) {
+                process.stderr.write(`revert: the manifest that it puts back has ${parsed.cuts.join(", ")} above the ceilings of the hub (cut)\n`);
+            }
         } catch {
             throw new DomainError("guard", "manifest");
         }
@@ -73,7 +84,7 @@ export async function ownerChange(
     if (input.title.trim() === "" || input.title.length > 100 || hasHiddenNameChars(input.title)) {
         throw new DomainError("title", "1 to 100 characters, no line break");
     }
-    const pathClass = await guardOwnerPatch(ctx, manifest, patch, input.baseCommit);
+    const pathClass = await guardOwnerPatch(ctx, manifest, patch, input.baseCommit, "strict");
 
     return withTx(ctx.db, async (tx) => {
         // The project lock comes first (the lock order), so two equal calls run one after the other.
@@ -144,7 +155,7 @@ export async function ownerRevert(
     if (manifest.public) throw new DomainError("public", "in a public project the owner acts on the web page");
     const patchSha256 = await ctx.store.put(await ctx.repo.makeRevertPatch(unit.landed_commit));
     const patch = (await ctx.store.get(patchSha256))!;
-    const pathClass = await guardOwnerPatch(ctx, manifest, patch, head);
+    const pathClass = await guardOwnerPatch(ctx, manifest, patch, head, "cut");
     const title = `Revert ${unit.id}: ${unit.title}`;
 
     return withTx(ctx.db, async (tx) => {

@@ -459,6 +459,14 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
                 commits = built.commits;
                 return true;
             }
+            if (built.fault) {
+                // A full disk or no memory is not the fault of a patch: nobody gets a verdict, and the batch goes back.
+                process.stderr.write("lander: the hub could not apply a patch (a fault of the hub). The batch goes back to the queue\n");
+                const first = batch[0].sub.id;
+                await abortAll();
+                last = { kind: "requeued", submission: first };
+                return false;
+            }
             const [bad] = batch.splice(built.failedItem, 1);
             if (built.tooLarge) {
                 // The apply stopped at a limit of the process: the patch is larger than the manifest allows.
@@ -732,6 +740,11 @@ async function landChange(
         ...(reverting ? [`Swarm-Reverts: ${row.reverts_unit}`] : []),
     ].join("\n");
     const built = await ctx.repo.buildChain(head, [{ patches: [{ path: patch }], message }], { maxFileBytes: maxApplyFileBytes(manifestAtHead) });
+    if (!built.ok && built.fault) {
+        process.stderr.write(`lander: the hub could not apply the patch of change ${change} (a fault of the hub)\n`);
+        await abort();
+        return done("requeued");
+    }
     if (!built.ok) {
         if (built.tooLarge) await rejectChange(ctx, row, "landing", "resource", [{ name: "too_large" }]);
         else await rejectChange(ctx, row, "landing", "does_not_apply", [{ name: "does_not_apply" }]);

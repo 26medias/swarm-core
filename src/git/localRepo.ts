@@ -205,7 +205,7 @@ export async function git(args: string[], opts: RunGitOptions = {}): Promise<Buf
 
 const text = (buffer: Buffer): string => buffer.toString("utf8").trim();
 
-type ApplyOutcome = "ok" | "does_not_apply" | "too_large";
+export type ApplyOutcome = "ok" | "does_not_apply" | "too_large" | "fault";
 
 /** The default of `BuildOptions.maxFileBytes`: the default ceiling of the hub for a file, 200 MB. */
 export const DEFAULT_APPLY_FILE_BYTES = 209715200;
@@ -229,14 +229,23 @@ export function applyLimits(patchBytes: number, maxFileBytes: number): ProcessLi
     };
 }
 
+const failureFlags = (outcome: ApplyOutcome): { tooLarge?: true; fault?: true } =>
+    outcome === "too_large" ? { tooLarge: true } : outcome === "fault" ? { fault: true } : {};
+
 /**
- * True when an apply of a patch with process limits stopped at one of them. Git then says "Out of memory" or "malloc
- * failed" (the address space), or a write fails (the file size: SIGXFSZ, or "File too large"). Another failure is a patch
- * that does not apply.
+ * How a failed `git apply` under process limits ended. `too_large`: it stopped at a limit (the signal SIGXFSZ, or Git
+ * says "malloc failed", "mmap failed", or "File too large"). `fault`: the hub could not do the work (a full disk, no
+ * memory, no permission, an I/O error): this is not the fault of the author, and the caller must not blame the patch.
+ * Else `does_not_apply`: the patch is wrong for the base (a conflict, a bad format).
  */
-function stoppedByLimit(result: GitResult): boolean {
-    if (result.signal === "SIGXFSZ") return true;
-    return /out of memory|malloc failed|cannot allocate memory|file too large|unable to write|mmap failed/i.test(result.stderr.toString("utf8"));
+export function classifyApplyFailure(result: GitResult): ApplyOutcome {
+    const stderr = result.stderr.toString("utf8");
+    if (result.signal === "SIGXFSZ" || /malloc failed|mmap failed|file too large/i.test(stderr)) return "too_large";
+    if (result.signal !== undefined) return "fault";
+    if (/unable to (write|create|index)|failed to (insert|write)|insufficient permission|no space left|read-only file system|cannot allocate memory|out of memory|input\/output error|too many open files|resource temporarily unavailable|disk quota/i.test(stderr)) {
+        return "fault";
+    }
+    return "does_not_apply";
 }
 
 const COMMIT_ID = /^[0-9a-f]{40}$/;
@@ -465,7 +474,7 @@ export class LocalGitRepository implements RepositoryBackend {
         const limits = applyLimits(patchBytes, maxFileBytes);
         const applied = await runGit(["apply", "--index", "--whitespace=nowarn", file], { cwd: dir, limits });
         if (applied.code === 0) return "ok";
-        return stoppedByLimit(applied) ? "too_large" : "does_not_apply";
+        return classifyApplyFailure(applied);
     }
 
     async buildCommit(base: string, patches: PatchInput[], message: string, options: BuildOptions = {}): Promise<BuildResult> {
@@ -475,7 +484,7 @@ export class LocalGitRepository implements RepositoryBackend {
             this.withWorktree(base, async (dir, tmp): Promise<BuildResult> => {
                 for (const [index, patch] of patches.entries()) {
                     const outcome = await this.applyPatch(dir, tmp, `p${index}.patch`, patch, maxFileBytes);
-                    if (outcome !== "ok") return { ok: false, failedIndex: index, ...(outcome === "too_large" ? { tooLarge: true } : {}) };
+                    if (outcome !== "ok") return { ok: false, failedIndex: index, ...failureFlags(outcome) };
                 }
                 await git(["commit", "--quiet", "--allow-empty", "-m", message], { cwd: dir });
                 return { ok: true, commit: text(await git(["rev-parse", "HEAD"], { cwd: dir })) };
@@ -494,7 +503,7 @@ export class LocalGitRepository implements RepositoryBackend {
                     for (const [patchIndex, patch] of item.patches.entries()) {
                         const outcome = await this.applyPatch(dir, tmp, `p${itemIndex}-${patchIndex}.patch`, patch, maxFileBytes);
                         if (outcome !== "ok") {
-                            return { ok: false, failedItem: itemIndex, failedPatch: patchIndex, ...(outcome === "too_large" ? { tooLarge: true } : {}) };
+                            return { ok: false, failedItem: itemIndex, failedPatch: patchIndex, ...failureFlags(outcome) };
                         }
                     }
                     await git(["commit", "--quiet", "--allow-empty", "-m", item.message], { cwd: dir });

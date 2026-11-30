@@ -511,6 +511,9 @@ export class LocalProcessChecker implements CheckerBackend {
         // gigabytes. A stop at a limit is a `too_large` refusal, like a file that the guard measures.
         const applyOptions = { maxFileBytes: maxApplyFileBytes(req.manifest) };
         const built = await this.repo.buildCommit(req.baseCommit, [req.patch], "check", applyOptions);
+        // A fault of the hub (a full disk, no memory) is a FAULT: the fault rule runs the check again, and the author
+        // is not blamed.
+        if (!built.ok && built.fault) return fault("the hub could not apply the patch (a fault of the hub, not of the patch)");
         if (!built.ok) return refused({ reason: "guard", guardCode: built.tooLarge ? "too_large" : "does_not_apply" });
         const changes = await this.repo.diffPaths(req.baseCommit, built.commit);
         // The guard reads the content of each added or modified text file. This is a read of Git objects only.

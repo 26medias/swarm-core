@@ -318,3 +318,39 @@ it("PatchStore.removeTemporaryFiles removes each .tmp-* file and nothing else", 
     expect((await readdir(storeDir())).sort()).toEqual(before);
     expect(await new PatchStore(path.join(storeDir(), "none"), 1).removeTemporaryFiles()).toBe(0);
 });
+
+it("the stored blobs and the open uploads together stay inside the limit of the store: a body over its part is not written (final recheck, minor 2)", async () => {
+    t.ctx.config.maxStoreBytes = 5000;
+    const a = await takeUnit(t, t.ann), b = await takeUnit(t, t.bob);
+    expect((await upload(a.lease, Buffer.alloc(3000, 0x61))).status).toBe(200); // 3000 of 5000 are stored
+    const staged: [number, number | undefined][] = [];
+    const realStage = t.ctx.store.stage.bind(t.ctx.store);
+    t.ctx.store.stage = (body, max, soft) => {
+        staged.push([max, soft]);
+        return realStage(body, max, soft);
+    };
+    const refused = await upload(b.lease, Buffer.alloc(3000, 0x62)); // a new blob: 3000 + 3000 > 5000
+    expect(refused.status).toBe(507);
+    expect(refused.text).toMatch(/^store_full/);
+    expect(staged.map(([, soft]) => soft), "the hub writes at most the free part of the store (2000 bytes)").toEqual([2000]);
+    expect(await tmpBytes()).toBe(0);
+    // A blob that the store has: 3000 bytes again. It is over the free part, hashed and not written, and it passes.
+    expect((await upload(b.lease, Buffer.alloc(3000, 0x61))).status).toBe(200);
+    // A new blob that fits in the free part passes.
+    expect((await upload(b.lease, Buffer.alloc(1500, 0x63))).status).toBe(200);
+});
+
+it("PatchStore.stage hashes a body over its soft limit, writes no file for it, and commit works only for a blob that the store has", async () => {
+    const store = new PatchStore(storeDir(), 1024 * 1024);
+    const body = (bytes: Buffer) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(bytes)); c.close(); } });
+    const known = Buffer.alloc(500, 0x61);
+    const sha = await store.put(known);
+    const same = (await store.stage(body(known), 1000, 100))!;
+    expect(same).toMatchObject({ sha256: sha, bytes: 500, overflowed: true });
+    expect((await readdir(storeDir())).filter((name) => name.startsWith(".tmp-"))).toEqual([]);
+    await expect(same.commit()).resolves.toBeUndefined();
+    const fresh = (await store.stage(body(Buffer.alloc(500, 0x62)), 1000, 100))!;
+    expect(fresh.overflowed).toBe(true);
+    await expect(fresh.commit()).rejects.toMatchObject({ code: "store_full" });
+    expect(await store.has(fresh.sha256)).toBe(false);
+});

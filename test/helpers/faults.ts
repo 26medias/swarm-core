@@ -84,6 +84,28 @@ export function chainFailsOnce(
     });
 }
 
+/** The first `buildChain` and the first `buildCommit` say that the hub could not apply (a full disk): `fault`, not a conflict. */
+export function applyFaultsOnce(repo: RepositoryBackend): RepositoryBackend {
+    let chain = false;
+    let commit = false;
+    return wrapRepo(repo, {
+        async buildChain(base, items, options) {
+            if (!chain) {
+                chain = true;
+                return { ok: false, failedItem: 0, failedPatch: 0, fault: true };
+            }
+            return repo.buildChain(base, items, options);
+        },
+        async buildCommit(base, patches, message, options) {
+            if (!commit) {
+                commit = true;
+                return { ok: false, failedIndex: 0, fault: true };
+            }
+            return repo.buildCommit(base, patches, message, options);
+        },
+    });
+}
+
 /** The first `buildChain` says that the patch of the first item does not apply. */
 export const failsToApplyOnce = (repo: RepositoryBackend): RepositoryBackend => chainFailsOnce(repo, 0, 0);
 

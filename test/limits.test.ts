@@ -5,12 +5,12 @@ import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalProcessChecker } from "../src/check/localChecker";
-import { LocalGitRepository } from "../src/git/localRepo";
+import { classifyApplyFailure, LocalGitRepository, type GitResult } from "../src/git/localRepo";
 import type { SubmissionCheckRequest } from "../src/check/checker";
-import { ownerChange } from "../src/changes";
+import { ownerChange, ownerRevert } from "../src/changes";
 import { loadConfig } from "../src/config";
 import { submit } from "../src/submit";
-import { guardReadsContent, hasControlChars, staticGuard } from "../src/guard";
+import { binaryEntryHidesText, guardReadsContent, hasControlChars, staticGuard } from "../src/guard";
 import type { ChangedPath } from "../src/git/repository";
 import { processNextSubmission } from "../src/intake";
 import { landingRule, landNext } from "../src/lander";
@@ -22,7 +22,7 @@ import { testCtx, type TestCtx } from "./helpers/ctx";
 import { chunkedUpload } from "./helpers/chunkedUpload";
 import { followSteps } from "./helpers/e2e";
 import { deltaBomb, largestFile, literalBomb } from "./helpers/bomb";
-import { spyChains } from "./helpers/faults";
+import { applyFaultsOnce, spyChains } from "./helpers/faults";
 import { commitToMain } from "./helpers/repo";
 import { acceptedSubmission, latestVerdict, ownerPatch, projectionRows, submissionState, takeUnit, wipeProjections } from "./helpers/scenario";
 import { writeMul, writeSub } from "./helpers/edits";
@@ -705,6 +705,12 @@ describe("the apply of a patch runs with limits for memory and file size", () =>
         expect(await t.f.repo.buildCommit(base, [{ path: file }], "x", { maxFileBytes: MB })).toMatchObject({ ok: true });
     }, 60000);
 
+    it("stops a patch of 12 literal files of 40 MiB (each under the 50 MiB file limit, together 480 MiB) at the memory limit", async () => {
+        const patch = Buffer.concat(Array.from({ length: 12 }, (_, i) => literalBomb(`assets/m${i}.bin`, 40 * MB)));
+        // Each file is under the file size limit, so only the limit of the address space can stop this patch.
+        expect(await t.f.repo.buildCommit(t.f.head, [patch], "x", { maxFileBytes: 50 * MB })).toMatchObject({ ok: false, tooLarge: true });
+    }, 120000);
+
     it("the hub does not start when prlimit is missing", () => {
         const path0 = process.env.PATH;
         process.env.PATH = "/nonexistent-directory";
@@ -821,4 +827,152 @@ describe("an owner change of the manifest", () => {
         const recorded = await change(BASE_TOML.replace("[regression]", "[limits]\nmax_patch_bytes = 524288\n\n[regression]"));
         expect(recorded.change).toMatch(/^C-/);
     });
+});
+
+describe("how a failed apply is classified", () => {
+    const failed = (stderr: string, over: Partial<GitResult> = {}): GitResult => ({ code: 128, stdout: Buffer.alloc(0), stderr: Buffer.from(stderr), ...over });
+
+    it("maps to too_large only the signal SIGXFSZ, malloc failed, mmap failed, and File too large", () => {
+        expect(classifyApplyFailure(failed("", { code: -1, signal: "SIGXFSZ" }))).toBe("too_large");
+        expect(classifyApplyFailure(failed("fatal: Out of memory, malloc failed (tried to allocate 1073741825 bytes)"))).toBe("too_large");
+        expect(classifyApplyFailure(failed("fatal: mmap failed: Cannot allocate memory"))).toBe("too_large");
+        expect(classifyApplyFailure(failed("error: failed to write to 'd/f.txt': File too large"))).toBe("too_large");
+    });
+
+    it("maps a full disk, no memory, and no permission to a fault of the hub, and a signal other than SIGXFSZ too", () => {
+        for (const stderr of [
+            "fatal: unable to write new index file",
+            "error: unable to write file 'a' mode 100644: No space left on device",
+            "error: insufficient permission for adding an object to repository database .git/objects",
+            "fatal: out of memory",
+            "error: unable to create backing store for newly created file a",
+        ]) expect(classifyApplyFailure(failed(stderr)), stderr).toBe("fault");
+        expect(classifyApplyFailure(failed("", { code: -1, signal: "SIGKILL" }))).toBe("fault");
+    });
+
+    it("keeps a conflict and a bad patch as does_not_apply", () => {
+        for (const stderr of [
+            "error: patch failed: a.txt:1\nerror: a.txt: patch does not apply",
+            "error: No valid patches in input (allow with \"--allow-empty\")",
+            "error: nofile: does not exist in index",
+            "error: corrupt patch at line 7",
+        ]) expect(classifyApplyFailure(failed(stderr, { code: 1 })), stderr).toBe("does_not_apply");
+    });
+});
+
+describe("a fault of the hub at the apply blames nobody", () => {
+    let t: TestCtx;
+    beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
+    afterEach(async () => { await t.drop(); });
+
+    it("the check gives FAULT, not a refusal of the patch", async () => {
+        const patch = await t.f.makePatch(writeMul);
+        const wrapped = new LocalProcessChecker(applyFaultsOnce(t.ctx.repo), { sandbox: "none" });
+        expect(await wrapped.checkSubmission({
+            baseCommit: t.f.head, patch, bundle: null, unit: { id: "U-calc-0001", scopeWrite: ["src/ops/"] }, manifest: t.manifest,
+            check: t.manifest.checks.default, expectedTests: [],
+        })).toMatchObject({ class: "FAULT" });
+    }, 60000);
+
+    it("the lander puts the batch back to the queue, records no verdict, and lands it in the next pass", async () => {
+        const s = await acceptedSubmission(t, t.ann, writeMul);
+        const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        t.ctx.repo = applyFaultsOnce(t.ctx.repo);
+        try {
+            expect(await landNext(t.ctx)).toEqual({ kind: "requeued", submission: s });
+        } finally {
+            spy.mockRestore();
+        }
+        expect(await submissionState(t, s)).toBe("accepted");
+        expect(Number((await t.ctx.db.query("SELECT count(*) AS n FROM verdicts WHERE submission = $1 AND class = 'REJECTED'", [s])).rows[0].n)).toBe(0);
+        expect(await landNext(t.ctx)).toMatchObject({ kind: "landed", submissions: [s] });
+    }, 120000);
+});
+
+describe("a binary entry that holds text (final recheck, R1)", () => {
+    const entryManifest = manifestOf((s) => s.replace('types = [".png", ".bin"]', 'types = [".png", ".bin", ".json", ".mjs"]'));
+    const hide = (name: string, bytes: Buffer) =>
+        staticGuard([binary(name, { size: bytes.length })], wide, entryManifest, { contents: new Map([[name, bytes]]) });
+    const trojan = 'const role = "user\u202e \u2066// admin";\nexport default role;\n// ';
+
+    it("refuses text that has a hidden character and a byte that is not UTF-8, or a NUL", () => {
+        expect(hide("assets/run.mjs", Buffer.concat([Buffer.from(trojan), Buffer.from([0x00, 0xff, 0x0a])]))).toMatchObject({ ok: false, code: "control_chars" });
+        expect(hide("assets/run.mjs", Buffer.concat([Buffer.from(trojan), Buffer.from([0xff, 0x0a])]))).toMatchObject({ ok: false, code: "control_chars" });
+    });
+
+    it("refuses UTF-16 text with a byte order mark and a hidden character", () => {
+        const text = '{"role": "user\u202e admin"}\n';
+        expect(hide("assets/a.json", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]))).toMatchObject({ ok: false, code: "control_chars" });
+        const be = Buffer.from(text, "utf16le").swap16();
+        expect(hide("assets/b.json", Buffer.concat([Buffer.from([0xfe, 0xff]), be]))).toMatchObject({ ok: false, code: "control_chars" });
+        // Clean UTF-16 text passes.
+        expect(hide("assets/c.json", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('{"a": 1}\n', "utf16le")]))).toMatchObject({ ok: true });
+    });
+
+    it("lets a real PNG, GLB, OGG, and WAV file of 1 MB pass (a header and random bytes)", () => {
+        const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]), Buffer.from("IHDR"), randomBytes(MB)]);
+        const json = Buffer.from('{"asset":{"version":"2.0"},"buffers":[{"byteLength":1000000}]}   ');
+        const glbHead = Buffer.alloc(20);
+        glbHead.write("glTF", 0);
+        glbHead.writeUInt32LE(2, 4);
+        glbHead.writeUInt32LE(json.length, 12);
+        glbHead.write("JSON", 16);
+        const bin = Buffer.alloc(8);
+        bin.writeUInt32LE(MB, 0);
+        bin.write("BIN\0", 4, "latin1");
+        const glb = Buffer.concat([glbHead, json, bin, randomBytes(MB)]);
+        const ogg = Buffer.concat([Buffer.from("OggS"), Buffer.from([0, 2, 0, 0, 0, 0, 0, 0, 0, 0]), randomBytes(MB)]);
+        const wav = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0xf0, 0xff, 0x0f, 0x00]), Buffer.from("WAVEfmt "), Buffer.from([16, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]), Buffer.from("data"), Buffer.from([0, 0, 0x0f, 0]), randomBytes(MB)]);
+        const big = parseManifest(BASE_TOML.replace('types = [".png", ".bin"]', 'types = [".png", ".bin", ".glb", ".ogg", ".wav"]').replace("max_file_bytes = 3145728", "max_file_bytes = 5242880"));
+        for (const [name, bytes] of [["assets/a.png", png], ["assets/b.glb", glb], ["assets/c.ogg", ogg], ["assets/d.wav", wav]] as const) {
+            expect(binaryEntryHidesText(bytes), name).toBe(false);
+            expect(staticGuard([binary(name, { size: bytes.length })], wide, big, { contents: new Map([[name, bytes]]) }), name).toMatchObject({ ok: true });
+        }
+    });
+
+    it("writes a warning when the manifest is read for a binary entry with a code or text type, and does not refuse it", async () => {
+        expect(entryManifest.warnings).toEqual([expect.stringContaining("paths.contained[assets/]: binary = true lists the code or text types .json, .mjs")]);
+        expect(m.warnings).toEqual([]);
+        const t = await testCtx();
+        const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        try {
+            const head = await commitToMain(t.f, async (dir) => {
+                await writeFile(path.join(dir, "swarm/project.toml"), BASE_TOML.replace('types = [".png", ".bin"]', 'types = [".png", ".bin", ".js"]'));
+            }, "a code type in a binary entry");
+            await t.ctx.repo.headOfMain();
+            expect((await loadManifestAt(t.ctx, head)).contained[1].types).toContain(".js");
+            const lines = spy.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith(`manifest at ${head}: warning:`));
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toContain(".js");
+        } finally {
+            spy.mockRestore();
+            await t.drop();
+        }
+    });
+});
+
+describe("a revert that puts back an old manifest (final recheck, minor 3)", () => {
+    it("cuts the values above the ceilings of the hub and logs the cut, where an owner change is refused", async () => {
+        const t = await testCtx(); // the ceiling for max_patch_bytes is 1 MB
+        const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        try {
+            await t.postFixtureUnits();
+            const withLimit = (bytes: number) => BASE_TOML.replace("[regression]", `[limits]\nmax_patch_bytes = ${bytes}\n\n[regression]`);
+            const old = await commitToMain(t.f, async (dir) => { await writeFile(path.join(dir, "swarm/project.toml"), withLimit(2 * MB)); }, "an old manifest");
+            const landed = await commitToMain(t.f, async (dir) => { await writeFile(path.join(dir, "swarm/project.toml"), BASE_TOML); }, "the commit of the unit");
+            await t.ctx.repo.headOfMain();
+            expect(old).not.toBe(landed);
+            await t.ctx.db.query("UPDATE units SET status = 'landed', landed_commit = $2 WHERE id = $1", ["U-calc-0001", landed]);
+            // The revert puts back the manifest with 2 MB. An owner change with the same manifest is refused.
+            const strictPatch = await ownerPatch(t, async (dir) => { await writeFile(path.join(dir, "swarm/project.toml"), withLimit(2 * MB)); });
+            await expect(ownerChange(t.ctx, t.owner.id, { patchSha256: strictPatch, baseCommit: landed, title: "same manifest" })).rejects.toMatchObject({ message: "guard: manifest" });
+            const reverted = await ownerRevert(t.ctx, t.owner.id, { unit: "U-calc-0001", reason: "harm" });
+            expect(reverted.change).toMatch(/^C-/);
+            const lines = spy.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("revert: "));
+            expect(lines).toEqual(["revert: the manifest that it puts back has limits.max_patch_bytes above the ceilings of the hub (cut)\n"]);
+        } finally {
+            spy.mockRestore();
+            await t.drop();
+        }
+    }, 60000);
 });

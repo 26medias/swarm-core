@@ -25,6 +25,17 @@ const UNIQUE_VIOLATION = "23505";
  */
 const STORE_LOCK = "hashtext('swarm.store:' || current_schema())";
 
+/** The bytes of the uploaded blobs that count against the limit of the store (the blobs of finished submissions do not). */
+export async function storedBytes(db: pg.Pool | pg.PoolClient): Promise<number> {
+    const result = await db.query(
+        `SELECT coalesce(sum(bytes), 0) AS b
+         FROM (SELECT DISTINCT ON (patch_sha256) patch_sha256, bytes FROM uploads) AS blobs
+         WHERE NOT EXISTS (SELECT 1 FROM submissions s
+                           WHERE s.patch_sha256 = blobs.patch_sha256 AND s.state IN ('landed', 'rejected'))`,
+    );
+    return Number(result.rows[0].b);
+}
+
 /**
  * Stores the patch of a lease. It needs an active lease and renews it. The operational table `uploads` keeps
  * one row for each blob of the lease. A lease can upload at most `maxLeaseUploads` blobs and
@@ -63,12 +74,7 @@ async function storeForLease(ctx: Ctx, token: string, patch: Buffer | StagedBlob
             if (!stored.rowCount) {
                 // The blob of a landed or rejected submission stays on disk as the record of the check. It does
                 // not count against the limit.
-                const total = (await tx.query(
-                    `SELECT coalesce(sum(bytes), 0) AS b
-                     FROM (SELECT DISTINCT ON (patch_sha256) patch_sha256, bytes FROM uploads) AS blobs
-                     WHERE NOT EXISTS (SELECT 1 FROM submissions s
-                                       WHERE s.patch_sha256 = blobs.patch_sha256 AND s.state IN ('landed', 'rejected'))`,
-                )).rows[0].b;
+                const total = await storedBytes(tx);
                 if (total + size > maxStoreBytes) {
                     throw new DomainError("store_full", `the patch store holds at most ${maxStoreBytes} bytes`);
                 }
@@ -217,6 +223,7 @@ export async function submit(
         if (patch === null) throw new DomainError("patch", "the patch is not in the store");
         const manifest = await loadManifestAt(ctx, lease.baseCommit);
         const built = await ctx.repo.buildCommit(lease.baseCommit, [patch], "late submission", { maxFileBytes: maxApplyFileBytes(manifest) });
+        if (!built.ok && built.fault) throw new Error("the hub could not apply the patch (a fault of the hub, not of the patch)");
         if (!built.ok) {
             throw built.tooLarge
                 ? new DomainError("too_large", "the patch needs more memory or file space than the limits allow")

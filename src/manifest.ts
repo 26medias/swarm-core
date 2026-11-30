@@ -2,6 +2,11 @@ import { parse } from "smol-toml";
 import * as z from "zod/v4";
 import { normalizePrefix } from "./scope";
 
+/** The types of code and text. A binary entry that lists one of them is a warning: the file is read as text there. */
+export const TEXT_OR_CODE_TYPES: readonly string[] = [
+    ".js", ".mjs", ".cjs", ".ts", ".json", ".toml", ".yaml", ".yml", ".sh", ".py", ".html", ".css", ".md", ".txt",
+];
+
 /** The default of `[limits] max_file_bytes`: the largest text file of a patch (5 MB). */
 export const DEFAULT_MAX_FILE_BYTES = 5242880;
 /** The default of `[limits] max_patch_bytes`, and the default ceiling of the hub (`SWARM_MAX_PATCH_BYTES`): 200 MB. */
@@ -66,6 +71,8 @@ export interface Manifest {
     limits: ManifestLimits;
     /** The names of the values that the parse cut to a ceiling of the hub, for the log. Empty when no value was cut. */
     cuts: string[];
+    /** Warnings for the log, for example a binary entry that lists a code or text type. Not errors. */
+    warnings: string[];
     checks: Record<string, CheckDefinition>;
     regressionCheck: string;
 }
@@ -211,6 +218,12 @@ export function parseManifest(tomlText: string, opts: ParseOptions = {}): Manife
         })),
         limits: { maxFileBytes, maxPatchBytes },
         cuts,
+        warnings: d.paths.contained.flatMap((c) => {
+            const text = c.binary === true ? c.types.filter((type) => TEXT_OR_CODE_TYPES.includes(type.toLowerCase())) : [];
+            return text.length === 0
+                ? []
+                : [`paths.contained[${c.prefix}]: binary = true lists the code or text types ${text.join(", ")} (a file of these types is read as text)`];
+        }),
         checks,
         regressionCheck: d.regression.check,
     };

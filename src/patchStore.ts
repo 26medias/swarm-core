@@ -12,6 +12,8 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 export interface StagedBlob {
     sha256: string;
     bytes: number;
+    /** True when the body went over `softMax`: the hub counted and hashed the rest, and wrote no file for it. */
+    overflowed: boolean;
     /** Moves the file to its name in the store (the rename is atomic). A second call, or a call after `discard`, does nothing. */
     commit(): Promise<void>;
     /** Removes the temporary file. A call after `commit`, or a second call, does nothing. */
@@ -42,8 +44,12 @@ export class PatchStore {
      * Writes a body to a temporary file as it arrives, and counts and hashes it on the way. The memory use does
      * not depend on the size of the body. When the body has more than `max` bytes (or more than the limit of the
      * store), it stops the read, removes the file, and returns null.
+     * `softMax` (default `max`) limits the bytes that the hub writes to the temporary file. A body that goes over it is
+     * still counted and hashed up to `max`, but the file is removed and nothing more is written. The blob is then
+     * `overflowed`: `commit` works only when the store already has these bytes (a blob that the store has adds no
+     * bytes), else it throws `store_full`.
      */
-    async stage(body: ReadableStream<Uint8Array> | null, max: number): Promise<StagedBlob | null> {
+    async stage(body: ReadableStream<Uint8Array> | null, max: number, softMax: number = max): Promise<StagedBlob | null> {
         const limit = Math.min(max, this.maxBytes);
         await mkdir(this.dir, { recursive: true });
         const temporary = path.join(this.dir, `.tmp-${randomUUID()}`);
@@ -51,6 +57,7 @@ export class PatchStore {
         const hash = createHash("sha256");
         let total = 0;
         let done = false;
+        let overflowed = false;
         const discard = async (): Promise<void> => {
             if (done) return;
             done = true;
@@ -64,17 +71,23 @@ export class PatchStore {
                 total += chunk.value.byteLength;
                 if (total > limit) {
                     await reader?.cancel().catch(() => {});
-                    await file.close();
+                    await file.close().catch(() => {});
                     await discard();
                     return null;
                 }
                 hash.update(chunk.value);
+                if (!overflowed && total > softMax) {
+                    overflowed = true;
+                    await file.close();
+                    await unlink(temporary).catch(() => {});
+                }
+                if (overflowed) continue;
                 let offset = 0;
                 while (offset < chunk.value.byteLength) {
                     offset += (await file.write(chunk.value, offset, chunk.value.byteLength - offset)).bytesWritten;
                 }
             }
-            await file.close();
+            if (!overflowed) await file.close();
         } catch (error) {
             await file.close().catch(() => {});
             await discard();
@@ -84,9 +97,14 @@ export class PatchStore {
         return {
             sha256,
             bytes: total,
+            overflowed,
             commit: async () => {
                 if (done) return;
                 done = true;
+                if (overflowed) {
+                    if (!(await this.has(sha256))) throw new DomainError("store_full", "the open uploads fill the part of the store that is free");
+                    return;
+                }
                 await rename(temporary, path.join(this.dir, sha256));
             },
             discard,
