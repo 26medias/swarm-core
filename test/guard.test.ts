@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { DomainError } from "../src/errors";
 import type { ChangedPath } from "../src/git/repository";
-import { staticGuard } from "../src/guard";
+import { classifyPath, hasControlChars, hasHiddenNameChars, staticGuard } from "../src/guard";
 import { parseManifest } from "../src/manifest";
 import { normalizePrefix, prefixMatches, scopesOverlap } from "../src/scope";
 
@@ -106,4 +106,117 @@ it("accepts a size of exactly MAX_FILE_BYTES", () => {
 it("refuses a regression check named like a property of Object.prototype", () => {
     const bad = readFileSync("fixtures/calc/swarm/project.toml", "utf8").replace('check = "default"', 'check = "toString"');
     expect(() => parseManifest(bad)).toThrow(/regression/);
+});
+
+const wide = { scopeWrite: ["src/ops/", "data/", "bin/", "lib/"] };
+
+it("parses the path classes of the fixture manifest", () => {
+    expect(m.forbiddenNames).toContain("build.rs");
+    expect(m.forbiddenNames).toContain("GNUmakefile");
+    expect(m.protectedPaths).toEqual(["bin/"]);
+    expect(m.contained).toEqual([{ prefix: "data/", types: [".json"] }]);
+});
+
+it.each([
+    [`contained = [{ prefix = "data/" }]`, /paths\.contained/],
+    [`contained = [{ prefix = "data/", types = ["json"] }]`, /paths\.contained/],
+])("refuses the manifest line %s", (line, error) => {
+    const text = readFileSync("fixtures/calc/swarm/project.toml", "utf8").replace(/^contained = .*$/m, line);
+    expect(() => parseManifest(text)).toThrow(error);
+});
+
+it.each([
+    ["swarm/check.mjs", "forbidden"],
+    ["src/ops/package.json", "forbidden"],
+    ["src/ops/x/Package.json", "forbidden"],
+    ["lib/.claude/settings.json", "forbidden"],
+    ["tests/base/add.test.mjs", "judge"],
+    ["bin/calc.mjs", "protected"],
+    ["data/a.json", "contained"],
+    ["src/ops/add.mjs", "native"],
+    ["README.md", "native"],
+])("classifies %s as %s", (path, pathClass) => {
+    expect(classifyPath(path, m)).toBe(pathClass);
+});
+
+it.each([
+    ["src/ops/deep/package.json", "forbidden_name"],
+    ["src/ops/x/Package.json", "forbidden_name"],
+    ["src/ops/makefile", "forbidden_name"],
+    ["src/ops/GNUmakefile", "forbidden_name"],
+    ["src/ops/build.rs", "forbidden_name"],
+    ["lib/.claude/settings.json", "forbidden_name"],
+    ["lib/x/Makefile", "forbidden_name"],
+    ["src/ops/a\u202Eb.mjs", "forbidden_path"],
+    ["src/ops/a\nb.mjs", "forbidden_path"],
+    ["data/level.js", "file_type"],
+    ["data/deep/level.JSON", "file_type"],
+])("refuses %j with %s", (path, code) => {
+    expect(staticGuard([add(path)], wide, m)).toEqual({ ok: false, reason: "guard", code, path });
+});
+
+it.each([
+    [["data/level.json"], "contained"],
+    [["src/ops/mul.mjs"], "native"],
+    [["data/a.json", "src/ops/mul.mjs"], "native"],
+    [["bin/calc.mjs", "data/a.json"], "protected"],
+])("records the strictest class of %j as %s", (paths, pathClass) => {
+    expect(staticGuard(paths.map((p) => add(p)), wide, m)).toEqual({ ok: true, pathClass });
+});
+
+it("permits the delete of a file whose type the contained path does not permit", () => {
+    expect(staticGuard([add("data/old.txt", { status: "D", mode: "000000" })], wide, m)).toEqual({ ok: true, pathClass: "contained" });
+});
+
+it.each([
+    ["a right-to-left override", Buffer.from("a\u202Eb\n")],
+    ["a zero-width space", Buffer.from("a\u200Bb\n")],
+    ["a soft hyphen", Buffer.from("a\u00ADb\n")],
+    ["an Arabic letter mark", Buffer.from("a\u061Cb\n")],
+    ["a line separator", Buffer.from("a\u2028b\n")],
+    ["a Hangul filler letter", Buffer.from("const a\u{3164} = 1;\n")],
+    ["a leading byte order mark", Buffer.from("\uFEFFexport default 1;\n")],
+    ["an escape character", Buffer.from("a\u001b[31mb\n")],
+    ["bytes that are not UTF-8", Buffer.from([0x61, 0xff, 0x0a])],
+])("refuses a text file with %s", (_name, content) => {
+    const contents = new Map([["src/ops/mul.mjs", content]]);
+    expect(staticGuard([add("src/ops/mul.mjs")], wide, m, { contents }))
+        .toEqual({ ok: false, reason: "guard", code: "control_chars", path: "src/ops/mul.mjs" });
+});
+
+it("accepts tabs, carriage returns, a no-break space, and accented letters", () => {
+    const contents = new Map([["src/ops/mul.mjs", Buffer.from("a\tb\r\n\u00A0\u00E9\n")]]);
+    expect(staticGuard([add("src/ops/mul.mjs")], wide, m, { contents })).toEqual({ ok: true, pathClass: "native" });
+});
+
+it("lets an owner change touch judge and forbidden paths, and keeps the other rules", () => {
+    const none = { scopeWrite: [] };
+    expect(staticGuard([add("swarm/project.toml", { status: "M" }), add("tests/base/x.test.mjs")], none, m, { owner: true }))
+        .toEqual({ ok: true, pathClass: "forbidden" });
+    expect(staticGuard([add("tests/base/x.test.mjs")], none, m, { owner: true })).toEqual({ ok: true, pathClass: "judge" });
+    expect(staticGuard([add("src/link", { mode: "120000" })], none, m, { owner: true })).toMatchObject({ ok: false, code: "bad_mode" });
+    expect(staticGuard([add("src/a\u202Eb")], none, m, { owner: true })).toMatchObject({ ok: false, code: "forbidden_path" });
+    expect(staticGuard([], none, m, { owner: true })).toMatchObject({ ok: false, code: "empty_diff" });
+});
+
+it.each([
+    ["U+00AD", "\u00AD"], ["U+061C", "\u061C"], ["U+180E", "\u180E"], ["U+2028", "\u2028"], ["U+2029", "\u2029"],
+    ["U+3164", "\u3164"], ["U+115F", "\u115F"], ["U+1160", "\u1160"], ["U+FFA0", "\uFFA0"], ["U+202E", "\u202E"],
+    ["U+200B", "\u200B"], ["U+200D", "\u200D"], ["U+2066", "\u2066"], ["U+0000", "\0"], ["U+001B", "\x1b"],
+    ["U+007F", "\x7f"], ["U+0085", "\u0085"], ["U+000B", "\x0b"], ["U+000C", "\x0c"],
+])("hasControlChars refuses %s and hasHiddenNameChars refuses it in a name", (_n, ch) => {
+    expect(hasControlChars(Buffer.from(`a${ch}b`))).toBe(true);
+    expect(hasHiddenNameChars(`src/a${ch}b`)).toBe(true);
+});
+
+it("hasControlChars passes tab, LF, CR, e acute, space, no-break space, and a CJK letter; a name refuses tab, LF, CR", () => {
+    expect(hasControlChars(Buffer.from("a\tb\nc\rd \u00E9\u00A0\u4E2D"))).toBe(false);
+    for (const ch of ["\t", "\n", "\r"]) expect(hasHiddenNameChars(`src/a${ch}b`)).toBe(true);
+    for (const p of ["src/ops/a b.mjs", "src/\u00E9.mjs"]) expect(hasHiddenNameChars(p)).toBe(false);
+});
+
+it("refuses a name that has a zero width joiner, in each path class", () => {
+    for (const p of ["src/ops/a\u200Db.mjs", "data/a\u200Cb.json", "bin/a\u200Db"]) {
+        expect(staticGuard([add(p)], wide, m)).toMatchObject({ ok: false, code: "forbidden_path", path: p });
+    }
 });

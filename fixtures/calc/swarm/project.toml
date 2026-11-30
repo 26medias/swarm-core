@@ -6,9 +6,12 @@ judge_root = "tests"
 
 [paths]
 forbidden = ["swarm/", ".github/", "package.json", "package-lock.json", ".gitattributes", ".gitmodules"]
+forbidden_names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    ".npmrc", "build.rs", "Cargo.toml", "Cargo.lock", "Makefile", "GNUmakefile", "binding.gyp", ".claude",
+    ".mcp.json", "CLAUDE.md", "AGENTS.md", ".gitattributes", ".gitmodules"]
 judge = ["tests/"]
-protected = []
-contained = []
+protected = ["bin/"]
+contained = [{ prefix = "data/", types = [".json"] }]
 
 [checks.default]
 image = "node:24-slim"
