@@ -198,3 +198,11 @@ it("puts the submission back in queued with no fault when the hub stops during t
     expect(last).toEqual({ type: "submission.requeued", data: { cause: "restart" } });
     expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: s.submission, verdict: "ACCEPTED" });
 });
+
+it("gives the author the path class of the patch in the status", async () => {
+    const { ctx, f, ann } = t;
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    await processNextSubmission(ctx);
+    const st = await status(ctx, ann.id, s.session, { submissionId: s.submission });
+    expect(st.submissions[0].verdict).toMatchObject({ class: "ACCEPTED", pathClass: "native" });
+});

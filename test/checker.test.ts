@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -221,4 +221,38 @@ describe("the read of the verdict file (m1)", () => {
     it("still refuses a regular verdict file that is larger than the limit", async () => {
         expect(await verdictOf(`head -c 4194305 /dev/zero > "$SWARM_VERDICT_FILE"`)).toMatchObject({ failures: [{ name: "verdict_invalid" }] });
     });
+});
+
+it("refuses a new text file with a hidden character, before any project code runs", async () => {
+    const patch = await t.f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/mul.mjs"), "export default (a, b) => a * b; // \u202E\n");
+    });
+    expect(await t.ctx.checker.checkSubmission(req(patch)))
+        .toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "control_chars" });
+});
+
+it("refuses a modified text file with a hidden character", async () => {
+    const patch = await t.f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/add.mjs"), "export default (a, b) => a + b; // \u202E\n");
+    });
+    const v = await t.ctx.checker.checkSubmission(req(patch, { unit: { id: "U-calc-0003", scopeWrite: ["src/ops/"] }, bundle: null }));
+    expect(v).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "control_chars" });
+});
+
+it("refuses a dependency manifest deep in the scope", async () => {
+    const patch = await t.f.makePatch(async (dir) => {
+        await mkdir(join(dir, "src/ops/deep"), { recursive: true });
+        await writeFile(join(dir, "src/ops/deep/package.json"), "{}\n");
+    });
+    const v = await t.ctx.checker.checkSubmission(req(patch, { unit: { id: "U-calc-0003", scopeWrite: ["src/ops/"] }, bundle: null }));
+    expect(v).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "forbidden_name" });
+});
+
+it("reports the class of a patch on a contained path", async () => {
+    const patch = await t.f.makePatch(async (dir) => {
+        await mkdir(join(dir, "data"), { recursive: true });
+        await writeFile(join(dir, "data/level.json"), "{}\n");
+    });
+    const v = await t.ctx.checker.checkSubmission(req(patch, { unit: { id: "U-calc-0005", scopeWrite: ["data/"] }, bundle: null }));
+    expect(v).toMatchObject({ class: "ACCEPTED", pathClass: "contained" });
 });

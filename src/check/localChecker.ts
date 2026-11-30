@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { RepositoryBackend } from "../git/repository";
-import { staticGuard } from "../guard";
+import { MAX_FILE_BYTES, staticGuard } from "../guard";
 import type { CheckDefinition } from "../manifest";
 import type { CheckerBackend, SubmissionCheckRequest } from "./checker";
 import { cleanLog, parseVerdictFile, type VerdictRecord } from "./verdict";
@@ -378,7 +378,14 @@ export class LocalProcessChecker implements CheckerBackend {
         const built = await this.repo.buildCommit(req.baseCommit, [req.patch], "check");
         if (!built.ok) return refused({ reason: "guard", guardCode: "does_not_apply" });
         const changes = await this.repo.diffPaths(req.baseCommit, built.commit);
-        const guard = staticGuard(changes, req.unit, req.manifest);
+        // The guard reads the content of each added or modified text file. This is a read of Git objects only.
+        const contents = new Map<string, Buffer>();
+        for (const c of changes) {
+            if ((c.status !== "A" && c.status !== "M") || c.mode !== "100644" || c.binary || c.size > MAX_FILE_BYTES) continue;
+            const content = await this.repo.readFile(built.commit, c.path);
+            if (content !== null) contents.set(c.path, content);
+        }
+        const guard = staticGuard(changes, req.unit, req.manifest, { contents });
         if (!guard.ok) return refused({ reason: guard.reason, guardCode: guard.code });
         let commit = built.commit;
         if (req.bundle !== null) {
