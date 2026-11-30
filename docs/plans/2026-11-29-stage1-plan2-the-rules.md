@@ -20,18 +20,25 @@ new backend. Plan 3 adds the GitHub backends behind the same interfaces.
 8.3, 10 (rules 6 and 7), 11.2 (steps 3 and 6), 11.3, 11.4, 12.1 to 12.4, 12.6 (private project), 14.2,
 and the stage 1 exit tests of section 17. Executors read the spec sections that a task names.
 
-**Base:** this revision is written against the code of plan 1 at commit `90dad10` of the branch
-`plan1-walking-skeleton` (after the merge `17ee2d2` of the two review repairs). The author read `src/`,
-the migrations 001 to 008, the test helpers, and the reports of Tasks 7 to 13, the two reviews, and the two
-repairs. Names, signatures, tables, and events in this plan are those of that code.
+**Base:** the head of `plan1-walking-skeleton` after the repair pass of the final review. The author read
+the code at `d48ba36` and the commits of the repair pass up to `df6bfce` (`294d0af`, `dd2855f`, `55cb4eb`,
+`3d3595e`, `df6bfce`). Names, signatures, tables, and events in this plan are those of that code. The items
+of the repair pass that were still in progress are in "What plan 2 starts from", each marked "(decided;
+verify at the start of the task)".
 
-**Runs for this plan:** the author ran the technical claims marked "(run)" in a scratch directory on
-2026-11-29: the TOML form of the manifest, the strict UTF-8 decode and the refused characters, the Git
-commands of a chain and of a revert patch (also with `--end-of-options`), the forged patch and the
-judge-file writer against the fixture check, the ctime rule of the tool chain, the image id of a Docker
-image (a run by id, a re-tag that changes the id, an offline `docker build` of a second image), the SQL of
-the base-check cache and of the stop, the ordered search, and a `tsx` child process. Claims marked **NOT
-TRACED** depend on code that is not in the tree yet, or on a run that nobody made.
+**Gate 2:** a reviewer ran the claims of this plan against `d48ba36`
+(`.superpowers/sdd/2026-11-29-stage1-plan1-walking-skeleton/gate2-plan2.md`). This revision repairs its 2
+blockers, 8 major findings, and the minor findings, and applies its 4 splits.
+
+**Runs for this plan:** the author ran the claims marked "(run)" in a scratch clone at `d48ba36` on
+2026-11-29: the TOML form of the manifest; the hidden-character rule and the name rule of Task 1 against
+each character and name of the gate report; the Git commands of a chain and of a revert patch; the forged
+patch and the judge-file writer against the fixture check; the ctime rule of the tool chain with a
+same-size rewrite; the image id of a Docker image; the SQL of the base-check cache and of the stop; the
+ordered search; a `tsx` child process; the lock order of Task 5 (old order: `deadlock detected`; new order:
+pass); and the plan 1 tests that Tasks 3, 7, 8, and 10 break (the experiments are in the table "Edits to
+plan 1 tests"). Claims that the gate reviewer ran say so. Claims marked **NOT TRACED** depend on a run that
+nobody made.
 
 ## The three plans of stage 1
 
@@ -49,7 +56,7 @@ TRACED** depend on code that is not in the tree yet, or on a run that nobody mad
   counts only accounts of trust level 1 or higher, and stage 1 has no trust levels (all accounts are level
   0). Thus stage 1 has no automatic cause of `paused`. The owner starts it (Task 5).
 - Review, the envelope, the escape check of contained paths, trust levels, points, bans, the passkey page,
-  the launcher. The revert of Task 10 does not remove points, because points do not exist yet.
+  the launcher. The revert of Task 13 does not remove points, because points do not exist yet.
 
 ## What plan 2 starts from
 
@@ -57,18 +64,40 @@ Plan 1 ends with a list of simplifications. The reviews of plan 1 already remove
 
 | Plan 1 simplification | Status now | Task |
 |---|---|---|
-| A rejection frees the unit at once (no repair window) | Still true (`verdict.recorded` sets the unit `ready`) | 6 |
-| An expired lease cannot submit | Still true | 6 |
-| A fault is retried 2 times with no run on the base | Still true. An exception of the checker already counts as a fault (`exceptionFault` in `src/intake.ts`) | 7 |
-| The `INCONCLUSIVE` class does not exist | Still true | 9 |
+| A rejection frees the unit at once (no repair window) | Still true (`verdict.recorded` sets the unit `ready`) | 7 |
+| An expired lease cannot submit | Still true | 7 |
+| A fault is retried 2 times with no run on the base | Still true. An exception of the checker already counts as a fault (`exceptionFault` in `src/intake.ts`) | 8 |
+| The `INCONCLUSIVE` class does not exist | Still true | 11 |
 | The guard has no file-type rules and no names at any depth | Still true | 1, 2 |
 | `expected_tests` does not exist | Still true. A run with no `passed` test is already `REJECTED` (`verdict_no_passed`) | 3, 4 |
 | The hashes of the judge files are not compared before and after a run | Still true | 4 |
-| The batch size is 1 | Still true. The lander already holds one advisory lock for each pass, builds on `known_head`, reconciles strictly, rejects `bundle_conflict` and `lander_input`, and judges a faulting run by the head alone | 9 |
-| No stop, no revert, no owner change through the lander | Still true | 5, 10, 11 |
+| The batch size is 1 | Still true. The lander already holds one advisory lock for each pass, builds on `known_head`, reconciles strictly, rejects `bundle_conflict` and `lander_input`, and judges a faulting run by the head alone | 10, 11 |
+| No stop, no revert, no owner change through the lander | Still true | 5, 6, 12, 13, 14 |
 | A missing verdict file blames the patch | Kept on purpose. The base passes its regression gate (main only moves on a passing gate), so a missing file comes from the patch. A command that cannot start gives `FAULT` | — |
-| The checker runs with no container, and project code can read the nonce | **Done in plan 1** (repair 2): `LocalProcessChecker(repo, { sandbox: "docker" \| "none" })`, default `docker`; `testCtx` uses `none` | — |
+| The checker runs with no container, and project code can read the nonce | **Done in plan 1** (repair 2): `LocalProcessChecker(repo, { sandbox: "docker" \| "none" })`, default `docker`, `SWARM_CHECK_SANDBOX` in `loadConfig`; `testCtx` uses `none` | — |
 | `swarm_context` reads only files of the repository; one project per hub | Plan 3; stage 4 | — |
+
+Facts of the repair pass after the final review of plan 1. The first three are committed (read):
+
+- Step line 1 of `workTreeSteps` clones into `<unit id>-<lease seq>` (`dd2855f`); `WorkTreeStepsInput` has
+  the field `leaseSeq`; `followSteps` in `test/helpers/e2e.ts` works in `<dir>/<unit id>-<lease seq>` and
+  returns that path as `work`.
+- Step line 6 quotes each argument of the check command for a POSIX shell (`shellQuote`, `55cb4eb`).
+- `runWorker` calls `requeueStuck(ctx, 600)` in each pass, not only at the start (`294d0af`).
+- (decided; verify at the start of the task) Migration 009 is an operational table of the uploads of each
+  lease. The upload route has limits: 20 uploads and 8 MB for each lease (`DomainError("upload_limit")`,
+  HTTP 429), and a total limit of the store (`store_full`, HTTP 507). When a lease ends, the hub removes the
+  blobs that the lease uploaded and that no submission references. The blob of a submission is never
+  removed. (Task 7 depends on the moment of this cleanup for an expired lease.)
+- (decided; verify at the start of the task) The checker watches the disk use of its two bind mounts. Over
+  the limit it kills the container, and the result is the class and the reason of the time limit
+  (`REJECTED` `resource`) with the failure `disk_limit`. The work directory stays a bind mount that the hub
+  reads after the run.
+- (decided; verify at the start of the task) Each check container has the labels `swarm-core.check=1` and
+  `swarm-core.hub=<id>`. `serve` holds the lock file `hub.lock` in the data directory and removes the
+  labelled containers of its own hub at the start.
+- (decided; verify at the start of the task) The verdict file is opened with `O_NOFOLLOW` and must be a
+  regular file.
 
 ## Global Constraints
 
@@ -107,7 +136,7 @@ Created by the reviews of plan 1, and binding:
   code records `verdict.recorded` with `record()` alone.
 - **Each commit argument of the repository backend is a full 40-character id.** Each method of
   `LocalGitRepository` calls `assertCommit` first and puts `--end-of-options` before each revision. The new
-  methods of Task 8 obey the same rule. A test passes `headOfMain()`, a commit from the backend, or a
+  methods of Task 9 obey the same rule. A test passes `headOfMain()`, a commit from the backend, or a
   `known_head`, never `main` or `HEAD`.
 - **Each check definition has an image** (`CheckDefinition.image`, required). A manifest in a test has
   `image` in each `[checks.<name>]`, and a `CheckDefinition` literal in a test has `image: "node:24-slim"`.
@@ -119,25 +148,33 @@ Created by the reviews of plan 1, and binding:
 
 New in this plan:
 
-- **Migrations are numbered after 008.** This plan adds 009 to 014.
+- **Migrations are numbered after 009.** Plan 1's repair pass takes 009 (an operational table of the
+  uploads of each lease). This plan adds 010 to 018.
 - **Start values live in one file,** `src/limits.ts` (Task 5): `REPAIR_WINDOW_S = 1800`,
-  `WAIT_FOR_HUMAN_S = 259200`, `SUSPECT_S = 1209600`, `BATCH_MAX = 20`, `STOP_RETRY_AFTER_S = 300`. The
-  fault limit stays `MAX_FAULTS = 2` in `src/intake.ts`. The code that records an event computes each
-  deadline and puts it in the event data (as plan 1 does with `hardDeadline`). A projection never applies
-  a rule of time.
-- **One project lock for the desk.** Each transaction that grants a lease, starts or ends a stop, takes a
-  late submission, or opens or closes a hold, starts with `SELECT pg_advisory_xact_lock(hashtext($1))`
-  with the project id, the exact statement of `next` in `src/desk.ts` (`lockProject`, Task 5). Reason:
-  these operations change scope locks, and two of them must never interleave (spec 10 rule 3). The lander
-  keeps its own session lock for each pass (`LANDER_LOCK` in `src/lander.ts`, its key has the schema).
+  `WAIT_FOR_HUMAN_S = 259200`, `SUSPECT_S = 1209600`, `BATCH_MAX = 20`, `STOP_RETRY_AFTER_S = 300`,
+  `MAX_INCONCLUSIVE = 3`. The fault limit stays `MAX_FAULTS = 2` in `src/intake.ts`, and the lander uses the
+  same value. The code that records an event computes each deadline and puts it in the event data (as plan
+  1 does with `hardDeadline`). A projection never applies a rule of time.
+- **One project lock for the desk, and one lock order.** `lockProject(tx, project)` is `SELECT
+  pg_advisory_xact_lock(hashtext($1))` with the project id, the exact statement of `next` in `src/desk.ts`.
+  **Each transaction that can record a verdict, a stop, or a hold calls `lockProject` as its FIRST
+  statement, before any row lock.** `recordVerdict`, `openRepair`, and `stopUnitTx` do not take the lock:
+  the caller holds it. This covers the verdict transactions of the intake and of the lander, the claim and
+  the obsolete step of the intake, the grant of the desk, **the normal submit and the late submission**,
+  each stop, each sweep, and the resume of the lander. Reason: a row lock and then the project lock, in one transaction, against the project lock and
+  then an update of that row, in another, deadlock (run: `deadlock detected`; the intake transaction then
+  fails, and the submission stays in `checking` until a restart). The lander keeps its own session lock for
+  each pass (`LANDER_LOCK` in `src/lander.ts`; its key has the schema); it takes it before any transaction.
 - **No check runs inside an open transaction.** `postUnit`, the intake, and the lander commit before each
-  run and read the state again after it (the intake with `stillChecking`).
+  run and read the state again after it (the intake with `stillChecking`, the lander with `stillLanding`).
 - **The live states of a submission** are in one constant, `LIVE_SUBMISSION_STATES` (`src/states.ts`,
   Task 5): `queued`, `checking`, `accepted`, `waiting`, `landing`. Each query that asks "is the unit held by
   a submission" uses it. Today two queries in `src/events.ts` (`endLease` and the `verdict.recorded` case)
   write the list inline.
 - Commit trailers on each landed owner change: `Swarm-Change`, `Swarm-Account`, `Swarm-Patch`. A revert
   adds `Swarm-Reverts: <unit id>`.
+- **The plan file and the code hold no literal invisible character.** A test or a regex writes each such
+  character with an escape (`\u202E`, `\u{3164}`).
 - **A change to a plan 1 test** is made only where a task names the exact edit. The table "Edits to plan 1
   tests" lists each one.
 
@@ -147,22 +184,25 @@ The five failure modes that are most probable to hurt a user of stage 1. Each li
 that owns the code.
 
 1. **A patch lands although its unit got a stop.** A withdraw during the check or during the gate run of
-   the batch must keep the patch out of `main`. (Task 5, "does not record the verdict of a check that ends
-   after a stop"; Task 11, "does not land a patch whose unit got a stop during the gate run".)
-2. **The lander blames the wrong patch, or blames a patch for a flake or a broken main.** (Task 9: the
-   interaction at position 3 with exactly 6 runs; the `INCONCLUSIVE` test; the unstable test; plan 1's
-   tests "stops and blames no patch when the head alone fails" and "stops when the regression run faults on
-   the staging commit and on the head alone".)
+   the batch must keep the patch out of `main`, and the stop must not deadlock with the intake. (Task 5,
+   "does not record the verdict of a check that ends after a stop" and "records no verdict and does not
+   deadlock when a stop takes the project lock while the intake records"; Task 14, "does not land a patch
+   whose unit got a stop during the gate run".)
+2. **The lander blames the wrong patch, or blames a patch for a flake, a fault, or a broken main.** (Task 11:
+   the interaction at position 3 with exactly 6 runs; the `INCONCLUSIVE` test; the unstable test; the fault
+   test; plan 1's tests "stops and blames no patch when the head alone fails" and "stops when the regression
+   run faults on the staging commit and on the head alone".)
 3. **A check that cannot fail.** A unit whose tests already pass on the base, a run that does not report
-   an expected test, a run that rewrites a judge file or the harness, a run on another image than the one
-   that the hub checked. (Task 3, "refuses a unit whose check already passes on the base"; Task 4, the
-   evidence tests.)
-4. **A guard gap.** A dependency manifest or a build script deep below a permitted prefix, a file type that
-   a contained path does not permit, a hidden character. (Task 1, the name, type, and character tables;
-   Task 2, the checker tests.)
+   an expected test as passed, a run that rewrites a judge file or the harness, a run on another image than
+   the one that the hub resolved. (Task 3, "refuses a unit whose check already passes on the base"; Task 4,
+   the evidence tests.)
+4. **A guard gap.** A dependency manifest or a build script deep below a permitted prefix, in any letter
+   case; a file type that a contained path does not permit; a hidden character in a file or in a path.
+   (Task 1, the name, type, and character tables; Task 2, the checker tests.)
 5. **A hold that never ends, or two scope locks that overlap.** A repair window, a wait for a human, a late
-   submission that takes a scope that another unit now holds. (Task 6, the window and the late-submit
-   tests; Task 11, the stale test.)
+   submission that takes a scope that another unit now holds, a submission that stays `queued` after a
+   crash in the fault rule. (Task 7, the window and the late-submit tests; Task 8, the fault rule; Task 14,
+   the stale test.)
 
 ## Test conventions and helpers
 
@@ -178,7 +218,8 @@ Plan 1 helpers that this plan uses as they are: `takeUnit`, `submitPatch`, `acce
 (`test/helpers/repo.ts`); `lossyOnce`, `failBeforePush`, `notFastForwardOnce`, `alwaysRejects`
 (`test/helpers/faults.ts`); `withPrivateTmp` (`test/helpers/tmp.ts`); `startHub`, `followSteps`, `workOn`,
 `dumpProjections` (`test/helpers/e2e.ts`); `startTestServer`, `connect`, `call`, `callRaw`
-(`test/helpers/wire.ts`).
+(`test/helpers/wire.ts`). `followSteps` works in `<dir>/<unit id>-<lease seq>`, returns that path as `work`, and writes
+`.swarm/lease.json` with `JSON.stringify(n.lease)` (read at `df6bfce`).
 
 New helpers:
 
@@ -186,35 +227,56 @@ New helpers:
 |---|---|---|---|
 | `spyChecker` | `test/helpers/faults.ts` | 4 | `(inner: CheckerBackend): { checker: CheckerBackend; submissionRuns: SubmissionCheckRequest[]; commitRuns: CommitCheckRequest[] }`. It records each request, then delegates. It sees only calls through it: the internal commit run of `checkSubmission` is not in `commitRuns` |
 | `beforeRun` | `test/helpers/faults.ts` | 5 | `(inner: CheckerBackend, which: "submission" \| "commit", fn: () => Promise<unknown>): CheckerBackend`. Before the first call of that kind, it awaits `fn` one time. Then it delegates |
-| `unitRow`, `alertKinds` | `test/helpers/scenario.ts` | 5 | `unitRow(t, id): Promise<Record<string, any>>` (the `units` row). `alertKinds(t): Promise<string[]>` (the `kind` of each `alerts` row, in `id` order) |
-| `writeSub`, `EDITS` | `test/helpers/edits.ts` | 6 | `writeSub(dir)` writes `src/ops/sub.mjs` with `export default (a, b) => a - b;\n`. `EDITS = { mul: writeMul, mulWrong: writeMulAsAdd, sub: writeSub }` |
-| `rejectedSubmission` | `test/helpers/scenario.ts` | 6 | `(t, account, edit): Promise<string>`. `submitPatch` with `t.f.makePatch(edit)`, then `processNextSubmission`; it throws unless the verdict is `REJECTED`; it returns the submission id |
-| `alwaysFaults`, `latestVerdict` | `faults.ts`, `scenario.ts` | 7 | `alwaysFaults(): CheckerBackend` (both methods return `FAULT`). `latestVerdict(t, submission): Promise<Record<string, any>>` (the newest `verdicts` row) |
-| `opUnit`, `breakerUnit`, `postOp` | `test/helpers/ops.ts` | 9 | See Task 9 |
-| `scriptCommitRuns` | `test/helpers/faults.ts` | 9 | `(inner: CheckerBackend, script: Record<number, "fail" \| "fault">, failingTest: string): CheckerBackend`. It counts the `checkCommit` calls from 1. A call whose number is in `script` returns `REJECTED` (reason `test_failed`, one failure and one failed test with id `failingTest`) or `FAULT`. Each other call delegates. `checkSubmission` always delegates |
-| `commitToMain`, `makePatchAt` | `test/helpers/repo.ts` | 10 | `commitToMain(f, edit, message): Promise<string>`: from a second clone at the head of `main`, it runs `edit` (which can delete files), commits all changes with `message`, pushes, and returns the commit. `makePatchAt(base, edit): Promise<Buffer>`: a new method of `FixtureRepo`, the same as `makePatch` with a checkout of `base` in place of `head` |
-| `ownerPatch`, `landChange`, `setPublic` | `test/helpers/scenario.ts` | 10 | `ownerPatch(t, edit): Promise<string>` (`makePatchAt` at the head of `main`, then `ctx.store.put`; returns the hash). `landChange(t, edit, title): Promise<string>` (`ownerPatch`, `ownerChange` as `owner`, `landNext`; throws unless the result is a landed change; returns the change id). `setPublic(t)`: `landChange` with an edit that replaces `public = false` by `public = true` in `swarm/project.toml` |
-| `unitArg` | `test/helpers/owner.ts` | 12 | `(spec: UnitSpec, bundle: { name: string; content: Buffer }[]): Record<string, unknown>`. The input form of one unit for `owner_post_units` (snake_case keys, bundle contents as UTF-8 text) |
-| `drain`, `submitBytes`, `ownerChangeViaMcp`, `runAgentProcess` | `test/helpers/e2e.ts` | 13 | See Task 13 |
+| `unitRow`, `projectLockWaiters` | `test/helpers/scenario.ts` | 5 | `unitRow(t, id): Promise<Record<string, any>>` (the `units` row). `projectLockWaiters(t): Promise<number>`: the count of rows of `pg_locks` with `locktype = 'advisory'`, `NOT granted`, the current database, and `objid::bigint = (hashtext(<project>)::bigint & 4294967295)` (run: it sees the waiter of `lockProject`) |
+| `alertKinds` | `test/helpers/scenario.ts` | 6 | `(t): Promise<string[]>` (the `kind` of each `alerts` row, in `id` order) |
+| `writeSub`, `EDITS` | `test/helpers/edits.ts` | 7 | `writeSub(dir)` writes `src/ops/sub.mjs` with `export default (a, b) => a - b;\n`. `EDITS = { mul: writeMul, mulWrong: writeMulAsAdd, sub: writeSub }` |
+| `rejectedSubmission` | `test/helpers/scenario.ts` | 7 | `(t, account, edit): Promise<string>`. `submitPatch` with `t.f.makePatch(edit)`, then `processNextSubmission`; it throws unless the verdict is `REJECTED`; it returns the submission id |
+| `alwaysFaults`, `latestVerdict` | `faults.ts`, `scenario.ts` | 8 | `alwaysFaults(): CheckerBackend` (both methods return `FAULT`). `latestVerdict(t, submission): Promise<Record<string, any>>` (the newest `verdicts` row) |
+| `opUnit`, `breakerUnit`, `postOp` | `test/helpers/ops.ts` | 10 | See Task 10 |
+| `scriptCommitRuns` | `test/helpers/faults.ts` | 11 | `(inner: CheckerBackend, script: Record<number, "fail" \| "fault">, failingTest: string): CheckerBackend`. It counts the `checkCommit` calls from 1. A call whose number is in `script` returns `REJECTED` (reason `test_failed`, one failure and one failed test with id `failingTest`) or `FAULT`. Each other call delegates. `checkSubmission` always delegates |
+| `commitToMain`, `makePatchAt` | `test/helpers/repo.ts` | 12 | `commitToMain(f, edit, message): Promise<string>`: from a second clone at the head of `main`, it runs `edit` (which can delete files), commits all changes with `message`, pushes, and returns the commit. `makePatchAt(base, edit): Promise<Buffer>`: a new method of `FixtureRepo`, the same as `makePatch` with a checkout of `base` in place of `head` |
+| `ownerPatch`, `landChange`, `setPublic` | `test/helpers/scenario.ts` | 12 | `ownerPatch(t, edit): Promise<string>` (`makePatchAt` at the head of `main`, then `ctx.store.put`; returns the hash). `landChange(t, edit, title): Promise<string>` (`ownerPatch`, `ownerChange` as `owner`, `landNext`; throws unless the result is a landed change; returns the change id). `setPublic(t)`: `landChange` with an edit that replaces `public = false` by `public = true` in `swarm/project.toml` |
+| `unitArg` | `test/helpers/owner.ts` | 15 | `(spec: UnitSpec, bundle: { name: string; content: Buffer }[]): Record<string, unknown>`. The input form of one unit for `owner_post_units` (snake_case keys, bundle contents as UTF-8 text) |
+| `drain`, `submitBytes`, `ownerChangeViaMcp`, `runAgentProcess` | `test/helpers/e2e.ts` | 17 | See Task 17 |
 
 ## Edits to plan 1 tests
 
-| Test file | Test | Task | Edit |
-|---|---|---|---|
-| `test/units.test.ts` | "refuses a bundle file name that leaves the directory, and a second post of an id" | 3 | Replace `unit1` by `unit3` in the two `postUnit(ctx, owner.id, unit1, [])` calls. Reason: a unit with `expect_on_base = fail` and no bundle is now refused |
-| `test/intake.test.ts` | "frees the unit after a rejection and records a typed dead entry" | 6 | Add `t.advance(1801);` and `await sweepHolds(ctx);` before `takeUnit(t, bob)`; `unitStatus` right after the rejection must be `"held"`. The expected `dead` becomes `[{ reason: "rejected", tests: ["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"] }]` |
-| `test/submit.test.ts` | "refuses an upload and a submit on an expired lease" | 6 | Rename it to "refuses an upload on an expired lease, and takes the submit as a late submission". The last line becomes `await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).resolves.toMatchObject({ submission: expect.stringMatching(/^S-/) });` |
-| `test/submit.test.ts` | "refuses a submit one second after the lease expired, before the expiry sweep runs" | 6 | Rename it to "expires on use a lease that is one second past its time, and takes the submit as a late submission". It needs: the submit resolves; `leaseState(t, n.lease.id)` is `"expired"`; the `submission.created` event has `late: true`. (Its wrong build of plan 1, no expiry on use, now gives a `submitted` lease and `late: false`.) |
-| `test/lander.test.ts` | "rejects with reason interaction when a patch breaks landed work only on the new head" | 6, then 9 | Task 6: `unitStatus(u, "U-calc-0006")` must be `"held"` (the repair window). Task 9: both patches are now in one batch. The first two `landNext` lines become `expect(await landNext(u.ctx)).toEqual({ kind: "rejected", submission: s6 });` then `expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });`. The third line (`idle`) stays |
-| `test/lander.test.ts` | "rejects with reason interaction when the bundle does not apply on the new head" | 6 | `unitStatus(t, "U-calc-0001")` must be `"held"` (the repair window) |
-| `test/intake.test.ts` | "puts a submission back after a fault, 2 times at most" | 7 | Delete it. The two fault-rule tests of Task 7 replace it |
-| `test/helpers/faults.ts` | `wrapRepo`, `failsToApplyOnce`, `bundleFailsOnce` | 8, 9 | Task 8: `wrapRepo` also delegates `buildChain` and `makeRevertPatch`. Task 9: `failsToApplyOnce` and `bundleFailsOnce` wrap `buildChain`. The first call returns `{ ok: false, failedItem: 0, failedPatch: 0 }` and `{ ok: false, failedItem: 0, failedPatch: 1 }` |
+The author checked the whole plan 1 suite (239 tests at `d48ba36`) against each task. Experiments in a
+scratch clone (run): (1) the Task 3 rule plus the Task 7 change of the `verdict.recorded` projection, full
+suite: 6 failures, which are rows 1, 2, 3, 6, 7, and the end-to-end repair test (it fails only because the
+experiment had no repair grant; with Task 7 it passes, so it needs no edit). (2) A minimal fault rule of
+Task 8: rows 8 and 9 fail as the table says, and the new test of row 9 passes. (3) A lander that lands each
+accepted submission in one pass: rows 7 and 10 fail as the table says, and the repaired form of row 10
+passes. No other plan 1 test broke in these runs. Rows 4 and 5 (Task 7) need the full late-submission code; they are
+traced from the code, not run.
+
+| # | Test file | Test | Task | Edit |
+|---|---|---|---|---|
+| 1 | `test/units.test.ts` | "refuses a bundle file name that leaves the directory, and a second post of an id" | 3 | Replace `unit1` by `unit3` in the two `postUnit(ctx, owner.id, unit1, [])` calls. Reason: a unit with `expect_on_base = fail` and no bundle is now refused (run) |
+| 2 | `test/desk.test.ts` | "gives a unit whose dependency did not land only after the dependency landed" | 3 | Give the two posts their bundles: `postUnit(u.ctx, u.owner.id, dependent, [{ name: "sub.test.mjs", content: u.subTest }])` and `postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }])` (run: it fails with the Task 3 rule, and passes with this edit) |
+| 3 | `test/intake.test.ts` | "frees the unit after a rejection and records a typed dead entry" | 7 | `unitStatus` right after the rejection must be `"held"`. Then add `t.advance(1801);` and `await sweepHolds(ctx);` before `takeUnit(t, bob)`. The expected `dead` becomes `[{ reason: "rejected", tests: ["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"] }]` |
+| 4 | `test/submit.test.ts` | "refuses an upload and a submit on an expired lease" | 7 | Rename it to "refuses an upload on an expired lease, and takes the submit as a late submission". The last line becomes `await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).resolves.toMatchObject({ submission: expect.stringMatching(/^S-/) });` |
+| 5 | `test/submit.test.ts` | "refuses a submit one second after the lease expired, before the expiry sweep runs" | 7 | Rename it to "expires on use a lease that is one second past its time, and takes the submit as a late submission". Delete the line `expect((await ctx.db.query("SELECT count(*) AS n FROM submissions")).rows[0].n).toBe(0);`. It needs: the submit resolves; `leaseState(t, n.lease.id)` is `"expired"`; the `submission.created` event has `late: true`. (Its plan 1 wrong build, no expiry on use, now gives a `submitted` lease and `late: false`.) |
+| 6 | `test/lander.test.ts` | "rejects with reason interaction when the bundle does not apply on the new head" | 7 | `unitStatus(t, "U-calc-0001")` must be `"held"` (the repair window) |
+| 7 | `test/lander.test.ts` | "rejects with reason interaction when a patch breaks landed work only on the new head" | 7, then 11 | Task 7: `unitStatus(u, "U-calc-0006")` must be `"held"`. Task 11 (a failing batch of 2 needs the search): both patches are now in one batch. The first two `landNext` lines become `expect(await landNext(u.ctx)).toEqual({ kind: "rejected", submission: s6 });` then `expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });`. The third line (`idle`) stays |
+| 8 | `test/intake.test.ts` | "puts a submission back after a fault, 2 times at most" | 8 | Delete it. The fault-rule tests of Task 8 replace it (run: it fails with `{ kind: 'stopped' }`) |
+| 9 | `test/intake.test.ts` | "counts an exception of the checker as a fault" | 8 | Replace it by "counts an exception of the checker as a fault, and after 2 faults with a passing base gives REJECTED resource": the checker is `{ checkSubmission: async () => { throw new Error("git broke"); }, checkCommit: (r) => ctx.checker.checkCommit(r) }`; the first call gives `{ kind: "fault" }`, state `queued`, `fault_count` 1; the second call gives `{ kind: "checked", submission, verdict: "REJECTED" }` with the verdict `REJECTED` `resource` (run: the old test fails with `{ kind: 'stopped' }`, the new one passes) |
+| 10 | `test/lander.test.ts` | "sends a patch back with the new head as its base when main moved" | 10 | Move the line `expect(await landNext(ctx)).toMatchObject({ kind: "landed" });` to just after the first `acceptedSubmission` and before the second one (run: with a batch the old order gives `idle` in place of `requeued`; the new order passes) |
+| 11 | `test/helpers/faults.ts` | `wrapRepo`, `failsToApplyOnce`, `bundleFailsOnce` | 9, 10 | Task 9: `wrapRepo` also delegates `buildChain` and `makeRevertPatch`. Task 10: `failsToApplyOnce` and `bundleFailsOnce` wrap `buildChain`. The first call returns `{ ok: false, failedItem: 0, failedPatch: 0 }` and `{ ok: false, failedItem: 0, failedPatch: 1 }` |
+
+Plan 1 tests that stay as they are, with a reason that a reader can check: "rejects with reason resource
+when the regression run faults only with the patch" (Task 11: the gate faults 2 times, the tip passes, the
+repeat faults 2 times, the run alone faults 2 times, so the result is `rejected` with reason `resource`);
+"stops when the regression run faults on the staging commit and on the head alone" (Task 11: the tip faults
+2 times, so `base_fails`); "lets the agent repair a rejected patch on a new lease" (end to end; Task 7 gives
+the repair lease to the account in a new session); the four foreign-commit tests of the lander (Task 13
+keeps the strict rule).
 
 ---
 
 ### Task 1: Path classes and the complete static guard
 
-Spec 7.2, 11.2 step 3, 14.1. **Same as the first version,** with the names of the code.
+Spec 7.2, 11.2 step 3, 14.1.
 
 **Files:**
 - Modify: `src/manifest.ts`, `src/guard.ts`, `fixtures/calc/swarm/project.toml`
@@ -239,6 +301,7 @@ export type PathClass = "contained" | "native" | "protected" | "judge" | "forbid
 export const PATH_CLASS_ORDER: readonly PathClass[];   // ["contained", "native", "protected", "judge", "forbidden"], least strict first
 export function classifyPath(path: string, m: Manifest): PathClass;
 export function hasControlChars(bytes: Buffer): boolean;
+export function hasHiddenNameChars(path: string): boolean;
 export type GuardCode = "outside_scope" | "judge_path" | "forbidden_path" | "forbidden_name" | "file_type"
     | "bad_mode" | "binary" | "too_large" | "control_chars" | "empty_diff";
 export type GuardResult =
@@ -262,36 +325,55 @@ export function staticGuard(changes: ChangedPath[], unit: { scopeWrite: string[]
 [paths]
 forbidden = ["swarm/", ".github/", "package.json", "package-lock.json", ".gitattributes", ".gitmodules"]
 forbidden_names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
-    ".npmrc", "build.rs", "Cargo.toml", "Cargo.lock", "Makefile", "binding.gyp", ".claude", ".mcp.json",
-    "CLAUDE.md", "AGENTS.md", ".gitattributes", ".gitmodules"]
+    ".npmrc", "build.rs", "Cargo.toml", "Cargo.lock", "Makefile", "GNUmakefile", "binding.gyp", ".claude",
+    ".mcp.json", "CLAUDE.md", "AGENTS.md", ".gitattributes", ".gitmodules"]
 judge = ["tests/"]
 protected = ["bin/"]
 contained = [{ prefix = "data/", types = [".json"] }]
 ```
 
 - **`classifyPath`**, strictest rule first: `forbidden` if the path is not a plain path
-  (`isPlainPath`), or a `forbidden` prefix matches it, or **any segment** of the path (a directory or the
-  file) equals a forbidden name; else `judge` if a judge prefix matches; else `protected` if a protected
-  prefix matches; else `contained` if a contained prefix matches; else `native`. Ruling: a name matches any
-  segment, because agent configuration is a directory (`.claude/`) as often as a file.
-- **Guard order.** `empty_diff` first. Then for each path, in path order: `forbidden_path` (not plain, or a
-  forbidden prefix), `forbidden_name`, `judge_path`, `outside_scope`, `file_type`, `bad_mode`, `binary`,
-  `too_large`, `control_chars`. The guard returns the first refusal.
+  (`isPlainPath`), or `hasHiddenNameChars(path)`, or a `forbidden` prefix matches it, or **any segment** of
+  the path (a directory or the file) equals a forbidden name **after ASCII lower case** of both; else
+  `judge` if a judge prefix matches; else `protected` if a protected prefix matches; else `contained` if a
+  contained prefix matches; else `native`. Ruling: a name matches any segment, because agent configuration
+  is a directory (`.claude/`) as often as a file; and the compare ignores the case of ASCII letters,
+  because GNU make reads `makefile` and a case-insensitive file system (macOS) reads `Package.json` as
+  `package.json` (the macOS behavior is NOT TRACED; the gate reviewer reasoned it). ASCII lower case is
+  `s.replace(/[A-Z]/g, (c) => c.toLowerCase())` (run: `src/ops/d/Package.json`, `src/ops/makefile`,
+  `src/ops/MAKEFILE`, and `src/ops/GNUmakefile` match; `src/ops/mul.mjs` does not).
+- **Hidden characters.** One pattern, written with escapes only:
+  `HIDDEN = /[\p{Cc}\p{Cf}\u{2028}\u{2029}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{180E}]/u` (the categories
+  Cc and Cf, the line and paragraph separators, and the invisible letters).
+  - `hasControlChars(bytes)` is true when `new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`
+    throws (bytes that are not UTF-8), or when the text has a character of `HIDDEN` other than tab, LF, and
+    CR (the pattern `/(?![\t\n\r])[...]/u`). With `ignoreBOM: true` a leading U+FEFF stays in the text and
+    is refused (run: U+00AD, U+061C, U+180E, U+2028, U+2029, U+3164, U+115F, U+1160, U+FFA0, U+202E,
+    U+200B, U+2066, U+0000, U+001B, U+007F, U+0085, U+000B, U+000C, a leading BOM, and the byte `0xff` are
+    refused; tab, LF, CR, `é`, space, U+00A0, and U+4E2D pass).
+  - `hasHiddenNameChars(path)` is true when the path has any character of `HIDDEN`, tab, LF, and CR
+    included (run: a name with LF, with tab, or with U+202E is refused; `src/ops/a b.mjs` and `src/é.mjs`
+    pass).
+  - `\p{Cf}` also refuses U+200C (zero width non-joiner) and U+200D (zero width joiner), in a file and in
+    a name, for each path class (the gate reviewer ran U+200D). Ruling (controller, N3): keep this refusal
+    in stage 1; Persian text and emoji sequences are refused; a project setting for data files can come
+    later. The guard refuses such a path with `forbidden_path`. Ruling: spec 11.2 names hidden characters
+    in file content; a file name is shown to reviewers and owners the same way, so the same rule applies.
+- **Guard order.** `empty_diff` first. Then for each path, in path order: `forbidden_path` (not plain, a
+  hidden character in the name, or a forbidden prefix), `forbidden_name`, `judge_path`, `outside_scope`,
+  `file_type`, `bad_mode`, `binary`, `too_large`, `control_chars`. The guard returns the first refusal.
 - **`file_type`:** a path of class `contained` with status `A` or `M` must end with one of the types of its
   contained prefix. The match is case-sensitive. A delete (`D`) is always permitted.
-- **`control_chars`:** for each path that has an entry in `opts.contents`, `hasControlChars` decides.
-  `hasControlChars` is true when the bytes are not valid UTF-8 (`new TextDecoder("utf-8", { fatal: true })`
-  throws a `TypeError`, run), or when the text contains one character of
-  `/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/u`
-  (run: tab, CR, LF and `é` pass; U+202E, U+200B, U+0000, and U+FEFF fail). The caller gives the content
-  of each text file (Task 2).
+- **`control_chars`:** for each path that has an entry in `opts.contents`, `hasControlChars` decides. The
+  caller gives the content of each text file (Task 2).
 - **`pathClass`** of an accepted patch is the strictest class of all its changed paths, deletes included,
   by `PATH_CLASS_ORDER`.
-- **Owner mode** (`opts.owner`, spec 12.3): the guard skips `forbidden_path`, `forbidden_name`,
-  `judge_path`, `outside_scope`, and `file_type`. It keeps `empty_diff`, `bad_mode`, `binary`,
-  `too_large`, and `control_chars`. Ruling: spec 12.3 says that an owner change "skips the scope rule" and
-  "can change judge paths and forbidden paths"; the other rules protect the tree from a bad file, which an
-  owner change must not add either.
+- **Owner mode** (`opts.owner`, spec 12.3): the guard skips `forbidden_name`, `judge_path`,
+  `outside_scope`, `file_type`, and the forbidden-prefix part of `forbidden_path`. It keeps `empty_diff`,
+  the plain-path and hidden-name part of `forbidden_path`, `bad_mode`, `binary`, `too_large`, and
+  `control_chars`. Ruling: spec 12.3 says that an owner change "skips the scope rule" and "can change judge
+  paths and forbidden paths"; the other rules protect the tree from a bad file, which an owner change must
+  not add either.
 
 - [ ] **Step 1: Write the failing test** (add to `test/guard.test.ts`; `m`, `add` are the plan 1 ones)
 
@@ -300,6 +382,7 @@ const wide = { scopeWrite: ["src/ops/", "data/", "bin/", "lib/"] };
 
 it("parses the path classes of the fixture manifest", () => {
     expect(m.forbiddenNames).toContain("build.rs");
+    expect(m.forbiddenNames).toContain("GNUmakefile");
     expect(m.protectedPaths).toEqual(["bin/"]);
     expect(m.contained).toEqual([{ prefix: "data/", types: [".json"] }]);
 });
@@ -315,6 +398,7 @@ it.each([
 it.each([
     ["swarm/check.mjs", "forbidden"],
     ["src/ops/package.json", "forbidden"],
+    ["src/ops/x/Package.json", "forbidden"],
     ["lib/.claude/settings.json", "forbidden"],
     ["tests/base/add.test.mjs", "judge"],
     ["bin/calc.mjs", "protected"],
@@ -327,12 +411,17 @@ it.each([
 
 it.each([
     ["src/ops/deep/package.json", "forbidden_name"],
+    ["src/ops/x/Package.json", "forbidden_name"],
+    ["src/ops/makefile", "forbidden_name"],
+    ["src/ops/GNUmakefile", "forbidden_name"],
     ["src/ops/build.rs", "forbidden_name"],
     ["lib/.claude/settings.json", "forbidden_name"],
     ["lib/x/Makefile", "forbidden_name"],
+    ["src/ops/a\u202Eb.mjs", "forbidden_path"],
+    ["src/ops/a\nb.mjs", "forbidden_path"],
     ["data/level.js", "file_type"],
     ["data/deep/level.JSON", "file_type"],
-])("refuses %s with %s", (path, code) => {
+])("refuses %j with %s", (path, code) => {
     expect(staticGuard([add(path)], wide, m)).toEqual({ ok: false, reason: "guard", code, path });
 });
 
@@ -352,6 +441,11 @@ it("permits the delete of a file whose type the contained path does not permit",
 it.each([
     ["a right-to-left override", Buffer.from("a\u202Eb\n")],
     ["a zero-width space", Buffer.from("a\u200Bb\n")],
+    ["a soft hyphen", Buffer.from("a\u00ADb\n")],
+    ["an Arabic letter mark", Buffer.from("a\u061Cb\n")],
+    ["a line separator", Buffer.from("a\u2028b\n")],
+    ["a Hangul filler letter", Buffer.from("const a\u{3164} = 1;\n")],
+    ["a leading byte order mark", Buffer.from("\uFEFFexport default 1;\n")],
     ["an escape character", Buffer.from("a\u001b[31mb\n")],
     ["bytes that are not UTF-8", Buffer.from([0x61, 0xff, 0x0a])],
 ])("refuses a text file with %s", (_name, content) => {
@@ -360,8 +454,8 @@ it.each([
         .toEqual({ ok: false, reason: "guard", code: "control_chars", path: "src/ops/mul.mjs" });
 });
 
-it("accepts tabs, carriage returns, and accented letters", () => {
-    const contents = new Map([["src/ops/mul.mjs", Buffer.from("a\tb\r\né\n")]]);
+it("accepts tabs, carriage returns, a no-break space, and accented letters", () => {
+    const contents = new Map([["src/ops/mul.mjs", Buffer.from("a\tb\r\n\u00A0é\n")]]);
     expect(staticGuard([add("src/ops/mul.mjs")], wide, m, { contents })).toEqual({ ok: true, pathClass: "native" });
 });
 
@@ -371,37 +465,40 @@ it("lets an owner change touch judge and forbidden paths, and keeps the other ru
         .toEqual({ ok: true, pathClass: "forbidden" });
     expect(staticGuard([add("tests/base/x.test.mjs")], none, m, { owner: true })).toEqual({ ok: true, pathClass: "judge" });
     expect(staticGuard([add("src/link", { mode: "120000" })], none, m, { owner: true })).toMatchObject({ ok: false, code: "bad_mode" });
+    expect(staticGuard([add("src/a\u202Eb")], none, m, { owner: true })).toMatchObject({ ok: false, code: "forbidden_path" });
     expect(staticGuard([], none, m, { owner: true })).toMatchObject({ ok: false, code: "empty_diff" });
 });
 ```
 
 Wrong builds that these tests catch. A name check only at the root of the tree: `src/ops/deep/package.json`
-passes. A name check on the last segment only: `lib/.claude/settings.json` passes. A class from the prefix
-alone: `data/level.js` passes. Types compared with no case: `level.JSON` passes. A class taken from the
-first path in path order: `["data/a.json", "src/ops/mul.mjs"]` gives `contained`. A text check with no
-UTF-8 decode: the `0xff` case passes. An owner mode that skips all rules: the symbolic link passes.
+passes. A name check on the last segment only: `lib/.claude/settings.json` passes. A compare with case:
+`Package.json` and `makefile` pass. A class from the prefix alone: `data/level.js` passes. Types compared
+with no case: `level.JSON` passes. A class taken from the first path in path order: `["data/a.json",
+"src/ops/mul.mjs"]` gives `contained`. The first version's character list: the soft hyphen, the Arabic
+mark, the line separator, and U+3164 pass (gate run). A decoder with no `ignoreBOM`: the leading BOM
+passes. No name rule: the U+202E and LF names pass (gate run). An owner mode that skips all rules: the
+symbolic link passes.
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/guard.test.ts` — FAIL, `classifyPath` is not
   exported, and `m.forbiddenNames` is undefined.
-- [ ] **Step 3: Implement** the manifest schema, the fixture manifest, `classifyPath`, `hasControlChars`,
-  the new guard order, and owner mode.
+- [ ] **Step 3: Implement** the manifest schema, the fixture manifest, `classifyPath`, `HIDDEN`,
+  `hasControlChars`, `hasHiddenNameChars`, the new guard order, and owner mode.
 - [ ] **Step 4: Run** — `npx vitest run test/guard.test.ts && npm run typecheck` — all passed, also the
-  plan 1 tests of the file. Prove two wrong builds of the list (Global Constraints).
+  plan 1 tests of the file. Prove three wrong builds of the list (Global Constraints).
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/manifest.ts src/guard.ts fixtures/calc/swarm/project.toml test/guard.test.ts
-git commit -m "feat: path classes, names at any depth, file types, hidden characters in the guard"
+git commit -m "feat: path classes, names at any depth and in any case, file types, hidden characters"
 ```
 
 ---
 
 ### Task 2: The guard in the checker
 
-Spec 7.4 (`path_class` of a submission), 11.2 step 3. **Smaller than the first version:** the column
-`verdicts.path_class` exists (migration `005b_verdict_path_class.sql`), the projection of
-`verdict.recorded` writes it, and `status()` returns it as `pathClass`. This task adds no migration and no
-column on `submissions`.
+Spec 7.4 (`path_class` of a submission), 11.2 step 3. The column `verdicts.path_class` exists (migration
+`005b_verdict_path_class.sql`), the projection of `verdict.recorded` writes it, and `status()` returns it as
+`pathClass`. This task adds no migration and no column on `submissions`.
 
 **Files:**
 - Modify: `src/check/localChecker.ts`, `src/check/verdict.ts`
@@ -413,24 +510,32 @@ column on `submissions`.
 
 **Decisions:**
 - In `checkSubmission`, after `diffPaths` and before `staticGuard`: read with `repo.readFile(built.commit,
-  path)` the content of each changed path with status `A` or `M`, mode `100644`, `binary` false, and
+  path)` the content of each changed path with status `A` **or `M`**, mode `100644`, `binary` false, and
   `size` not over `MAX_FILE_BYTES`. Pass the map as `opts.contents`. Still no project code runs before the
   guard.
 - The verdict of a patch that passed the guard carries the `pathClass` of the guard (as now).
 - Ruling: the class of a submission is the `path_class` of its newest `ACCEPTED` verdict. A new column on
-  `submissions` would hold the same value twice. Task 11 reads it from `verdicts`.
+  `submissions` would hold the same value twice. Task 14 reads it from `verdicts`.
 
 - [ ] **Step 1: Write the failing test**
 
 In `test/checker.test.ts` (with the plan 1 `req` and `beforeEach`):
 
 ```ts
-it("refuses a text file with a hidden character, before any project code runs", async () => {
+it("refuses a new text file with a hidden character, before any project code runs", async () => {
     const patch = await f.makePatch(async (dir) => {
         await writeFile(join(dir, "src/ops/mul.mjs"), "export default (a, b) => a * b; // \u202E\n");
     });
     expect(await ctx.checker.checkSubmission(req(patch)))
         .toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "control_chars" });
+});
+
+it("refuses a modified text file with a hidden character", async () => {
+    const patch = await f.makePatch(async (dir) => {
+        await writeFile(join(dir, "src/ops/add.mjs"), "export default (a, b) => a + b; // \u202E\n");
+    });
+    const v = await ctx.checker.checkSubmission(req(patch, { unit: { id: "U-calc-0003", scopeWrite: ["src/ops/"] }, bundle: null }));
+    expect(v).toMatchObject({ class: "REJECTED", reason: "guard", guardCode: "control_chars" });
 });
 
 it("refuses a dependency manifest deep in the scope", async () => {
@@ -462,14 +567,15 @@ it("gives the author the path class of the patch in the status", async () => {
 });
 ```
 
-Wrong builds. A checker that does not read the contents: the hidden character is `ACCEPTED`. A guard that
+Wrong builds. A checker that does not read the contents: the two hidden-character tests are `ACCEPTED`. A
+checker that reads the contents only for status `A`: the modified-file test is `ACCEPTED`. A guard that
 always returns `native`: the contained test fails. (The intake test passes on plan 1 code; it guards that
 the wider type still reaches the status.)
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/checker.test.ts` — FAIL.
 - [ ] **Step 3: Implement** the content map and the wider type.
 - [ ] **Step 4: Run** — `npx vitest run test/checker.test.ts test/intake.test.ts && npm run typecheck` — all
-  passed. Prove the first wrong build.
+  passed. Prove the first two wrong builds.
 - [ ] **Step 5: Commit**
 
 ```bash
@@ -481,14 +587,13 @@ git commit -m "feat: hidden characters checked in the checker, all path classes 
 
 ### Task 3: Check the check at posting time
 
-Spec 11.3, 11.4 rule 1, 14.2 (the refusals of the desk). **Changed:** migration number; the existing
-helper `pushCommitWith` replaces the first version's `commitToMain` here.
+Spec 11.3, 11.4 rule 1, 14.2 (the refusals of the desk).
 
 **Files:**
-- Create: `migrations/009_base_checks.sql`
+- Create: `migrations/010_base_checks.sql`
 - Modify: `src/units.ts`, `src/events.ts` (`unit.posted` data; new event `bundle.base_checked`),
-  `src/ledger.ts` (`base_checks` joins `PROJECTION_TABLES`), `src/errors.ts`, `test/units.test.ts` (the
-  edit of the table above)
+  `src/ledger.ts` (`base_checks` joins `PROJECTION_TABLES`), `src/errors.ts`, `test/units.test.ts` and
+  `test/desk.test.ts` (rows 1 and 2 of the table above)
 - Test: `test/units.test.ts` (add tests)
 
 **Interfaces:**
@@ -498,9 +603,13 @@ helper `pushCommitWith` replaces the first version's `commitToMain` here.
 ```ts
 // src/units.ts
 export interface BaseCheck { class: "ACCEPTED" | "REJECTED"; failedTests: string[] }
+export type BaseOutcome = { ok: true; expectedTests: string[]; baseCheck: BaseCheck | null }
+    | { ok: false; code: "bundle" | "passes_on_base" | "fails_on_base" | "base_check" };
+export function judgeBaseRun(input: { unitId: string; expectOnBase: "fail" | "pass"; judgeRoot: string;
+    run: VerdictRecord | null }): BaseOutcome;        // the table below; null means "no bundle, no run"
 export function checkOnBase(ctx: Ctx, input: { unitId: string; expectOnBase: "fail" | "pass";
     check: CheckDefinition; base: string; bundle: Buffer | null; judgeRoot: string }):
-    Promise<{ expectedTests: string[]; baseCheck: BaseCheck | null }>;   // throws DomainError
+    Promise<{ expectedTests: string[]; baseCheck: BaseCheck | null }>;   // throws DomainError(outcome.code)
 // postUnit keeps its plan 1 arguments, runs checkOnBase at the head of main, and its reply gains a field:
 export function postUnit(ctx: Ctx, actor: string, spec: UnitSpec, bundleFiles: { name: string; content: Buffer }[]):
     Promise<{ unit: string; bundleSha256: string | null; expectedTests: string[] }>;
@@ -522,23 +631,24 @@ export function postUnit(ctx: Ctx, actor: string, spec: UnitSpec, bundleFiles: {
   transaction that records the unit. Plan 3 can move it to the worker if a GitHub run is too slow for one
   tool call; `checkOnBase` is the seam.
 - `checkOnBase` builds `buildCommit(base, [bundle])` and runs `checkCommit` with the check of the unit
-  (`Object.hasOwn(manifest.checks, spec.check)` is already true after validation). `dir` is
-  `<judgeRoot>/units/<unit id>/`. "Under dir" means that a test id starts with `dir`. An exception of the
-  checker gives `DomainError("base_check")`.
+  (`Object.hasOwn(manifest.checks, spec.check)` is already true after validation), then applies
+  `judgeBaseRun`. `dir` is `<judgeRoot>/units/<unit id>/`. "Under dir" means that a test id starts with
+  `dir`. An exception of the checker counts as a `FAULT`. Task 8 uses `judgeBaseRun` at check time, so the
+  two times apply one table.
 
 | `expect_on_base` | Bundle | Result of the run on the base | Outcome |
 |---|---|---|---|
-| `fail` | none | no run | `DomainError("bundle")`. Ruling: a unit that must fail on the base needs tests that fail; without a bundle the base is green by the gate |
-| `pass` | none | no run | `expectedTests: []`, `baseCheck: null` |
-| `fail` | yes | `ACCEPTED` | `DomainError("passes_on_base")` |
-| `fail` | yes | `REJECTED` `test_failed` with 1 or more failed ids under `dir` | accepted |
-| `fail` | yes | any other `REJECTED`, or `FAULT` | `DomainError("base_check")` |
-| `pass` | yes | `ACCEPTED` | accepted |
-| `pass` | yes | `REJECTED` `test_failed` | `DomainError("fails_on_base")` |
-| `pass` | yes | any other `REJECTED`, or `FAULT` | `DomainError("base_check")` |
+| `fail` | none | no run | `bundle`. Ruling: a unit that must fail on the base needs tests that fail; without a bundle the base is green by the gate |
+| `pass` | none | no run | ok, `expectedTests: []`, `baseCheck: null` |
+| `fail` | yes | `ACCEPTED` | `passes_on_base` |
+| `fail` | yes | `REJECTED` `test_failed` with 1 or more failed ids under `dir` | ok |
+| `fail` | yes | any other `REJECTED`, or `FAULT` | `base_check` |
+| `pass` | yes | `ACCEPTED` | ok |
+| `pass` | yes | `REJECTED` `test_failed` | `fails_on_base` |
+| `pass` | yes | any other `REJECTED`, or `FAULT` | `base_check` |
 
 - `expectedTests` is the list of test ids under `dir` that the run reported, in report order. An empty list
-  for a unit with a bundle gives `DomainError("bundle")`. Ruling: spec 11.4 says that "the same run records
+  for a unit with a bundle gives `bundle`. Ruling: spec 11.4 says that "the same run records
   `expected_tests`" and does not say which tests; the tests of the bundle are the acceptance tests of the
   unit, and the regression gate covers the rest.
 - Order in `postUnit`: the plan 1 checks (with the bundle name rule `^[A-Za-z0-9._-]{1,100}$`), `exists`,
@@ -548,8 +658,8 @@ export function postUnit(ctx: Ctx, actor: string, spec: UnitSpec, bundleFiles: {
   `git ls-tree`). `postUnit` turns it into `DomainError("bundle", "the bundle changes an existing file")`
   (spec 11.3).
 
-- [ ] **Step 1: Write the failing test** (add to `test/units.test.ts`; also make the edit of the table "Edits
-  to plan 1 tests")
+- [ ] **Step 1: Write the failing test** (add to `test/units.test.ts`; also make rows 1 and 2 of the table
+  "Edits to plan 1 tests")
 
 ```ts
 const addAgain = Buffer.from(`export const tests = { "add 1 1": { args: ["add", "1", "1"], expected: "2" } };\n`);
@@ -600,15 +710,16 @@ gives no verdict file, so `verdict_missing`). A build that does not keep `expect
 reads `{}`.
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/units.test.ts` — FAIL.
-- [ ] **Step 3: Implement** the migration, `checkOnBase`, the new order of `postUnit`, the event and its
-  projection, the error codes.
+- [ ] **Step 3: Implement** the migration, `judgeBaseRun`, `checkOnBase`, the new order of `postUnit`, the
+  event and its projection, the error codes.
 - [ ] **Step 4: Run** — `npx vitest run test/units.test.ts test/desk.test.ts test/submit.test.ts && npm run typecheck`
   — all passed. (Each test that posts the fixture units now makes 2 runs on the base in `none` mode, about
   0.3 s each. Run: one run of the fixture check takes about 200 ms.) Prove the first two wrong builds.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add migrations/009_base_checks.sql src/units.ts src/events.ts src/ledger.ts src/errors.ts test/units.test.ts
+git add migrations/010_base_checks.sql src/units.ts src/events.ts src/ledger.ts src/errors.ts \
+    test/units.test.ts test/desk.test.ts
 git commit -m "feat: check the check at posting time, expected tests"
 ```
 
@@ -616,7 +727,7 @@ git commit -m "feat: check the check at posting time, expected tests"
 
 ### Task 4: Positive evidence
 
-Spec 11.2 step 6. **Changed:** the tool chain of the `docker` mode is the image.
+Spec 11.2 step 6.
 
 **Files:**
 - Modify: `src/check/checker.ts`, `src/check/localChecker.ts`, `src/intake.ts`, `test/helpers/faults.ts`
@@ -636,6 +747,8 @@ export interface CheckerBackend {
     checkSubmission(req: SubmissionCheckRequest): Promise<VerdictRecord>;
     checkCommit(req: CommitCheckRequest): Promise<VerdictRecord>;   // was { commit; check }
 }
+// src/check/localChecker.ts: a new option for tests
+constructor(repo: RepositoryBackend, options?: { sandbox?: SandboxMode; onDockerRun?: (args: string[]) => void });
 ```
 
 **Decisions:**
@@ -643,21 +756,28 @@ export interface CheckerBackend {
 - **Judge files.** After `materialize` and before the run, `checkCommit` parses `swarm/project.toml` of the
   materialized tree with `parseManifest` (hub code, no project code). No valid manifest gives `FAULT`. The
   watched files are each regular file whose path matches a judge prefix or a forbidden prefix, or has a
-  segment that is a forbidden name. Thus the harness (`swarm/check.mjs`) is watched. The checker computes
-  the SHA-256 of each watched file of the work directory before and after the run. This is the same in both
+  segment that is a forbidden name (Task 1 compare). Thus the harness (`swarm/check.mjs`) is watched. Before
+  the run, the checker walks the whole materialized tree (it comes from `git archive`, so each directory is
+  readable) and hashes each watched file with SHA-256. After the run, it hashes each file of that list
+  again and walks only the judge and forbidden prefixes for new files; a file or a directory that it cannot
+  read after the run counts as changed. Ruling: the walk after the run must not enter a directory that the
+  project code made unreadable outside the watched paths (plan 1's test "returns the verdict and removes
+  its directories when the check makes a directory with mode 000" stays green). This is the same in both
   modes, because the `docker` mode mounts the work directory read-write at `/work`.
 - **Tool chain, `docker` mode.** Before the run, the checker resolves the image with `docker image inspect
   --format {{.Id}} <image>` (the client environment of `dockerClientEnv`). A failure gives `FAULT`. It
   passes the id (`sha256:...`) to `docker run` in place of the tag (run: `docker run --rm --pull never
-  --network none <id> node -e ...` runs). After the run it resolves the tag again. A different id gives
+  --network none <id> node -e ...` runs). It calls `options.onDockerRun?.(args)` with the full argument
+  list just before the spawn. After the run it resolves the tag again. A different id gives
   `toolchain_changed` (run: a re-tag changes the id of the tag). Ruling: in the container the tool chain is
   the image; the root file system of the container is read-only, so only a change of the tag on the host
   can change it, and a run by id makes the check use the image that the hub resolved.
 - **Tool chain, `none` mode.** The program of `check.command[0]`: a value with a `/` is resolved against the
   run directory; else the first executable file of that name in the `PATH` of the run. Then `realpath`. The
   checker compares `ino`, `size`, `mtimeMs`, and `ctimeMs` of `lstat` before and after the run. Ruling: a
-  full hash of the `node` binary takes about 0.5 s (run: 129.5 MB in 483 ms); a write followed by `utimes`
-  to the old time still changes `ctimeMs` (run). A program that does not resolve gives `FAULT`, as plan 1.
+  full hash of the `node` binary takes about 0.5 s (run: 129.5 MB in 483 ms); a same-size rewrite that puts
+  the old mtime back keeps `ino`, `size`, and `mtimeMs`, and still changes `ctimeMs` (run). A program that
+  does not resolve gives `FAULT`, as plan 1.
 - **The evidence rule.** A run that plan 1 accepts (no failed test, 1 or more passed tests, exit code 0) is
   `ACCEPTED` only if all of these are true, checked in this order. Else it is `REJECTED` with reason
   `test_failed` and these failures:
@@ -670,6 +790,14 @@ export interface CheckerBackend {
 
 - `checkSubmission` passes its `expectedTests` to its own commit run. The intake passes
   `units.expected_tests` of the unit in `runCheck`.
+- The failures of the checker after this task: `verdict_missing`, `verdict_invalid`, `verdict_nonce`,
+  `verdict_empty`, `verdict_no_passed`, `exit_code`, `disk_limit` (the repair pass of plan 1, with reason
+  `resource`), and the three of the table above. The evidence rule runs only on a run that plan 1 accepts,
+  so it never sees a `disk_limit` run.
+- The image probe of this task is `docker image inspect`, which starts no container. The containers of the
+  moved-tag test are started by the checker itself, so they have the labels of plan 1
+  (`swarm-core.check=1`, `swarm-core.hub=<id>`) and `--rm`. The `docker build` of the test `beforeAll`
+  starts no labelled container; `afterAll` removes its tag.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -677,12 +805,21 @@ In `test/checker.test.ts` (`none` mode):
 
 ```ts
 const MUL = "tests/units/U-calc-0001/mul.test.mjs::mul 2 3";
+const writer = (tests: string) => ["node", "-e", `require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, `
+    + `JSON.stringify({schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:${tests}}))`];
+const check = (command: string[]) => ({ id: "x", image: "node:24-slim", command, timeoutS: 20 });
 
-it("rejects a run that does not report each expected test as passed", async () => {
+it("rejects a run that does not report an expected test", async () => {
     const v = await ctx.checker.checkSubmission(req(await f.makePatch(writeMul), {
         expectedTests: [MUL, "tests/units/U-calc-0001/mul.test.mjs::mul 0 7"] }));
     expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed",
         failures: [{ name: "tests/units/U-calc-0001/mul.test.mjs::mul 0 7", expected: "passed", actual: "missing" }] });
+});
+
+it("rejects a run that reports an expected test as skipped", async () => {
+    const v = await ctx.checker.checkCommit({ commit: f.head, check: check(writer(`[{id:"x",outcome:"skipped"},{id:"y",outcome:"passed"}]`)),
+        expectedTests: ["x"] });
+    expect(v).toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "x", expected: "passed", actual: "skipped" }] });
 });
 
 it("accepts a run that reports each expected test as passed", async () => {
@@ -703,31 +840,48 @@ it.each([
         .toMatchObject({ class: "REJECTED", reason: "test_failed", failures: [{ name: "judge_changed", actual: file }] });
 });
 
-it("rejects a run that changes the program of its check command, and accepts the same run without the change", async () => {
+it("rejects a run whose tool rewrites itself with the same size and the old mtime, and accepts the same tool without the rewrite", async () => {
     const dir = await mkdtemp(join(tmpdir(), "tool-"));
-    const verdict = `printf '{"schema":"swarm-verdict/1","nonce":"%s","tests":[{"id":"t","outcome":"passed"}]}' "$SWARM_NONCE" > "$SWARM_VERDICT_FILE"`;
-    const tool = join(dir, "tool.sh"), calm = join(dir, "calm.sh");
-    await writeFile(tool, `#!/bin/sh\n${verdict}\necho "# ran" >> "$0"\n`, { mode: 0o755 });
-    await writeFile(calm, `#!/bin/sh\n${verdict}\n`, { mode: 0o755 });
-    const check = (command: string) => ({ id: "x", image: "node:24-slim", command: [command], timeoutS: 20 });
-    expect(await ctx.checker.checkCommit({ commit: f.head, check: check(tool) }))
+    const body = (rewrite: boolean) => `#!/usr/bin/env node\nimport { readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";\n`
+        + `writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify({ schema: "swarm-verdict/1", nonce: process.env.SWARM_NONCE, tests: [{ id: "t", outcome: "passed" }] }));\n`
+        + (rewrite ? `const me = new URL(import.meta.url).pathname; const st = statSync(me);\n`
+            + `writeFileSync(me, readFileSync(me, "utf8").replace("// MARK" + "-A", "// MARK" + "-B")); utimesSync(me, st.atime, st.mtime);\n` : "")
+        + "// MARK-A\n";
+    const tool = join(dir, "tool.mjs"), calm = join(dir, "calm.mjs");
+    await writeFile(tool, body(true), { mode: 0o755 });
+    await writeFile(calm, body(false), { mode: 0o755 });
+    for (const file of [tool, calm]) await utimes(file, 1700000000, 1700000000);   // a whole second, so the old mtime comes back exactly
+    expect(await ctx.checker.checkCommit({ commit: f.head, check: check([tool]) }))
         .toMatchObject({ class: "REJECTED", failures: [{ name: "toolchain_changed", actual: await realpath(tool) }] });
-    expect(await ctx.checker.checkCommit({ commit: f.head, check: check(calm) })).toMatchObject({ class: "ACCEPTED" });
+    expect(await ctx.checker.checkCommit({ commit: f.head, check: check([calm]) })).toMatchObject({ class: "ACCEPTED" });
 });
 ```
 
-In `test/checker.sandbox.test.ts` (`docker` mode; `beforeAll` builds the second image with `docker build
--t swarm-test-other:1 -` from the text `FROM node:24-slim\nLABEL swarm.test=1\n`, which needs no network
-(run), and `docker tag node:24-slim swarm-test-tool:1`; `afterAll` removes both tags):
+In `test/checker.sandbox.test.ts` (`docker` mode; `beforeAll` builds a second image with `docker build -t
+swarm-test-other:1 -` from the text `FROM node:24-slim\nLABEL swarm.test=1\n`, which needs no network
+(run), and runs `docker tag node:24-slim swarm-test-tool:1`; `afterAll` removes both tags):
 
 ```ts
+const slow = ["node", "-e", `setTimeout(() => require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify(`
+    + `{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]})), 3000)`];
+
+it("runs the image by the id that the hub resolved, not by its tag", async () => {
+    const id = (await promisify(execFile)("docker", ["image", "inspect", "--format", "{{.Id}}", "swarm-test-tool:1"])).stdout.trim();
+    let args: string[] = [];
+    const docker = new LocalProcessChecker(f.repo, { sandbox: "docker", onDockerRun: (a) => { args = a; } });
+    await docker.checkCommit({ commit: f.head, check: { id: "x", image: "swarm-test-tool:1", command: ["node", "-e", "0"], timeoutS: 30 } });
+    expect(id).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(args).toContain(id);
+    expect(args).not.toContain("swarm-test-tool:1");
+});
+
 it("rejects a run when the tag of its image moves to another image during the run; twin: with no move, it accepts", async () => {
-    const docker = new LocalProcessChecker(f.repo, { sandbox: "docker" });
-    const slow = ["node", "-e", `setTimeout(() => require("fs").writeFileSync(process.env.SWARM_VERDICT_FILE, JSON.stringify(`
-        + `{schema:"swarm-verdict/1",nonce:process.env.SWARM_NONCE,tests:[{id:"t",outcome:"passed"}]})), 2000)`];
+    let name = "";
+    const docker = new LocalProcessChecker(f.repo, { sandbox: "docker", onDockerRun: (a) => { name = a[a.indexOf("--name") + 1]; } });
     const check = { id: "x", image: "swarm-test-tool:1", command: slow, timeoutS: 30 };
     const moved = docker.checkCommit({ commit: f.head, check });
-    await new Promise((r) => setTimeout(r, 700));
+    await expect.poll(async () => name !== "" && (await promisify(execFile)("docker", ["ps", "--filter", `name=${name}`, "--format", "{{.Names}}"])).stdout.includes(name),
+        { timeout: 20000 }).toBe(true);
     await promisify(execFile)("docker", ["tag", "swarm-test-other:1", "swarm-test-tool:1"]);
     expect(await moved).toMatchObject({ class: "REJECTED", failures: [{ name: "toolchain_changed", actual: "swarm-test-tool:1" }] });
     await promisify(execFile)("docker", ["tag", "node:24-slim", "swarm-test-tool:1"]);
@@ -746,15 +900,16 @@ it("checks a submission against the expected tests of its unit", async () => {
 });
 ```
 
-Wrong builds. No expected-test check: the first test is `ACCEPTED`. No hash compare: the judge-file and
-harness tests are `ACCEPTED` (run: the fixture check exits 0 after the append, and the hashes differ). No
-tool-chain check in `none` mode: `tool.sh` is `ACCEPTED`. A `docker` run by tag with no second resolve:
-the moved-tag test is `ACCEPTED`. An intake that passes `[]`: the spy sees `[[]]`.
+Wrong builds. No expected-test check: the first test is `ACCEPTED`. A check that accepts `skipped`: the
+second test is `ACCEPTED`. No hash compare: the judge-file and harness tests are `ACCEPTED` (run: the
+fixture check exits 0 after the append; the gate reviewer also ran it on plan 1 code). A none-mode compare
+of `size` and `mtimeMs` only: the self-rewrite test is `ACCEPTED` (run: only `ctimeMs` changes). A `docker`
+run by tag: the id test sees the tag. A `docker` build with no second resolve: the moved-tag test is
+`ACCEPTED`. An intake that passes `[]`: the spy sees `[[]]`.
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/checker.test.ts test/checker.sandbox.test.ts test/intake.test.ts` — FAIL.
 - [ ] **Step 3: Implement** the request types, the watch list, the hashes, the two tool-chain checks, the
-  evidence rule, the intake argument, `spyChecker`. Change the callers of `checkCommit` in `src/lander.ts`
-  only if the type needs it (the new field is optional).
+  `onDockerRun` option, the evidence rule, the intake argument, `spyChecker`.
 - [ ] **Step 4: Run** — the same command, then `npm run typecheck` — all passed. Prove the wrong builds of
   the list.
 - [ ] **Step 5: Commit**
@@ -767,23 +922,21 @@ git commit -m "feat: positive evidence: expected tests, judge hashes, tool chain
 
 ---
 
-### Task 5: Stops and the switches
+### Task 5: Unit stops, and the lock order
 
-Spec 8.1 (stops and their effect), 8.2 (`withdrawn`), 10 rule 7, 14.2 (`owner_stop`, `owner_resume`,
-`owner_update_unit`, `owner_withdraw`), 16 (runaway swarm). **Smaller in the intake:** `stillChecking`
-already refuses a result when the state is not `checking` with the same `checking_seq`, so a verdict of a
-check that ends after a stop is already dropped. This task adds only the test of it, and no new
-`IntakeResult` kind.
+Spec 8.1 (stops and their effect), 8.2 (`withdrawn`), 10 rule 7, 14.2 (`owner_withdraw`, `owner_resume`).
+Split from the first version's Task 5: this task has the stops of a unit and the lock order; Task 6 has
+the switches, the alerts, and `updateUnit`.
 
 **Files:**
-- Create: `migrations/010_stops.sql`, `src/stops.ts`, `src/states.ts`, `src/limits.ts`
-- Modify: `src/events.ts`, `src/desk.ts`, `src/submit.ts` (`SubmissionState`), `src/lander.ts` (its `stop`
-  goes through `stopPart`), `src/units.ts` (`updateUnit`), `src/errors.ts`, `test/helpers/faults.ts`
-  (`beforeRun`), `test/helpers/scenario.ts` (`unitRow`, `alertKinds`)
+- Create: `migrations/011_stops.sql`, `src/stops.ts`, `src/states.ts`, `src/limits.ts`
+- Modify: `src/events.ts`, `src/desk.ts`, `src/submit.ts` (`SubmissionState`), `src/intake.ts` (the lock
+  order), `src/http/app.ts` (`stopped` gives 409), `src/errors.ts`, `test/helpers/faults.ts` (`beforeRun`),
+  `test/helpers/scenario.ts` (`unitRow`, `projectLockWaiters`)
 - Test: `test/stops.test.ts`
 
 **Interfaces:**
-- Consumes: `record`, `withTx`, `checkOnBase`, `takeInbox`.
+- Consumes: `record`, `withTx`, `takeInbox`, `stillChecking`.
 - Produces:
 
 ```ts
@@ -792,34 +945,19 @@ export const LIVE_SUBMISSION_STATES = ["queued", "checking", "accepted", "waitin
 // src/stops.ts
 export type BlockReason = "needs_decision" | "missing_dependency" | "obsolete" | "check_unstable" | "dependency_reverted";
 export type Stop = { kind: "paused" } | { kind: "blocked"; reason: BlockReason } | { kind: "withdrawn" };
-export type Part = "issue" | "intake" | "lander";
 export function lockProject(tx: pg.PoolClient, project: string): Promise<void>;   // SELECT pg_advisory_xact_lock(hashtext($1))
 export function stopUnitTx(ctx: Ctx, tx: pg.PoolClient, actor: string, unitId: string, stop: Stop): Promise<void>;  // the caller holds the project lock
-export function stopUnit(ctx: Ctx, actor: string, unitId: string, stop: Stop): Promise<void>;
+export function stopUnit(ctx: Ctx, actor: string, unitId: string, stop: Stop): Promise<void>;   // its own transaction; lockProject first
 export function resumeUnit(ctx: Ctx, actor: string, unitId: string): Promise<void>;
-export function stopPart(ctx: Ctx, tx: pg.PoolClient, actor: string, part: Part, cause: string,
-    data?: Record<string, unknown>): Promise<void>;
-export function resumePart(ctx: Ctx, actor: string, part: Part): Promise<void>;
-export function partState(db: pg.Pool | pg.PoolClient, project: string, part: Part): Promise<{ stopped: boolean; cause: string | null }>;
-// src/units.ts
-export function updateUnit(ctx: Ctx, actor: string, unitId: string, changes: Partial<Omit<UnitSpec, "id" | "kind">>,
-    bundleFiles?: { name: string; content: Buffer }[]): Promise<{ bundleSha256: string | null; expectedTests: string[] }>;
 // src/submit.ts
 export type SubmissionState = "queued" | "checking" | "accepted" | "waiting" | "landing" | "landed"
     | "rejected" | "cancelled" | "superseded" | "stale" | "unstable";
-// src/desk.ts: NextReply "none" reason gains "stopped"
 // src/errors.ts: DomainCode gains "stopped" | "state"
 ```
 
 - Events: `unit.stopped` (data `{ stop: "paused" | "blocked" | "withdrawn"; reason: BlockReason | null;
-  leases: string[]; submissions: string[] }`), `unit.resumed` (data `{}`), `unit.updated` (data: the fields
-  of `UnitSpec` without `id` and `kind`, plus `bundleSha256`, `expectedTests`, `price`), `project.stopped`
-  (data `{ part: "issue" | "intake"; cause: string }`), `project.resumed` (data `{ part: Part }`). The
-  lander keeps its event `project.lander_stopped` (data `{ cause; commit }`).
-- Tables: column `units.stop_reason TEXT`. Operational `hub_switches(project TEXT, part TEXT, stopped
-  BOOLEAN NOT NULL, cause TEXT, PRIMARY KEY (project, part))` for `issue` and `intake`. Operational
-  `alerts(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL,
-  data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL)`.
+  leases: string[]; submissions: string[] }`), `unit.resumed` (data `{}`).
+- Column `units.stop_reason TEXT`.
 
 **Decisions:**
 
@@ -841,24 +979,16 @@ export type SubmissionState = "queued" | "checking" | "accepted" | "waiting" | "
   edit, a new dependency), so no rule can see it end by itself.
 - **Calls on a withdrawn lease** (spec 10 rule 7): `beat` returns `{ stop: "withdrawn" }` (plan 1
   behavior). `useLease` gives `DomainError("stopped")` for a `withdrawn` lease, so an upload, a bundle
-  download, a submit, and `swarm_context` refuse with the code `stopped`.
-- **The intake and a stop.** No change: the stop sets the submission to `cancelled`, so `stillChecking`
-  is false and the intake records nothing and returns `idle`.
-- **The switches.** `stopPart` with `issue` or `intake` writes `hub_switches` and records
-  `project.stopped`; with `lander` it calls the existing `stop(ctx, tx, cause, commit)` of `src/lander.ts`
-  (export it as `stopLander`), which records `project.lander_stopped` and sets `lander_state`. For `intake`
-  and `lander` it also inserts an `alerts` row with kind `intake_stopped` or `lander_stopped` and data
-  `{ cause, ...data }`. The lander's own stops (`foreign_commit`, `base_fails`) go through `stopPart`, so
-  they alert too. `resumePart` clears the switch and records `project.resumed`. For the lander it also
-  sets `known_head` to the head of `main`. Ruling: the human who resumes the lander after a foreign commit
-  accepts that commit, else the next reconcile stops again.
-- **`owner_stop` is the switch `issue`.** In `next`, after the session check: if `issue` is stopped, return
-  `{ kind: "none", reason: "stopped", retryAfterS: STOP_RETRY_AFTER_S }`. Leases that exist continue.
-- **`updateUnit`** needs the stop `paused` or `blocked`, else `DomainError("state")`. Ruling: then no lease
-  and no submission is live, so no agent works under old terms. It merges the changes, runs the checks of
-  `postUnit` (with `Object.hasOwn` for the check), makes a new bundle patch if `bundleFiles` is given (else
-  it keeps the old one), runs `checkOnBase` at the head of `main`, and records `unit.updated` and
-  `bundle.base_checked`.
+  download, a submit, and `swarm_context` refuse with the code `stopped`. `leaseErrorStatus` in
+  `src/http/app.ts` maps `stopped` to HTTP 409 (today it maps only `lease` and `too_large`, and each other
+  `DomainError` becomes a 500).
+- **The lock order** (Global Constraints). The verdict transaction of the intake (`processNextSubmission`,
+  the `FAULT` requeue and the verdict) calls `lockProject` as its first statement, before `stillChecking`.
+  With that order, a stop that holds the project lock and cancels the submission finishes first, then the
+  intake sees that the state is not `checking` and records nothing (run: two clients; the old order, with
+  the lock after the row lock, gives `deadlock detected`).
+- **The intake and a stop.** The stop sets the submission to `cancelled`, so `stillChecking` is false and
+  the intake records nothing and returns `idle` (plan 1 behavior; no new `IntakeResult` kind).
 
 - [ ] **Step 1: Write the failing test** in `test/stops.test.ts` (`beforeEach` also calls `postFixtureUnits()`)
 
@@ -878,6 +1008,14 @@ it("withdraws the lease of a unit that gets a stop, tells the holder, and frees 
     expect((await status(u.ctx, u.ann.id, a.session, {})).inbox)
         .toEqual([{ kind: "notice", data: { unit: "U-calc-0001", stop: "paused", reason: null } }]);
     await u.drop();
+});
+
+it("answers 409 to an upload on a withdrawn lease", async () => {
+    const n = await takeUnit(t, ann);
+    await stopUnit(ctx, owner.id, "U-calc-0001", { kind: "withdrawn" });
+    const res = await createApp(ctx).request(`/v1/leases/${n.lease.id}/patch`, { method: "PUT", body: "x",
+        headers: { authorization: `Bearer ${n.lease.token}` } });
+    expect(res.status).toBe(409);
 });
 
 it("cancels each live submission of the unit, and a cancelled patch can be submitted again", async () => {
@@ -900,39 +1038,39 @@ it("does not record the verdict of a check that ends after a stop of its unit", 
     expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(0);
 });
 
+it("records no verdict and does not deadlock when a stop takes the project lock while the intake records", async () => {
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const holder = await ctx.db.connect();
+    let stopper: Promise<void> = Promise.resolve();
+    const checker: CheckerBackend = {
+        checkSubmission: async (req) => {
+            const v = await ctx.checker.checkSubmission(req);
+            await holder.query("BEGIN");
+            await lockProject(holder, ctx.config.projectId);
+            stopper = (async () => {
+                await expect.poll(() => projectLockWaiters(t), { timeout: 10000 }).toBeGreaterThanOrEqual(1);   // the intake waits
+                await stopUnitTx(ctx, holder, owner.id, "U-calc-0001", { kind: "withdrawn" });
+                await holder.query("COMMIT");
+            })();
+            return v;
+        },
+        checkCommit: (r) => ctx.checker.checkCommit(r),
+    };
+    try {
+        expect(await processNextSubmission({ ...ctx, checker })).toEqual({ kind: "idle" });
+        await stopper;
+        expect(await submissionState(t, s.submission)).toBe("cancelled");
+        expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts")).rows[0].n).toBe(0);
+    } finally {
+        holder.release(true);
+    }
+});
+
 it("keeps a withdrawn unit final, and refuses a stop on a landed unit", async () => {
     await stopUnit(ctx, owner.id, "U-calc-0002", { kind: "withdrawn" });
     await expect(resumeUnit(ctx, owner.id, "U-calc-0002")).rejects.toMatchObject({ code: "state" });
     await landUnit1(t, ann);
     await expect(stopUnit(ctx, owner.id, "U-calc-0001", { kind: "paused" })).rejects.toMatchObject({ code: "state" });
-});
-
-it("stops all new leases at once with the issue switch, and gives work again after a resume", async () => {
-    const a = await takeUnit(t, ann);
-    await withTx(ctx.db, (tx) => stopPart(ctx, tx, owner.id, "issue", "owner_stop"));
-    const jb = await join(ctx, bob.id, joinInput);
-    expect(await next(ctx, bob.id, jb.session, {})).toMatchObject({ kind: "none", reason: "stopped", retryAfterS: 300 });
-    expect(await beat(ctx, a.lease.token)).toHaveProperty("expiresAt");
-    await resumePart(ctx, owner.id, "issue");
-    expect(await next(ctx, bob.id, jb.session, {})).toMatchObject({ kind: "unit" });
-});
-
-it("alerts the owner when the lander stops on a foreign commit", async () => {
-    await landerState(ctx);
-    await pushForeignCommit(f);
-    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
-    expect(await alertKinds(t)).toEqual(["lander_stopped"]);
-});
-
-it("lets the owner update a paused unit with a new bundle, and resume it", async () => {
-    const sub94 = Buffer.from(`export const tests = { "sub 9 4": { args: ["sub", "9", "4"], expected: "5" } };\n`);
-    await expect(updateUnit(ctx, owner.id, "U-calc-0002", { title: "x" })).rejects.toMatchObject({ code: "state" });
-    await stopUnit(ctx, owner.id, "U-calc-0002", { kind: "paused" });
-    const r = await updateUnit(ctx, owner.id, "U-calc-0002", { title: "Add the sub operation, v2" }, [{ name: "sub.test.mjs", content: sub94 }]);
-    expect(r.expectedTests).toEqual(["tests/units/U-calc-0002/sub.test.mjs::sub 9 4"]);
-    await resumeUnit(ctx, owner.id, "U-calc-0002");
-    expect(await unitRow(t, "U-calc-0002")).toMatchObject({ title: "Add the sub operation, v2", stop: "none",
-        expected_tests: ["tests/units/U-calc-0002/sub.test.mjs::sub 9 4"] });
 });
 
 it("rebuilds the stops from the ledger", async () => {
@@ -945,38 +1083,149 @@ it("rebuilds the stops from the ledger", async () => {
 ```
 
 Wrong builds. A stop that does not end the hold: bob gets no unit 3. A stop that does not withdraw the
-lease: `beat` returns `expiresAt`. A `stillChecking` that reads only the state, not `checking_seq` (plan 1
-wrong build M30) is not caught here; plan 1's test P18 keeps it. A `next` that ignores the switch: bob gets
-a unit while the switch is on. A lander stop that does not use `stopPart`: no alert. A projection with no
-`stop_reason`: the rebuild test differs.
+lease: `beat` returns `expiresAt`. No 409 mapping: the route answers 500. The lock after the row lock in
+the intake: the two-client test fails with `deadlock detected` (run). A projection with no `stop_reason`:
+the rebuild test differs.
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/stops.test.ts` — FAIL, no module.
-- [ ] **Step 3: Implement** the migration, `src/states.ts`, `src/limits.ts` (the five constants of the
+- [ ] **Step 3: Implement** the migration, `src/states.ts`, `src/limits.ts` (the six constants of the
   Global Constraints), `src/stops.ts`, the events and projections, the changes in `desk.ts`, `submit.ts`,
-  `lander.ts`, `updateUnit`, the helpers. Replace the inline lists of live states in `src/events.ts` by
+  `intake.ts`, `app.ts`, the helpers. Replace the inline lists of live states in `src/events.ts` by
   `LIVE_SUBMISSION_STATES`.
-- [ ] **Step 4: Run** — `npx vitest run test/stops.test.ts test/desk.test.ts test/submit.test.ts test/intake.test.ts test/lander.test.ts && npm run typecheck` — all passed. Prove the wrong builds of the list.
+- [ ] **Step 4: Run** — `npx vitest run test/stops.test.ts test/desk.test.ts test/submit.test.ts test/intake.test.ts test/mcp.test.ts && npm run typecheck` — all passed. Prove the wrong builds of the list.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add migrations/010_stops.sql src/stops.ts src/states.ts src/limits.ts src/events.ts src/desk.ts src/submit.ts \
-    src/lander.ts src/units.ts src/errors.ts test/helpers/faults.ts test/helpers/scenario.ts test/stops.test.ts
-git commit -m "feat: stops, the issue and intake switches, alerts, unit update"
+git add migrations/011_stops.sql src/stops.ts src/states.ts src/limits.ts src/events.ts src/desk.ts src/submit.ts \
+    src/intake.ts src/http/app.ts src/errors.ts test/helpers/faults.ts test/helpers/scenario.ts test/stops.test.ts
+git commit -m "feat: unit stops, the lock order of the project, 409 for a stopped lease"
 ```
 
 ---
 
-### Task 6: The repair window and late submission
+### Task 6: The switches, the alerts, and the update of a unit
 
-Spec 8.1 (the hold of a repair window), 8.3 (repair window), 10 rule 6. **Changed:** the window opens
-inside `recordVerdict`, so the intake and the lander need no call of their own; the late path starts also
-when `useLease` expires the lease in the same call.
+Spec 8.1, 12.2 rule 6 (the lander stop alerts the owner), 14.2 (`owner_stop`, `owner_update_unit`), 15
+(the human accepts a direct push), 16 (runaway swarm). Split from the first version's Task 5.
 
 **Files:**
-- Create: `migrations/011_repair.sql`, `src/holds.ts`
-- Modify: `src/events.ts`, `src/verdicts.ts`, `src/desk.ts`, `src/submit.ts`, `src/worker.ts`,
-  `src/errors.ts`, `test/helpers/scenario.ts` (`rejectedSubmission`), `test/helpers/edits.ts` (`writeSub`,
-  `EDITS`), and the plan 1 tests of the table "Edits to plan 1 tests"
+- Create: `migrations/012_switches.sql`
+- Modify: `src/stops.ts`, `src/events.ts`, `src/desk.ts`, `src/lander.ts` (its `stop` goes through
+  `stopPart`), `src/units.ts` (`updateUnit`), `test/helpers/scenario.ts` (`alertKinds`)
+- Test: `test/switches.test.ts`
+
+**Interfaces:**
+- Consumes: `lockProject`, `checkOnBase`, `authenticate`-style role read from `accounts`.
+- Produces:
+
+```ts
+// src/stops.ts
+export type Part = "issue" | "intake" | "lander";
+export function stopPart(ctx: Ctx, tx: pg.PoolClient, actor: string, part: Part, cause: string,
+    data?: Record<string, unknown>): Promise<void>;                   // the caller holds the project lock
+export function resumePart(ctx: Ctx, accountId: string, part: Part): Promise<void>;   // checks the role of the account
+export function partState(db: pg.Pool | pg.PoolClient, project: string, part: Part): Promise<{ stopped: boolean; cause: string | null }>;
+// src/units.ts
+export function updateUnit(ctx: Ctx, actor: string, unitId: string, changes: Partial<Omit<UnitSpec, "id" | "kind">>,
+    bundleFiles?: { name: string; content: Buffer }[]): Promise<{ bundleSha256: string | null; expectedTests: string[] }>;
+// src/desk.ts: NextReply "none" reason gains "stopped"
+```
+
+- Events: `project.stopped` (data `{ part: "issue" | "intake"; cause: string }`), `project.resumed` (data
+  `{ part: Part }`), `unit.updated` (data: the fields of `UnitSpec` without `id` and `kind`, plus
+  `bundleSha256`, `expectedTests`, `price`). The lander keeps its event `project.lander_stopped` (data `{
+  cause; commit }`).
+- Tables: operational `hub_switches(project TEXT, part TEXT, stopped BOOLEAN NOT NULL, cause TEXT, PRIMARY
+  KEY (project, part))` for `issue` and `intake`; operational `alerts(id BIGINT GENERATED ALWAYS AS
+  IDENTITY PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, data JSONB NOT NULL, created_at
+  TIMESTAMPTZ NOT NULL)`.
+
+**Decisions:**
+
+- **`stopPart`** with `issue` or `intake` writes `hub_switches` and records `project.stopped`; with `lander`
+  it calls the existing `stop(ctx, tx, cause, commit)` of `src/lander.ts` (export it as `stopLander`), which
+  records `project.lander_stopped` and sets `lander_state`. For `intake` and `lander` it also inserts an
+  `alerts` row with kind `intake_stopped` or `lander_stopped` and data `{ cause, ...data }`. The lander's own
+  stops (`foreign_commit`, `base_fails`) go through `stopPart`, in a transaction that calls `lockProject`
+  first.
+- **`resumePart`** reads the role of the account. `issue` and `intake` need `planner` or `owner`; `lander`
+  needs `owner`, else `DomainError("role")`. It clears the switch and records `project.resumed`. For the
+  lander it also sets `known_head` to the head of `main`; Task 13 adds the record of each revert trailer in
+  the commits that this resume accepts. Ruling (controller, M2): a lander that stopped on a foreign commit
+  resumes only by a human, because the resume accepts a commit that never ran the gate, and the design gives
+  that acceptance to a human (spec 12.6, 15). In stage 1 the human is the `owner` account. (The role
+  `planner` comes in Task 15; until then the rule is "only `owner`".)
+- **`owner_stop` is the switch `issue`.** In `next`, after the session check: if `issue` is stopped, return
+  `{ kind: "none", reason: "stopped", retryAfterS: STOP_RETRY_AFTER_S }`. Leases that exist continue.
+- **`updateUnit`** needs the stop `paused` or `blocked`, else `DomainError("state")`. Ruling: then no lease
+  and no submission is live, so no agent works under old terms. It merges the changes, runs the checks of
+  `postUnit` (with `Object.hasOwn` for the check), makes a new bundle patch if `bundleFiles` is given (else
+  it keeps the old one), runs `checkOnBase` at the head of `main`, and records `unit.updated` and
+  `bundle.base_checked`.
+
+- [ ] **Step 1: Write the failing test** in `test/switches.test.ts` (`beforeEach` also calls `postFixtureUnits()`)
+
+```ts
+it("stops all new leases at once with the issue switch, and gives work again after a resume", async () => {
+    const a = await takeUnit(t, ann);
+    await withTx(ctx.db, async (tx) => { await lockProject(tx, ctx.config.projectId); await stopPart(ctx, tx, owner.id, "issue", "owner_stop"); });
+    const jb = await join(ctx, bob.id, joinInput);
+    expect(await next(ctx, bob.id, jb.session, {})).toMatchObject({ kind: "none", reason: "stopped", retryAfterS: 300 });
+    expect(await beat(ctx, a.lease.token)).toHaveProperty("expiresAt");
+    await resumePart(ctx, owner.id, "issue");
+    expect(await next(ctx, bob.id, jb.session, {})).toMatchObject({ kind: "unit" });
+});
+
+it("alerts the owner when the lander stops on a foreign commit, and lets only an owner resume it", async () => {
+    await landerState(ctx);
+    await pushForeignCommit(f);
+    expect(await landNext(ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await alertKinds(t)).toEqual(["lander_stopped"]);
+    await expect(resumePart(ctx, ann.id, "lander")).rejects.toMatchObject({ code: "role" });
+    await resumePart(ctx, owner.id, "lander");
+    expect(await landerState(ctx)).toMatchObject({ stopped: false, knownHead: await ctx.repo.headOfMain() });
+});
+
+it("lets the owner update a paused unit with a new bundle, and resume it", async () => {
+    const sub94 = Buffer.from(`export const tests = { "sub 9 4": { args: ["sub", "9", "4"], expected: "5" } };\n`);
+    await expect(updateUnit(ctx, owner.id, "U-calc-0002", { title: "x" })).rejects.toMatchObject({ code: "state" });
+    await stopUnit(ctx, owner.id, "U-calc-0002", { kind: "paused" });
+    const r = await updateUnit(ctx, owner.id, "U-calc-0002", { title: "Add the sub operation, v2" }, [{ name: "sub.test.mjs", content: sub94 }]);
+    expect(r.expectedTests).toEqual(["tests/units/U-calc-0002/sub.test.mjs::sub 9 4"]);
+    await resumeUnit(ctx, owner.id, "U-calc-0002");
+    expect(await unitRow(t, "U-calc-0002")).toMatchObject({ title: "Add the sub operation, v2", stop: "none",
+        expected_tests: ["tests/units/U-calc-0002/sub.test.mjs::sub 9 4"] });
+});
+```
+
+Wrong builds. A `next` that ignores the switch: bob gets a unit while the switch is on. A lander stop that
+does not use `stopPart`: no alert. A `resumePart` with no role check: ann resumes the lander. An update of a
+unit with no stop: the first line of the update test passes.
+
+- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/switches.test.ts` — FAIL.
+- [ ] **Step 3: Implement** the migration, `stopPart`, `resumePart`, `partState`, the switch in `next`,
+  `stopLander`, `updateUnit`, `alertKinds`.
+- [ ] **Step 4: Run** — `npx vitest run test/switches.test.ts test/stops.test.ts test/lander.test.ts test/desk.test.ts && npm run typecheck` — all passed. Prove the wrong builds of the list.
+- [ ] **Step 5: Commit**
+
+```bash
+git add migrations/012_switches.sql src/stops.ts src/events.ts src/desk.ts src/lander.ts src/units.ts \
+    test/helpers/scenario.ts test/switches.test.ts
+git commit -m "feat: issue, intake, and lander switches, alerts, unit update"
+```
+
+---
+
+### Task 7: The repair window and late submission
+
+Spec 8.1 (the hold of a repair window), 8.3 (repair window), 10 rule 6.
+
+**Files:**
+- Create: `migrations/013_repair.sql`, `src/holds.ts`
+- Modify: `src/events.ts`, `src/verdicts.ts`, `src/desk.ts`, `src/submit.ts`, `src/lander.ts` (the lock
+  order of its verdict transactions), `src/worker.ts`, `src/errors.ts`, `test/helpers/scenario.ts`
+  (`rejectedSubmission`), `test/helpers/edits.ts` (`writeSub`, `EDITS`), and the plan 1 tests of rows 3 to
+  7 of the table "Edits to plan 1 tests"
 - Test: `test/repair.test.ts`
 
 **Interfaces:**
@@ -985,9 +1234,9 @@ when `useLease` expires the lease in the same call.
 
 ```ts
 // src/holds.ts
-export function openRepair(ctx: Ctx, tx: pg.PoolClient, s: { id: string; unit: string; account: string }, now: Date): Promise<void>;
+export function openRepair(ctx: Ctx, tx: pg.PoolClient, s: { id: string; unit: string; account: string }, now: Date): Promise<void>;  // the caller holds the project lock
 export function closeDueHolds(ctx: Ctx, tx: pg.PoolClient, now: Date): Promise<number>;   // the caller holds the project lock
-export function sweepHolds(ctx: Ctx): Promise<number>;                                     // its own transaction, with the lock
+export function sweepHolds(ctx: Ctx): Promise<number>;                                     // its own transaction; lockProject first
 // src/errors.ts: DomainCode gains "superseded" | "does_not_apply"
 // src/desk.ts: UnitView.dead becomes { reason: string; tests?: string[] }[]
 ```
@@ -1004,16 +1253,20 @@ export function sweepHolds(ctx: Ctx): Promise<number>;                          
   `recordVerdict` calls `openRepair` in the same transaction when the class is `REJECTED`. `openRepair`
   records `unit.repair_opened` with `until = now + REPAIR_WINDOW_S`; its projection sets `repair_account`
   and `repair_until`. The unit stays `held`. Ruling: `recordVerdict` is the only path for a verdict, so a
-  rejection of the intake and of the lander (`interaction`, `bundle_conflict`, `lander_input`, `resource`)
-  all open the window, and no caller can forget it.
+  rejection of the intake and of the lander all open the window, and no caller can forget it.
+- **Lock order.** `recordVerdict` and `openRepair` do not take the project lock. Each caller calls
+  `lockProject` as the first statement of its transaction: the intake since Task 5; this task adds it to
+  each verdict transaction of `src/lander.ts` (the `reject` closure and the regression rejection) and of
+  `sweepHolds`.
 - **The window belongs to the author account, in each session.** Ruling: spec 8.3 gives the window to
   "the author", and spec 9.1 says "the repair lease of the session". A session handle is lost when an agent
   crashes; the account stays. Plan 1's end-to-end repair test also takes the repair with a new session.
-- **`next`** gets two new steps. After step (1): `closeDueHolds(ctx, tx, now)`. After step (3), the lease
-  limit: if a unit has `repair_account` = this account, `repair_until > now`, and the stop `none`, grant a
-  lease on it (the oldest such unit) with `repair: true` and the head that step (4) reads as the base (read
-  the head and the manifest one time, before step 3b). The projection of `lease.granted` clears
-  `repair_account` and `repair_until`.
+- **`next`** gets two new steps. After step (1): `closeDueHolds(ctx, tx, now)`. After step (2), **before
+  the lease limit of step (3)**: if a unit has `repair_account` = this account, `repair_until > now`, and the
+  stop `none`, grant a lease on it (the oldest such unit) with `repair: true`; the base is the head that
+  step (4) reads, so read the head and the manifest one time, before this step. The projection of
+  `lease.granted` clears `repair_account` and `repair_until`. Ruling: spec 8.3 says that `swarm_next`
+  returns the repair lease "first", so the limit does not hide it.
 - **`closeDueHolds`** records `unit.repair_closed` for each unit with `repair_until < now`. The data
   `tests` is the list of the failure names of the newest `REJECTED` verdict of a submission of the unit.
   Its projection clears the two columns, sets the unit `ready` when it has no active lease and no live
@@ -1027,19 +1280,33 @@ export function sweepHolds(ctx: Ctx): Promise<number>;                          
   1. The patch is in the store (`patch`), and the base is the base of the lease (`base`).
   2. `buildCommit(lease.baseCommit, [patch])` applies, else `DomainError("does_not_apply")`. This runs
      before the transaction.
-  3. In one transaction with the project lock, the unit row `FOR UPDATE`: a stop gives
+  3. In one transaction, `lockProject` first, then the unit row `FOR UPDATE`: a stop gives
      `DomainError("stopped")`; a lease of the unit with a higher `seq` gives `DomainError("superseded")`; a
      unit that is not `ready` gives `DomainError("superseded")`; a `held` unit of the project whose scope
      overlaps gives `DomainError("scope")`.
   4. Record `submission.created` with `late: true`, and `lease.submitted` (its projection changes only an
      `active` lease, so the lease stays `expired`). The projection of `submission.created` sets a `ready`
      unit to `held`.
+- **The normal submit** (an active lease) also calls `lockProject` as the first statement of its
+  transaction, before the `FOR UPDATE` of the lease row that plan 1's `submit` takes (`src/submit.ts`).
+  Ruling (controller, N2): with no lock, a stop at the same instant can miss the new submission; with the
+  lock after the row lock, a stop that holds the project lock and updates the lease row deadlocks with it.
+- **The blob of a late submission** (the repair pass of plan 1 removes the unreferenced blobs of a lease
+  when the lease ends). The blob of a submission is never removed. For an `expired` lease, the cleanup of
+  its unreferenced blobs must wait until the late path is closed for that lease: a lease of the unit with a
+  higher `seq` is granted, the unit gets a stop, or the unit lands (the three cases where step 3 refuses).
+  Before that, the late path turns the upload into a submission, and the blob is then referenced. Ruling:
+  spec 10 rule 6 lets an expired lease submit, so a cleanup at the moment of the expiry would break the
+  late path. **NOT TRACED:** the trigger of the cleanup in the code of the repair pass; the implementer
+  reads it at the start of this task and moves it for an expired lease if it runs at the expiry. The test
+  "accepts a late submit on an expired lease ..." below fails on a cleanup at expiry (the submit gives
+  `patch`).
 - Ruling for step 3, last two checks: spec 8.1 says that two scope locks never overlap. While the lease was
   expired, the unit was `ready`, and another unit with an overlapping scope can have taken a lease.
   Without the check, the late submission makes two overlapping holds.
 
 - [ ] **Step 1: Write the failing test** in `test/repair.test.ts` (`beforeEach` also calls
-  `postFixtureUnits()`; make the plan 1 edits of the table)
+  `postFixtureUnits()`; make rows 3 to 7 of the table, the Task 7 part)
 
 ```ts
 const MUL = "tests/units/U-calc-0001/mul.test.mjs::mul 2 3";
@@ -1050,6 +1317,24 @@ it("keeps the unit for its author after a rejection, and gives the author a repa
     expect((await takeUnit(t, bob)).unit.id).toBe("U-calc-0002");
     expect((await takeUnit(t, ann)).unit.id).toBe("U-calc-0001");         // a new session of the author
     expect(await unitRow(t, "U-calc-0001")).toMatchObject({ repair_account: null, repair_until: null });
+});
+
+it("gives the repair lease also to an author at the lease limit", async () => {
+    const u = await testCtx();
+    await postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);
+    await postUnit(u.ctx, u.owner.id, u.unit2, [{ name: "sub.test.mjs", content: u.subTest }]);
+    await postUnit(u.ctx, u.owner.id, { ...u.unit3, id: "U-calc-0007", scopeWrite: ["lib/"] }, []);
+    const j = await join(u.ctx, u.ann.id, joinInput);
+    const n1 = await next(u.ctx, u.ann.id, j.session, {});                      // unit 1
+    if (n1.kind !== "unit") throw new Error("expected unit 1");
+    const { patchSha256 } = await storePatchForLease(u.ctx, n1.lease.token, await u.f.makePatch(writeMulAsAdd));
+    await submit(u.ctx, n1.lease.token, { patchSha256, baseCommit: u.f.head, localCheck: "failed" });
+    expect(await next(u.ctx, u.ann.id, j.session, { another: true })).toMatchObject({ kind: "unit", unit: { id: "U-calc-0002" } });
+    expect(await next(u.ctx, u.ann.id, j.session, { another: true })).toMatchObject({ kind: "unit", unit: { id: "U-calc-0007" } });
+    expect(await processNextSubmission(u.ctx)).toMatchObject({ kind: "checked", verdict: "REJECTED" });   // the window opens
+    // ann now holds 2 active leases, the limit; the repair lease still comes first
+    expect(await next(u.ctx, u.ann.id, j.session, { another: true })).toMatchObject({ kind: "unit", unit: { id: "U-calc-0001" } });
+    await u.drop();
 });
 
 it("ends the window after 30 minutes, records the failed tests, and frees the scope lock", async () => {
@@ -1104,6 +1389,24 @@ it.each([
     await expect(submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" })).rejects.toMatchObject({ code });
 });
 
+it("does not deadlock when a stop takes the project lock while a submit runs, and refuses the submit", async () => {
+    const n = await takeUnit(t, ann);
+    const { patchSha256 } = await storePatchForLease(ctx, n.lease.token, await f.makePatch(writeMul));
+    const holder = await ctx.db.connect();
+    try {
+        await holder.query("BEGIN");
+        await lockProject(holder, ctx.config.projectId);
+        const submitting = submit(ctx, n.lease.token, { patchSha256, baseCommit: f.head, localCheck: "passed" });
+        await expect.poll(() => projectLockWaiters(t), { timeout: 10000 }).toBeGreaterThanOrEqual(1);   // the submit waits
+        await stopUnitTx(ctx, holder, owner.id, "U-calc-0001", { kind: "paused" });
+        await holder.query("COMMIT");
+        await expect(submitting).rejects.toMatchObject({ code: "stopped" });
+        expect((await ctx.db.query("SELECT count(*) AS n FROM submissions")).rows[0].n).toBe(0);
+    } finally {
+        holder.release(true);
+    }
+});
+
 it("refuses a late submit when another unit now holds an overlapping scope", async () => {
     const u = await testCtx();
     await postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);
@@ -1119,20 +1422,24 @@ it("refuses a late submit when another unit now holds an overlapping scope", asy
 });
 ```
 
-Wrong builds. A rejection that frees the unit at once: bob gets unit 1 in the first test. A window with no
-time limit: the sweep never closes it. A window for the session only: `takeUnit(t, ann)` makes a new
-session, which does not get unit 1, so `takeUnit` throws. A window opened by the intake only and not in
-`recordVerdict`: plan 1's bundle-conflict test sees `ready`. A late path with no scope check: the last
-test gets a submission, and two overlapping units are `held`.
+Wrong builds. A rejection that frees the unit at once: bob gets unit 1 in the first
+test. A repair grant after the lease limit: the lease-limit test gets `lease_limit`. A window with no time
+limit: the sweep never closes it. A window for the session only: `takeUnit(t, ann)` makes a new session,
+which does not get unit 1, so `takeUnit` throws. A window opened by the intake only and not in
+`recordVerdict`: row 6 (the bundle-conflict test) sees `ready`. A late path with no scope check: the last
+test gets a submission, and two overlapping units are `held`. A submit with no project lock: the poll of
+the stop-and-submit test never sees a waiter, and the stop finds a submission to cancel. A submit with the
+lock after the lease row lock: that test gives `deadlock detected`.
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/repair.test.ts` — FAIL, no module.
 - [ ] **Step 3: Implement** the migration, `src/holds.ts`, the events and projections, the call in
-  `recordVerdict`, the steps of `next`, the late path, the worker call, the helpers.
+  `recordVerdict`, the lock order in `src/lander.ts`, the steps of `next`, the late path, the worker call,
+  the helpers.
 - [ ] **Step 4: Run** — `npx vitest run test/repair.test.ts test/intake.test.ts test/submit.test.ts test/lander.test.ts test/desk.test.ts test/e2e.test.ts && npm run typecheck` — all passed. Prove the wrong builds of the list.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add migrations/011_repair.sql src/holds.ts src/events.ts src/verdicts.ts src/desk.ts src/submit.ts \
+git add migrations/013_repair.sql src/holds.ts src/events.ts src/verdicts.ts src/desk.ts src/submit.ts src/lander.ts \
     src/worker.ts src/errors.ts test/helpers/scenario.ts test/helpers/edits.ts test/repair.test.ts \
     test/intake.test.ts test/submit.test.ts test/lander.test.ts
 git commit -m "feat: repair window after a rejection, late submission on an expired lease"
@@ -1140,19 +1447,19 @@ git commit -m "feat: repair window after a rejection, late submission on an expi
 
 ---
 
-### Task 7: The intake: the run on the base at check time, and the fault rule
+### Task 8: The intake: the run on the base at check time, and the fault rule
 
-Spec 7.4 (`FAULT`), 8.3 (fault rule), 11.4 rule 2. **Changed:** it builds on `claimNext`, `runCheck`,
-`stillChecking`, and `exceptionFault` of `src/intake.ts`.
+Spec 7.4 (`FAULT`), 8.3 (fault rule), 11.4 rule 2. It builds on `claimNext`, `runCheck`, `stillChecking`,
+and `exceptionFault` of `src/intake.ts`.
 
 **Files:**
 - Modify: `src/intake.ts`, `src/events.ts`, `test/helpers/faults.ts` (`alwaysFaults`),
-  `test/helpers/scenario.ts` (`latestVerdict`), `test/intake.test.ts` (delete the plan 1 fault test)
+  `test/helpers/scenario.ts` (`latestVerdict`), `test/intake.test.ts` (rows 8 and 9 of the table)
 - Test: `test/intake.test.ts` (add tests)
 
 **Interfaces:**
-- Consumes: `base_checks`, `stopUnitTx`, `lockProject`, `stopPart`, `partState`, `recordVerdict`,
-  `MAX_FAULTS`.
+- Consumes: `base_checks`, `judgeBaseRun`, `stopUnitTx`, `lockProject`, `stopPart`, `partState`,
+  `recordVerdict`, `MAX_FAULTS`.
 - Produces:
 
 ```ts
@@ -1162,6 +1469,7 @@ export type IntakeResult = { kind: "idle" }
     | { kind: "superseded"; submission: string }
     | { kind: "stopped"; cause: "checker_fault" };
 export function processNextSubmission(ctx: Ctx): Promise<IntakeResult>;
+export function requeueStuck(ctx: Ctx, olderThanS: number): Promise<number>;   // as plan 1
 ```
 
 - Event `submission.superseded` (data `{ cause: "obsolete" }`). `submission.requeued` gains the cause
@@ -1173,36 +1481,45 @@ export function processNextSubmission(ctx: Ctx): Promise<IntakeResult>;
 2. `claimNext` (as now).
 3. **The run on the base** (spec 11.4 rule 2), in `runCheck`, only for a unit with `expect_on_base =
    fail`: read `base_checks` for (`base_commit` of the submission, `bundle_sha256` of the unit). If no row
-   exists: `buildCommit(base, [bundle])`, `checkCommit` with the check of the unit, and record
-   `bundle.base_checked` (not for a `FAULT`). If the class is `ACCEPTED`: in one transaction with the
-   project lock, and only if `stillChecking`, record `submission.superseded` and then `stopUnitTx(... {
-   kind: "blocked", reason: "obsolete" })`; return `superseded`. A `FAULT` or an exception of this run
-   counts as a fault of the submission (step 5).
+   exists: `buildCommit(base, [bundle])`, `checkCommit` with the check of the unit, and `judgeBaseRun` (the
+   table of Task 3). The outcome:
+   - ok (`REJECTED` `test_failed` with a failed bundle test): record `bundle.base_checked` (the cache), and
+     go on to step 4.
+   - `passes_on_base`: record `bundle.base_checked` with class `ACCEPTED`; then, in one transaction with
+     `lockProject` first and only if `stillChecking`, record `submission.superseded` and then
+     `stopUnitTx(... { kind: "blocked", reason: "obsolete" })`; return `superseded`.
+   - each other outcome (any other `REJECTED`, a `test_failed` with no failed id under the unit directory, a
+     `FAULT`, an exception, a bundle that does not apply): **a fault of the submission** (step 5), and no
+     cache row. Ruling (controller, M4): spec 11.4 says that at check time "the same must be true", so the
+     table of posting time applies; a result that the table does not accept is not evidence about the
+     patch, so it is a fault, and a cache row would keep a wrong answer for the pair.
 4. `checkSubmission` with `expectedTests` of the unit (Task 4). An exception is `exceptionFault()` (as now).
-5. **A `FAULT`:** record `submission.requeued` with cause `fault` (as now, under `stillChecking`). If
-   `faultCount + 1` is now `MAX_FAULTS` (2): run the check of the unit on the `base_commit` of the
-   submission alone, with no patch and no bundle (`checkCommit`; an exception counts as not `ACCEPTED`).
-   If that run is `ACCEPTED`: in one transaction, take the submission back with `submission.checking` and
-   record the verdict `REJECTED`, reason `resource`, failures `[{ name: "fault_twice" }]` with
-   `recordVerdict` (which opens the repair window); return `checked` with `REJECTED`. Else: record
-   `submission.requeued` with cause `checker_fault` and `stopPart(... "intake", "checker_fault", {
-   submission })`; return `stopped`. Else return `fault`. The line on standard error of plan 1 goes away.
-6. Else record the verdict (as now).
+5. **A `FAULT`:** in one transaction with `lockProject` first and only if `stillChecking`:
+   - when `faultCount + 1 < MAX_FAULTS`: record `submission.requeued` with cause `fault` (as now); return
+     `fault`.
+   - when `faultCount + 1` is `MAX_FAULTS` (2): record nothing yet. The submission stays in `checking`. Run
+     the check of the unit on the `base_commit` of the submission alone, with no patch and no bundle
+     (`checkCommit`; an exception counts as not `ACCEPTED`). Then, in one transaction with `lockProject`
+     first and only if `stillChecking`: if that run is `ACCEPTED`, record the verdict `REJECTED`, reason
+     `resource`, failures `[{ name: "fault_twice" }]` with `recordVerdict` (which opens the repair window),
+     and return `checked` with `REJECTED`; else record `submission.requeued` with cause `checker_fault` and
+     `stopPart(... "intake", "checker_fault", { submission })`, and return `stopped`.
+   Ruling (minor 7): the submission stays in `checking` during the run on the base, so a crash there leaves
+   it in `checking`, and `requeueStuck` (which runs in each worker pass since the repair pass of plan 1,
+   after 600 s in `checking`) puts it back with cause `restart` (which does not change `fault_count`); with a requeue before the run, a crash would leave it `queued` with 2 faults, which
+   `claimNext` skips for ever. This also removes the first version's extra `submission.checking` (old ruling
+   25): the verdict follows the claim directly.
+6. Else record the verdict (as now, with `lockProject` first since Task 5).
 
 - Ruling for step 5: spec 8.3 says "the check on the base with no patch" and names two outcomes (the base
   passes, the base faults). The base alone, with no bundle, passes its regression gate on a healthy
   checker. Each class other than `ACCEPTED` thus points to the checker or to the base, and no patch is
   blamed.
-- Ruling for step 3: spec 11.4 gives no rule for a `FAULT` of the run on the base. It is a machine failure,
-  so the fault rule applies.
-- Ruling for step 5, the new `submission.checking`: the verdict needs a submission in `checking`
-  (`stillChecking`), and after the second `requeued` it is `queued`. A new claim event keeps the rule
-  "a verdict follows a claim" true in the ledger.
 - In stage 1 the intake makes one run for each input, so it never sees two runs of one input disagree.
-  `INCONCLUSIVE` comes only from the lander (Task 9).
+  `INCONCLUSIVE` comes only from the lander (Task 11).
 
 - [ ] **Step 1: Write the failing test** (add to `test/intake.test.ts`, which already posts the fixture
-  units; delete the plan 1 test "puts a submission back after a fault, 2 times at most")
+  units; make rows 8 and 9 of the table)
 
 ```ts
 it("supersedes a submission whose unit is obsolete on its base, and blocks the unit", async () => {
@@ -1215,6 +1532,18 @@ it("supersedes a submission whose unit is obsolete on its base, and blocks the u
     expect(await submissionState(t, s.submission)).toBe("superseded");
     expect(await unitRow(t, "U-calc-0001")).toMatchObject({ status: "ready", stop: "blocked", stop_reason: "obsolete" });
     expect((await ctx.db.query("SELECT class FROM base_checks WHERE base_commit = $1", [head])).rows).toEqual([{ class: "ACCEPTED" }]);
+});
+
+it("counts a run on the base that the table does not accept as a fault, and caches nothing", async () => {
+    await pushCommitWith(f, "README.md", "calc\n", "docs");
+    const head = await ctx.repo.headOfMain();
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    const odd: CheckerBackend = {
+        checkSubmission: (r) => ctx.checker.checkSubmission(r),
+        checkCommit: async () => ({ ...FAULT, class: "REJECTED", reason: "resource" }),
+    };
+    expect(await processNextSubmission({ ...ctx, checker: odd })).toEqual({ kind: "fault", submission: s.submission });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM base_checks WHERE base_commit = $1", [head])).rows[0].n).toBe(0);
 });
 
 it("runs the check on the base one time for each pair of base commit and bundle", async () => {
@@ -1239,6 +1568,18 @@ it("rejects with reason resource when two runs fault and the base passes its run
     expect(await latestVerdict(t, s.submission)).toMatchObject({ class: "REJECTED", reason: "resource" });
 });
 
+it("keeps the submission in checking during the run on the base, so a crash there can be requeued", async () => {
+    const s = await submitPatch(t, ann, await f.makePatch(writeMul));
+    let stateDuringBaseRun = "";
+    const c2 = { ...ctx, checker: {
+        checkSubmission: async () => FAULT,
+        checkCommit: async (r: CommitCheckRequest) => { stateDuringBaseRun = await submissionState(t, s.submission); return ctx.checker.checkCommit(r); },
+    } };
+    await processNextSubmission(c2);
+    await processNextSubmission(c2);
+    expect(stateDuringBaseRun).toBe("checking");
+});
+
 it("stops the intake and alerts the owner, with no blame, when the base also faults", async () => {
     const s = await submitPatch(t, ann, await f.makePatch(writeMul));
     await submitPatch(t, bob, await f.makePatch(writeSub));
@@ -1254,12 +1595,13 @@ it("stops the intake and alerts the owner, with no blame, when the base also fau
 });
 ```
 
-In the second test, the first `writeMulAsAdd` submission is rejected, so `submitPatch` for `ann` gets the
+In the third test, the first `writeMulAsAdd` submission is rejected, so `submitPatch` for `ann` gets the
 repair lease of unit 1 on the head of that time. Wrong builds. No run on the base at check time: the first
-test checks the patch (and rejects it, because `mul.mjs` exists). No cache: the second test sees 2 runs. No
-run on the base after 2 faults: the third test stays `queued` and the second call returns `fault`. A build
-that blames the patch when the base faults: a verdict row exists. A build with no reset of `fault_count`:
-the call after the resume returns `idle` (`claimNext` skips 2 faults).
+test checks the patch (and rejects it, because `mul.mjs` exists). A cache of each result: the second test
+sees a row. No cache: the third test sees 2 runs. No run on the base after 2 faults: the fourth test stays
+`queued` and the second call returns `fault`. A requeue before the run on the base: the crash test sees
+`queued`. A build that blames the patch when the base faults: a verdict row exists. A build with no reset
+of `fault_count`: the call after the resume returns `idle` (`claimNext` skips 2 faults).
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/intake.test.ts` — FAIL.
 - [ ] **Step 3: Implement** the steps, the events, `alwaysFaults`, `latestVerdict`.
@@ -1273,14 +1615,13 @@ git commit -m "feat: run on the base at check time, obsolete units, the fault ru
 
 ---
 
-### Task 8: Chains of commits and revert patches in the repository backend
+### Task 9: Chains of commits and revert patches in the repository backend
 
-Spec 11.3 (the bundle and the patch in the same commit), 12.2 rules 3 and 9, 12.4. **Changed:** the
-methods obey the rules of plan 1's repair 1 (`assertCommit`, `--end-of-options`, the queue, the private
-`withWorktree`), and a failure reports the patch inside the item.
+Spec 11.3 (the bundle and the patch in the same commit), 12.2 rules 3 and 9, 12.4. The methods obey the
+rules of plan 1's repair 1 (`assertCommit`, `--end-of-options`, the queue, the private `withWorktree`).
 
 **Files:**
-- Modify: `src/git/repository.ts`, `src/git/localRepo.ts`, `test/helpers/faults.ts` (`wrapRepo`)
+- Modify: `src/git/repository.ts`, `src/git/localRepo.ts`, `test/helpers/faults.ts` (`wrapRepo`, row 11)
 - Test: `test/localRepo.test.ts` (add tests)
 
 **Interfaces:**
@@ -1366,37 +1707,34 @@ git commit -m "feat: chains of commits and revert patches in the local repositor
 
 ---
 
-### Task 9: The lander: batches and the ordered search
+### Task 10: The lander: a batch, its chain, and its gate
 
-Spec 7.4 (`INCONCLUSIVE`), 8.3 (`unstable`), 12.2 rules 3 to 8. **Changed:** it extends `landPass` of
-`src/lander.ts` and keeps the pass lock, the build on `known_head`, the strict reconcile, the
-`lander_input` and `bundle_conflict` rejections, and the rule "a faulting run is judged by the head
-alone". The first version's stop cause `checker_fault` is removed.
+Spec 12.2 rules 3, 4, 5 (without the last read, which is Task 14), and 9. Split from the first version's
+Task 9: this task builds and lands a batch; Task 11 adds the search, the faults, and the flakes. It extends
+`landPass` of `src/lander.ts` and keeps the pass lock, the build on `known_head`, the strict reconcile, the
+`lander_input` and `bundle_conflict` rejections, and the rule "a run with the patch that fails or faults is
+judged by the head alone".
 
 **Files:**
-- Create: `migrations/012_lander.sql`, `test/helpers/ops.ts`
-- Modify: `src/lander.ts`, `src/events.ts`, `src/ledger.ts` (`flakes` joins `PROJECTION_TABLES`),
-  `src/verdicts.ts`, `src/check/verdict.ts`, `test/helpers/faults.ts` (`failsToApplyOnce`,
-  `bundleFailsOnce`, `scriptCommitRuns`), `test/lander.test.ts` (the Task 9 edit of the table)
+- Create: `migrations/014_batch.sql`, `test/helpers/ops.ts`
+- Modify: `src/lander.ts`, `src/events.ts`, `src/verdicts.ts`, `test/helpers/faults.ts` (row 11),
+  `test/lander.test.ts` (row 10)
 - Test: `test/lander.test.ts` (add tests)
 
 **Interfaces:**
-- Consumes: `buildChain`, `checkCommit`, `stopUnitTx`, `stopPart`, `recordVerdict`, `BATCH_MAX`.
+- Consumes: `buildChain`, `checkCommit`, `stopPart`, `recordVerdict`, `lockProject`, `BATCH_MAX`.
 - Produces:
 
 ```ts
 export type LandResult = { kind: "idle" }
     | { kind: "landed"; submission: string; submissions: string[]; commit: string }   // submission = submissions[0], kept for plan 1 callers
     | { kind: "rejected"; submission: string }
-    | { kind: "inconclusive"; submission: string }
-    | { kind: "unstable"; submission: string }
     | { kind: "requeued"; submission: string }
     | { kind: "stopped"; cause: "foreign_commit" | "base_fails" };
 export function landNext(ctx: Ctx): Promise<LandResult>;            // keeps its pass lock; the work is in landPass
-// src/check/verdict.ts: VerdictRecord.class gains "INCONCLUSIVE"
 // src/verdicts.ts
 export function recordVerdict(ctx: Ctx, tx: pg.PoolClient, sub: { id: string; unit: string; account: string },
-    verdict: VerdictRecord & { class: "ACCEPTED" | "REJECTED" | "INCONCLUSIVE" },
+    verdict: VerdictRecord & { class: "ACCEPTED" | "REJECTED" },
     opts?: { countsAgainstAccount?: boolean }): Promise<number>;     // default true
 // test/helpers/ops.ts
 export function opUnit(n: number, op: string, body: string, args: [string, string], expected: string,
@@ -1415,95 +1753,49 @@ export function postOp(t: TestCtx, u: { spec: UnitSpec; files: { name: string; c
 - `breakerUnit(n)`: scope `["src/ops/add.mjs"]`, `expect_on_base = "pass"`, no bundle; `edit` is
   `breakAddWhenMulExists` of `test/lander.test.ts` (move it to `test/helpers/ops.ts` as an export; the
   plan 1 test imports it from there).
-- Event `check.flaked`, subject the commit, data `{ tests: string[]; submissions: string[] }`. Its
-  projection adds 1 to `flakes.count` for each test (`flakes(test_id TEXT PRIMARY KEY, count INTEGER NOT
-  NULL, last_seq BIGINT NOT NULL)`). The data of `verdict.recorded` gains `countsAgainstAccount: boolean`
-  (column `verdicts.counts_against_account BOOLEAN NOT NULL DEFAULT true`). A `verdict.recorded` with class
-  `INCONCLUSIVE` sets the submission to `unstable`; `recordVerdict` opens no repair window for it.
+- The data of `verdict.recorded` gains `countsAgainstAccount: boolean` (column
+  `verdicts.counts_against_account BOOLEAN NOT NULL DEFAULT true`).
 
 **Decisions:**
 
-- The lander holds no transaction while a check runs (Global Constraints).
-- **The batch.** After `reconcile`, the stop check, and the abort of leftover `landing` rows (as now): the
+- The lander holds no transaction while a check runs, and each transaction that records a verdict, a
+  stop, or a landing calls `lockProject` first (Global Constraints).
+- **The inputs.** After `reconcile`, the stop check, and the abort of leftover `landing` rows (as now): the
   oldest `accepted` submissions, in `created_seq` order, whose unit has the stop `none`, `BATCH_MAX` (20) at
   most. For each one, the lander reads its patch, its bundle, and the check of its unit in the manifest at
   `known_head` (`Object.hasOwn`), as now. If one or more inputs are missing, the lander records `REJECTED`,
-  reason `resource`, failure `lander_input` for each such submission and returns `rejected` for the first
-  of them, with no build in this pass. Ruling: plan 1's test "rejects a submission when ... and lands the
-  next one" expects exactly this result for the pass.
-- Each item of the chain is the patch and then the bundle of one submission, with the message and the five
-  trailers of plan 1. So each submission is one commit (spec 11.3 and 12.2 rule 9).
-- The expected tests of a run on a prefix are the expected tests of the units in that prefix, in order.
-- **A `FAULT` in a run of the batch.** The tip passed its run, so the checker works: a `FAULT` of a prefix
-  run, of the repeat, of the extra run, or of the run alone counts as a failure of that run. A blamed patch
-  whose repeat faulted gets reason `resource`, else `interaction`. Ruling: this extends plan 1's repair I4
-  ("a `FAULT` with the patch gives `REJECTED` with reason `resource` when the head alone passes") to a
-  batch, and it replaces the stop `checker_fault` of the first version of this plan.
-- Each stop of the lander goes through `stopPart(... "lander", cause, { commit })` (Task 5).
-- **The algorithm.** It is not determined by the signature, so here it is:
-
-```ts
-// In landPass, after reconcile, the stop check, the abort of leftover `landing` rows, and the lander_input rule.
-const head = state.knownHead;                                   // as now: build on known_head
-let batch = await oldestAccepted(BATCH_MAX);                   // records submission.landing for each
-if (batch.length === 0) return { kind: "idle" };
-let chain = await ctx.repo.buildChain(head, batch.map(item));
-while (!chain.ok) {
-    const bad = batch[chain.failedItem];
-    if (chain.failedPatch === 1) await recordVerdict(/* bad: REJECTED interaction, failure bundle_conflict */);
-    else await requeueBaseMoved(bad, head);                    // spec 12.2 rule 3: a new check on the new base
-    batch = batch.filter((s) => s !== bad);
-    if (batch.length === 0) return chain.failedPatch === 1 ? { kind: "rejected", submission: bad.id } : { kind: "requeued", submission: bad.id };
-    chain = await ctx.repo.buildChain(head, batch.map(item));
-}
-const commits = chain.commits, n = batch.length;
-await ctx.repo.pushStaging(commits[n - 1]);
-const gate = await run(commits[n - 1], expected(batch));
-if (gate.class === "ACCEPTED") return fastForwardAndLand(batch, commits);   // Task 11 adds the last read before the move
-const tip = await run(head, []);
-if (tip.class !== "ACCEPTED") return stopAndAbort("base_fails", head);       // rule 6, as now
-let lo = 0, hi = n, failing = gate;                            // prefix k = patches 1..k; prefix 0 passes, prefix n fails
-while (hi - lo > 1) {                                          // rule 7: the first i where 1..i fails and 1..i-1 passes
-    const mid = Math.floor((lo + hi) / 2);
-    const r = await run(commits[mid - 1], expected(batch.slice(0, mid)));
-    if (r.class === "ACCEPTED") lo = mid; else { hi = mid; failing = r; }   // a FAULT counts as a failure
-}
-const i = hi, suspect = batch[i - 1];
-const repeat = await run(commits[i - 1], expected(batch.slice(0, i)));
-if (repeat.class === "ACCEPTED") {                             // the two runs disagree: INCONCLUSIVE
-    await recordFlake(commits[i - 1], failedIds(failing), batch);
-    const extra = await run(commits[i - 1], expected(batch.slice(0, i)));
-    if (extra.class === "ACCEPTED") { await abortAll(batch); return { kind: "inconclusive", submission: suspect.id }; }
-    await recordUnstable(suspect, extra);                      // verdict INCONCLUSIVE, then stop blocked check_unstable
-    await abortAll(without(batch, suspect));
-    return { kind: "unstable", submission: suspect.id };
-}
-const aloneChain = await ctx.repo.buildChain(head, [item(suspect)]);         // rule 8
-const alone = aloneChain.ok ? await run(aloneChain.commits[0], expected([suspect])) : null;
-await recordVerdict(/* suspect: { ...repeat, class: "REJECTED", reason: repeat.class === "FAULT" ? "resource" : "interaction" } */,
-    { countsAgainstAccount: alone !== null && alone.class !== "ACCEPTED" });
-await abortAll(without(batch, suspect));                       // the others form the next batch
-return { kind: "rejected", submission: suspect.id };
-```
-
+  reason `resource`, failure `lander_input`, with `countsAgainstAccount: false`, for each such submission,
+  and returns `rejected` for the first of them, with no build in this pass. Ruling: plan 1's test "rejects a
+  submission when ... and lands the next one" expects exactly this result for the pass; and a missing input
+  is a fault of the hub, not of the author (minor 12).
+- **The batch.** Record `submission.landing` for each. Each item of the chain is the patch and then the
+  bundle of one submission, with the message and the five trailers of plan 1. So each submission is one
+  commit (spec 11.3 and 12.2 rule 9). `buildChain(state.knownHead, items)`; while it fails: a
+  `failedPatch` of 1 records `REJECTED` `interaction` with the failure `bundle_conflict` for that
+  submission; a `failedPatch` of 0 records `submission.requeued` with cause `base_moved` and the head as
+  its base; remove it and build again. An empty batch returns `rejected` or `requeued` for the last one
+  removed.
+- **The gate.** `pushStaging(last commit)`, then `run(last commit, expectedTests of all the batch)`. On
+  `ACCEPTED`: `fastForwardMain(last commit)`; on `not_fast_forward` abort all and return `requeued` for the
+  first (as now); else, in one transaction, `recordLanded` for each submission with its own commit, and
+  `known_head` = the last commit.
+- **A gate that does not pass, in this task.** Run the tip (`known_head`) alone, as now: a tip that is not
+  `ACCEPTED` stops the lander (`base_fails`) and aborts all. A batch of 1 is judged as now (`interaction`,
+  or `resource` for a `FAULT`). A batch of 2 or more: Task 11 adds the search; until then, this task
+  builds the first submission alone and judges it as a batch of 1, and the others go back to `accepted`
+  for the next pass. This keeps the plan 1 order of results (forward dependency on Task 11, which replaces
+  this branch).
+- **A verdict of the lander needs the state `landing`.** Each verdict transaction of the lander reads the
+  submission `FOR UPDATE` after `lockProject` and records nothing when the state is not `landing`
+  (`stillLanding`). Ruling (minor 6): a stop during the gate or the search sets the submission to
+  `cancelled`; a later verdict must not turn it into `rejected` and open a repair window.
 - `run(commit, expectedTests)` is `ctx.checker.checkCommit` with the regression check of the manifest at
   that commit (`Object.hasOwn`, as the `regression` function of `landPass` today). An exception of a run
-  counts as a `FAULT`. Cost of one failure in a batch of 20: 1 gate run, 1 run of the tip, 5 search runs at
-  most (run: for each batch size from 1 to 20 and each failing position, the search finds the right
-  position with 5 runs at most), 1 repeat, 1 run alone, and 1 extra run after a disagreement.
-- `fastForwardAndLand`: `fastForwardMain(commits[n - 1])`; on `not_fast_forward` abort all and return
-  `requeued` (as now); else in one transaction `recordLanded` for each submission with its own commit, and
-  `known_head` = the last commit.
-- Ruling: a patch that also fails alone keeps the reason `interaction` (or `resource`); spec 12.2 rule 7
-  gives that reason, and the field `countsAgainstAccount` carries rule 8.
-- Ruling for the extra run: spec 7.4 asks for "one more run" and gives no tie rule. A pass gives the patch
-  the benefit ("the flake counts against the test, not the patch"), and the next pass of the lander tries
-  the batch again. A fail means that the check "stayed `INCONCLUSIVE`" (spec 8.3): the submission is
-  `unstable` and the unit gets the stop `blocked` with `check_unstable`.
+  counts as a `FAULT`.
 - `reconcile` needs no change: each commit of a landed batch has the trailers of a submission in `landing`
   with its own `Swarm-Patch`.
 
-- [ ] **Step 1: Write the failing test** (add to `test/lander.test.ts`; make the Task 9 edits of the table)
+- [ ] **Step 1: Write the failing test** (add to `test/lander.test.ts`; make row 10 of the table)
 
 ```ts
 const fiveOps = () => [
@@ -1529,6 +1821,124 @@ it("lands 5 patches in one batch, with one gate run and one commit for each patc
     await u.drop();
 });
 
+it("does not count a lander_input rejection against the account", async () => {
+    const s1 = await acceptedSubmission(t, ann, writeMul);
+    await ctx.db.query("UPDATE units SET check_id = 'constructor' WHERE id = 'U-calc-0001'");
+    expect(await landNext(ctx)).toEqual({ kind: "rejected", submission: s1 });
+    expect(await latestVerdict(t, s1)).toMatchObject({ reason: "resource", counts_against_account: false });
+});
+```
+
+Wrong builds. A batch of 1: the first test lands 1 submission. One commit for the batch: the trailers list
+has 1 item. Expected tests of the last unit only: the spy sees one id. A `lander_input` rejection with the
+default `countsAgainstAccount`: the second test sees `true`.
+
+- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/lander.test.ts` — FAIL.
+- [ ] **Step 3: Implement** the migration, the batch, the chain loop, the gate, `stillLanding`, the
+  `recordVerdict` option, the helpers.
+- [ ] **Step 4: Run** — `npx vitest run test/lander.test.ts test/e2e.test.ts && npm run typecheck` — all
+  passed, with rows 10 and 11 of the table. The plan 1 interaction test (row 7) still passes in its
+  Task 7 form, because of the fallback to the first submission. Prove the wrong builds of the list.
+- [ ] **Step 5: Commit**
+
+```bash
+git add migrations/014_batch.sql src/lander.ts src/events.ts src/verdicts.ts test/helpers/ops.ts \
+    test/helpers/faults.ts test/lander.test.ts
+git commit -m "feat: lander batches of up to 20 with one commit for each patch"
+```
+
+---
+
+### Task 11: The lander: the ordered search, faults, flakes, and `unstable`
+
+Spec 7.4 (`FAULT`, `INCONCLUSIVE`), 8.3 (the fault rule, `unstable`), 12.2 rules 6 to 8. Split from the
+first version's Task 9.
+
+**Files:**
+- Create: `migrations/015_flakes.sql`
+- Modify: `src/lander.ts`, `src/events.ts`, `src/ledger.ts` (`flakes` joins `PROJECTION_TABLES`),
+  `src/verdicts.ts`, `src/check/verdict.ts`, `test/helpers/faults.ts` (`scriptCommitRuns`),
+  `test/lander.test.ts` (row 7, the Task 11 part)
+- Test: `test/lander.test.ts` (add tests)
+
+**Interfaces:**
+- Consumes: the batch of Task 10, `stopUnitTx`, `recordVerdict`, `MAX_FAULTS`, `MAX_INCONCLUSIVE`.
+- Produces:
+
+```ts
+// src/lander.ts: LandResult gains
+    | { kind: "inconclusive"; submission: string }
+    | { kind: "unstable"; submission: string }
+// src/check/verdict.ts: VerdictRecord.class gains "INCONCLUSIVE"
+// src/verdicts.ts: recordVerdict accepts the class "INCONCLUSIVE"; it opens no repair window for it
+```
+
+- Event `check.flaked`, subject the commit, data `{ tests: string[]; submissions: string[]; suspect: string
+  }`. Its projection adds 1 to `flakes.count` for each test (`flakes(test_id TEXT PRIMARY KEY, count INTEGER
+  NOT NULL, last_seq BIGINT NOT NULL)`) and adds 1 to `submissions.inconclusive_count` of the suspect
+  (column `INTEGER NOT NULL DEFAULT 0`). A `verdict.recorded` with class `INCONCLUSIVE` sets the submission
+  to `unstable`.
+
+**Decisions:**
+
+- **A `FAULT` in the lander** (controller, M3; spec 7.4 and 8.3). Each run of the lander is
+  `judged(commit, expected)`: run it; on `FAULT` (or an exception) run it again, `MAX_FAULTS` (2) runs in
+  all. A result that is not `FAULT` is the result. After 2 `FAULT` runs: the tip decides, as the fault rule
+  of the intake. If the tip passed in this pass, the commit counts as **failing with cause `resource`** (the
+  patch is the cause: 2 faults and a pass of the base). Else the lander stops with `base_fails` and blames
+  no patch. Only results that are not `FAULT` enter the search and the compare of the repeat. The first
+  version's ruling 22 (one `FAULT` counts as a failure) is withdrawn.
+- **The algorithm** of a gate that does not pass. It is not determined by the signature, so here it is:
+
+```ts
+// gate = judged(commits[n - 1], expected(batch)) gave a failure (a test failure, or 2 faults after a passing tip).
+const tip = await judged(head, []);                            // rule 6; its 2 faults also give base_fails
+if (tip.class !== "ACCEPTED") return stopAndAbort("base_fails", head);
+let lo = 0, hi = n, failing = gate;                            // prefix k = patches 1..k; prefix 0 passes, prefix n fails
+while (hi - lo > 1) {                                          // rule 7: the first i where 1..i fails and 1..i-1 passes
+    const mid = Math.floor((lo + hi) / 2);
+    const r = await judged(commits[mid - 1], expected(batch.slice(0, mid)));
+    if (r.class === "ACCEPTED") lo = mid; else { hi = mid; failing = r; }
+}
+const i = hi, suspect = batch[i - 1];
+const repeat = await judged(commits[i - 1], expected(batch.slice(0, i)));
+if (repeat.class === "ACCEPTED") {                             // the two results disagree: INCONCLUSIVE
+    await recordFlake(commits[i - 1], failedIds(failing), batch, suspect);   // inconclusive_count + 1
+    const extra = await judged(commits[i - 1], expected(batch.slice(0, i)));
+    if (extra.class === "ACCEPTED" && suspect.inconclusiveCount + 1 < MAX_INCONCLUSIVE) {
+        await abortAll(batch);
+        return { kind: "inconclusive", submission: suspect.id };
+    }
+    await recordUnstable(suspect, extra);                      // verdict INCONCLUSIVE, then stop blocked check_unstable
+    await abortAll(without(batch, suspect));
+    return { kind: "unstable", submission: suspect.id };
+}
+const aloneChain = await ctx.repo.buildChain(head, [item(suspect)]);         // rule 8
+const alone = aloneChain.ok ? await judged(aloneChain.commits[0], expected([suspect])) : null;
+await recordVerdict(/* suspect, only if stillLanding: { ...repeat, class: "REJECTED",
+    reason: repeat.cause === "faults" ? "resource" : "interaction" } */,
+    { countsAgainstAccount: alone !== null && alone.class !== "ACCEPTED" });
+await abortAll(without(batch, suspect));                       // the others form the next batch
+return { kind: "rejected", submission: suspect.id };
+```
+
+- `head` is `known_head`. Cost of one failure in a batch of 20, with no fault: 1 gate run, 1 run of the tip,
+  5 search runs at most (run: for each batch size from 1 to 20 and each failing position, the search finds
+  the right position with 5 runs at most), 1 repeat, 1 run alone, and 1 extra run after a disagreement. A
+  fault adds 1 run for that step.
+- Ruling: a patch that also fails alone keeps the reason `interaction` (or `resource`); spec 12.2 rule 7
+  gives that reason, and the field `countsAgainstAccount` carries rule 8.
+- Ruling for the extra run: spec 7.4 asks for "one more run" and gives no tie rule. A pass gives the patch
+  the benefit ("the flake counts against the test, not the patch"), and the next pass of the lander tries
+  the batch again. A fail means that the check "stayed `INCONCLUSIVE`" (spec 8.3): the submission is
+  `unstable` and the unit gets the stop `blocked` with `check_unstable`. Ruling (minor 2): the third
+  `inconclusive` result of one submission also makes it `unstable` (`MAX_INCONCLUSIVE = 3`), so a flaky
+  test cannot make the lander try one batch again with no end.
+
+- [ ] **Step 1: Write the failing test** (add to `test/lander.test.ts`; make row 7 of the table, the Task 11
+  part)
+
+```ts
 it("finds the patch that breaks the gate only with an earlier patch, and does not count it against the account", async () => {
     const u = await testCtx();
     const [mul, sub, , div, pow] = fiveOps();
@@ -1567,6 +1977,15 @@ it("gives INCONCLUSIVE for a test that fails one time and then passes, and blame
     expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
 });
 
+it("marks the patch unstable after its third inconclusive result", async () => {
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const flaky = scriptCommitRuns(ctx.checker, { 1: "fail", 5: "fail", 9: "fail" }, "tests/base/add.test.mjs::add 2 3");
+    const c2 = { ...ctx, checker: flaky };
+    expect(await landNext(c2)).toEqual({ kind: "inconclusive", submission: s });
+    expect(await landNext(c2)).toEqual({ kind: "inconclusive", submission: s });
+    expect(await landNext(c2)).toEqual({ kind: "unstable", submission: s });
+});
+
 it("marks the patch unstable and blocks its unit when the extra run fails again", async () => {
     const s = await acceptedSubmission(t, ann, writeMul);
     const flaky = scriptCommitRuns(ctx.checker, { 1: "fail", 4: "fail" }, "tests/base/add.test.mjs::add 2 3");
@@ -1576,80 +1995,90 @@ it("marks the patch unstable and blocks its unit when the extra run fails again"
     expect(await unitRow(t, "U-calc-0001")).toMatchObject({ stop: "blocked", stop_reason: "check_unstable" });
 });
 
-it("rejects with reason resource when the repeat of the failing case faults", async () => {
+it("runs a faulting repeat again, and blames the patch only after 2 faults and a passing tip", async () => {
     const s = await acceptedSubmission(t, ann, writeMul);
-    const bad = scriptCommitRuns(ctx.checker, { 1: "fail", 3: "fault" }, "tests/base/add.test.mjs::add 2 3");
+    const bad = scriptCommitRuns(ctx.checker, { 1: "fail", 3: "fault", 4: "fault" }, "tests/base/add.test.mjs::add 2 3");
     expect(await landNext({ ...ctx, checker: bad })).toEqual({ kind: "rejected", submission: s });
     expect(await latestVerdict(t, s)).toMatchObject({ class: "REJECTED", reason: "resource", counts_against_account: false });
     expect(await ctx.repo.headOfMain()).toBe(f.head);
 });
+
+it("does not reject a suspect whose unit got a stop during the search", async () => {
+    const bomb = join(ctx.config.dataDir, "bomb");
+    const s = await acceptedSubmission(t, ann, async (dir) => {
+        await writeFile(join(dir, "src/ops/mul.mjs"), `import { existsSync } from "node:fs";\n`
+            + `export default (a, b) => existsSync(${JSON.stringify(bomb)}) ? a + b : a * b;\n`);
+    });
+    await writeFile(bomb, "");
+    let calls = 0;
+    const stopping: CheckerBackend = {
+        checkSubmission: (r) => ctx.checker.checkSubmission(r),
+        checkCommit: async (r) => { calls += 1; if (calls === 3) await stopUnit(ctx, owner.id, "U-calc-0001", { kind: "withdrawn" }); return ctx.checker.checkCommit(r); },
+    };
+    await landNext({ ...ctx, checker: stopping });
+    expect(await submissionState(t, s)).toBe("cancelled");
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts WHERE submission = $1 AND class = 'REJECTED'", [s])).rows[0].n).toBe(0);
+});
 ```
 
-In the batch of one, the calls are: 1 the gate, 2 the tip, 3 the repeat, 4 the extra run or the run alone
-(no search run, because `n = 1`). Plan 1's test "rejects with reason resource when the regression run
-faults only with the patch" stays as it is: its gate and repeat fault, the tip passes, and the run alone
-faults, so the result is `rejected` with reason `resource`. Wrong builds. A batch of 1: the first test
-lands 1 submission. A linear search from the start: 7 runs in the second test. No run of the tip, or no
-repeat: 5 runs. A build that blames patch `i` with no repeat: the `INCONCLUSIVE` test gets `rejected`. A
-build with no run alone: the bomb test gets `counts_against_account: false`. A build that blames the last
-patch of a failed batch: the second test rejects `s[4]`. A build that stops on a `FAULT` of the repeat:
-the last test gets `stopped`.
+In a batch of one, the calls are: the gate, the tip, the repeat, then the extra run or the run alone (no
+search run, because `n = 1`); each `FAULT` adds one call for its step. In the fault test: call 1 the gate
+(fail), 2 the tip (pass), 3 and 4 the repeat (2 faults, after a passing tip: a failure with cause
+`resource`), 5 the run alone (delegates and passes, so not counted). Plan 1's test "rejects with reason
+resource when the regression run faults only with the patch" stays green: each run with the patch faults 2
+times, and the tip passes. Wrong builds. A linear search from the start: 7 runs in the first test. No run
+of the tip, or no repeat: 5 runs. A build that blames patch `i` with no repeat: the `INCONCLUSIVE` test
+gets `rejected`. No limit of inconclusive results: the third call is `inconclusive`. A build with no run
+alone: the bomb test gets `counts_against_account: false`. A build that blames after one `FAULT` (the first
+version): the fault test calls the run alone at call 4, which faults, so it gets `counts_against_account:
+true`. A lander verdict with no state guard: the stop test sees a `REJECTED` row.
 
 - [ ] **Step 2: Run it and see it fail** — `npx vitest run test/lander.test.ts` — FAIL.
-- [ ] **Step 3: Implement** the migration, the algorithm in `landPass`, the events and projections, the
-  `recordVerdict` options, the helpers.
+- [ ] **Step 3: Implement** the migration, `judged`, the algorithm, the events and projections,
+  `scriptCommitRuns`.
 - [ ] **Step 4: Run** — `npx vitest run test/lander.test.ts test/e2e.test.ts && npm run typecheck` — all
   passed. Prove the wrong builds of the list.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add migrations/012_lander.sql src/lander.ts src/events.ts src/ledger.ts src/verdicts.ts src/check/verdict.ts \
-    test/helpers/ops.ts test/helpers/faults.ts test/lander.test.ts
-git commit -m "feat: lander batches, ordered search, run alone, flakes, unstable"
+git add migrations/015_flakes.sql src/lander.ts src/events.ts src/ledger.ts src/verdicts.ts src/check/verdict.ts \
+    test/helpers/faults.ts test/lander.test.ts
+git commit -m "feat: lander search, run alone, faults, flakes, unstable"
 ```
 
 ---
 
-### Task 10: Owner changes and reverts
+### Task 12: Owner changes through the lander
 
-Spec 8.1 (`suspect`), 12.3, 12.4, 12.6 (private project), 15 (detection of a direct push). **Changed:**
-`unit.landed` already carries `{ submission, commit }`; `reconcile` keeps its strict rule, and a revert
-that arrives by another path is recorded and also stops the lander.
+Spec 12.3, 12.6 (private project). Split from the first version's Task 10: this task has the owner change
+and the lander queue; Task 13 has reverts.
 
 **Files:**
-- Create: `migrations/013_changes.sql`, `src/changes.ts`
+- Create: `migrations/016_changes.sql`, `src/changes.ts`
 - Modify: `src/lander.ts`, `src/events.ts`, `src/ledger.ts` (`changes` joins `PROJECTION_TABLES`),
-  `src/holds.ts`, `src/errors.ts`, `test/helpers/repo.ts` (`commitToMain`, `makePatchAt`),
-  `test/helpers/scenario.ts` (`ownerPatch`, `landChange`, `setPublic`)
+  `src/errors.ts`, `test/helpers/repo.ts` (`commitToMain`, `makePatchAt`), `test/helpers/scenario.ts`
+  (`ownerPatch`, `landChange`, `setPublic`)
 - Test: `test/changes.test.ts`
 
 **Interfaces:**
-- Consumes: `staticGuard` (owner mode), `buildChain`, `makeRevertPatch`, `stopUnitTx`, `loadManifestAt`,
-  `SUSPECT_S`.
+- Consumes: `staticGuard` (owner mode), `buildChain`, `loadManifestAt`, `lockProject`.
 - Produces:
 
 ```ts
 // src/changes.ts
-export type RevertReason = "harm" | "defect" | "other";
 export function ownerChange(ctx: Ctx, accountId: string, input: { patchSha256: string; baseCommit: string; title: string }):
     Promise<{ change: string; pathClass: PathClass }>;
-export function ownerRevert(ctx: Ctx, accountId: string, input: { unit: string; reason: RevertReason }): Promise<{ change: string }>;
-export function confirmUnit(ctx: Ctx, accountId: string, unitId: string): Promise<void>;
 // src/lander.ts: LandResult gains { kind: "change"; change: string; result: "landed" | "rejected"; commit?: string }
 // src/errors.ts: DomainCode gains "public" | "guard" ("role" exists)
 ```
 
 - Table `changes` (a projection): `id TEXT PRIMARY KEY`, `kind TEXT` (`owner`, `revert`), `account`,
   `patch_sha256`, `base_commit`, `title`, `reverts_unit TEXT`, `reason TEXT`, `path_class TEXT`, `state
-  TEXT` (`accepted`, `landing`, `landed`, `rejected`), `commit TEXT`, `created_seq BIGINT`. Columns
-  `units.landed_commit TEXT` (the projection of `unit.landed` sets it from `data.commit`) and
-  `units.suspect_until TIMESTAMPTZ`.
+  TEXT` (`accepted`, `landing`, `landed`, `rejected`), `commit TEXT`, `created_seq BIGINT`.
 - Events: `change.created` (data `{ kind, account, patchSha256, baseCommit, title, revertsUnit: string |
-  null, reason: RevertReason | null, pathClass }`), `change.landing`, `change.landing_aborted`,
-  `change.landed` (data `{ commit }`), `change.rejected` (data `{ reason: "does_not_apply" | "test_failed" |
-  "resource"; failures: Failure[] }`), `unit.reverted` (data `{ change: string | null; commit: string }`),
-  `unit.suspect` (data `{ revertedUnit: string; until: string }`), `unit.confirmed` (data `{ cause: "owner"
-  | "time" }`).
+  null, reason: string | null, pathClass }`), `change.landing`, `change.landing_aborted`, `change.landed`
+  (data `{ commit }`), `change.rejected` (data `{ reason: "does_not_apply" | "test_failed" | "resource";
+  failures: Failure[] }`).
 
 **Decisions:**
 
@@ -1661,44 +2090,20 @@ export function confirmUnit(ctx: Ctx, accountId: string, unitId: string): Promis
   contents, as Task 2; a refusal gives `DomainError("guard", <code>)`. Then record `change.created`.
 - An owner change gets no intake check. It gets the guard here and the regression gate in the lander.
   Ruling: spec 12.3 names the gate as the only check of an owner change.
-- **`ownerRevert`** (spec 12.4). Role `owner` and a private project, as above. The unit must be `landed`
-  or `suspect`, else `DomainError("state")`. The patch is `makeRevertPatch(units.landed_commit)`, stored in
-  the patch store. Then record `change.created` with kind `revert`. Ruling: the revert names a unit, not a
-  submission, because a unit lands exactly one submission while `parallel = 1`.
 - **The lander queue** (spec 12.2 rule 1): in `landPass`, after `reconcile` and the stop check, and before a
-  swarm batch, the lander takes the oldest `accepted` change of kind `revert`, else the oldest of kind
-  `owner`. **A change is a batch of its own.** Ruling: a failed gate then blames that change with no
+  swarm batch, the lander takes the oldest `accepted` change of kind `revert` (Task 13), else the oldest of
+  kind `owner`. **A change is a batch of its own.** Ruling: a failed gate then blames that change with no
   search, and its commit has its own trailers. The lander records `change.landing`, builds a chain of one
-  item on `known_head` (message `Owner change: <title>` or `Revert <unit id>: <title of the unit>`, and the
-  trailers of the Global Constraints), pushes to staging, and runs the gate. On a pass: fast-forward,
-  record `change.landed`, set `known_head`, and for a revert apply the effects below; return `{ kind:
-  "change", change, result: "landed", commit }`. On a gate failure or fault: run the tip; a tip that is not
-  `ACCEPTED` stops the lander (`base_fails`); else record `change.rejected` with reason `test_failed` (or
-  `resource` for a fault), insert an inbox row of kind `verdict` for the owner account, and return `result:
-  "rejected"`. A chain that does not apply gives `change.rejected` with reason `does_not_apply`.
-- **The effects of a revert**, in the same transaction, with the project lock: record `unit.reverted`
-  (status `reverted`, final); for each `landed` unit whose `deps` contain the reverted unit, record
-  `unit.suspect` with `until = now + SUSPECT_S`; for each unit that is not landed, not reverted, and not
-  withdrawn, whose `deps` contain the reverted unit, `stopUnitTx(... { kind: "blocked", reason:
-  "dependency_reverted" })`, which cancels its live submissions (spec 8.1). Ruling: only direct dependents,
-  as spec 12.4 says "in its `deps`".
-- A `suspect` unit does not satisfy a dependency in `next` (its query asks for `d.status = 'landed'`).
-  Ruling: its work can go away, so new work must not build on it until a human or the time limit confirms
-  it.
-- **`confirmUnit`**: role `owner`; the unit must be `suspect` (`state`); record `unit.confirmed` with cause
-  `owner` (status `landed`). `closeDueHolds` records `unit.confirmed` with cause `time` for each `suspect`
-  unit with `suspect_until < now`. Ruling: spec 8.1 asks for 14 days "with a passing regression gate";
-  `main` only moves to a commit that passed the gate (spec 12.2 rule 5), so the time alone is the rule.
-- **Reconcile** keeps the rule of plan 1's repair I2 and adds two cases. A commit is ours when its
-  `Swarm-Submission` trailer names a submission in `landing` or `accepted` with the same `Swarm-Patch`
-  (as now), or when its `Swarm-Change` trailer names a change in `landing` or `accepted` with the same
-  `Swarm-Patch` (then record `change.landed` and, for a revert, the effects). Each other commit is foreign
-  and stops the lander. In addition, a foreign commit with a `Swarm-Reverts: <unit id>` trailer applies the
-  effects of a revert with `change: null` when that unit is `landed` or `suspect`. Ruling: spec 12.4 rule 5
-  asks the lander to record a revert that reaches `main` by another path, and spec 15 asks it to stop on a
-  direct push; a commit with no matching change is a direct push, so the lander does both. This replaces the
-  first version's rule "a revert trailer does not stop the lander", which would let any writer of `main`
-  bypass plan 1's strict reconcile.
+  item on `known_head` (message `Owner change: <title>`, and the trailers of the Global Constraints), pushes
+  to staging, and runs the gate (with the fault rule of Task 11). On a pass: fast-forward, record
+  `change.landed`, set `known_head`; return `{ kind: "change", change, result: "landed", commit }`. On a gate
+  failure: run the tip; a tip that is not `ACCEPTED` stops the lander (`base_fails`); else record
+  `change.rejected` with reason `test_failed` (or `resource` after 2 faults), insert an inbox row of kind
+  `verdict` for the owner account, and return `result: "rejected"`. A chain that does not apply gives
+  `change.rejected` with reason `does_not_apply`.
+- **Reconcile** keeps the rule of plan 1's repair I2 and adds one case: a commit is also ours when its
+  `Swarm-Change` trailer names a change in `landing` or `accepted` with the same `Swarm-Patch` (then record
+  `change.landed`). Each other commit is foreign and stops the lander.
 - The hub reads the manifest at each use with `loadManifestAt` of the head, the base, or `known_head`, so a
   landed manifest change takes effect at once (spec 12.3). The test "refuses ... in a public project"
   shows it.
@@ -1735,18 +2140,116 @@ it("rejects an owner change that fails the regression gate, and keeps main", asy
     expect(await landNext(ctx)).toMatchObject({ kind: "change", change, result: "rejected" });
     expect(await ctx.repo.headOfMain()).toBe(f.head);
 });
+```
 
-it("reverts a unit: its work goes, a landed dependent is suspect, an open dependent is blocked, an independent unit is not changed", async () => {
+Wrong builds. No priority for changes: the first test lands `s` first. No role check: ann gets a change. No
+public check: the last line of the second test gets a change. A change that lands with no gate: the third
+test moves `main`.
+
+- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/changes.test.ts` — FAIL, no module.
+- [ ] **Step 3: Implement** the migration, `ownerChange`, the queue, the reconcile case, the events and
+  projections, the helpers.
+- [ ] **Step 4: Run** — `npx vitest run test/changes.test.ts test/lander.test.ts && npm run typecheck` — all
+  passed. Prove the wrong builds of the list.
+- [ ] **Step 5: Commit**
+
+```bash
+git add migrations/016_changes.sql src/changes.ts src/lander.ts src/events.ts src/ledger.ts src/errors.ts \
+    test/helpers/repo.ts test/helpers/scenario.ts test/changes.test.ts
+git commit -m "feat: owner changes through the lander, before swarm patches"
+```
+
+---
+
+### Task 13: Reverts, suspect units, and the revert by another path
+
+Spec 8.1 (`suspect`), 12.4, 15 (detection of a direct push). Split from the first version's Task 10.
+
+**Files:**
+- Create: `migrations/017_reverts.sql` (also the column `lander_state.stopped_from`)
+- Modify: `src/changes.ts`, `src/lander.ts`, `src/stops.ts` (`resumePart` of the lander), `src/events.ts`,
+  `src/holds.ts`
+- Test: `test/reverts.test.ts`
+
+**Interfaces:**
+- Consumes: `makeRevertPatch`, `stopUnitTx`, `lockProject`, `SUSPECT_S`, the queue of Task 12.
+- Produces:
+
+```ts
+// src/changes.ts
+export type RevertReason = "harm" | "defect" | "other";
+export function ownerRevert(ctx: Ctx, accountId: string, input: { unit: string; reason: RevertReason }): Promise<{ change: string }>;
+export function confirmUnit(ctx: Ctx, accountId: string, unitId: string): Promise<void>;
+```
+
+- Columns `units.landed_commit TEXT` (the projection of `unit.landed` sets it from `data.commit`, which
+  plan 1 already records) and `units.suspect_until TIMESTAMPTZ`.
+- Events: `unit.reverted` (data `{ change: string | null; commit: string }`), `unit.suspect` (data `{
+  revertedUnit: string; until: string }`), `unit.confirmed` (data `{ cause: "owner" | "time" }`).
+
+**Decisions:**
+
+- **`ownerRevert`** (spec 12.4). Role `owner` and a private project, as `ownerChange`. The unit must be
+  `landed` or `suspect`, else `DomainError("state")`. The patch is `makeRevertPatch(units.landed_commit)`,
+  stored in the patch store. Then record `change.created` with kind `revert`; the lander takes it first
+  (Task 12), with the message `Revert <unit id>: <title of the unit>` and the trailer `Swarm-Reverts`.
+  Ruling: the revert names a unit, not a submission, because a unit lands exactly one submission while
+  `parallel = 1`.
+- **The effects of a revert**, in the transaction of `change.landed`, with the project lock first: record
+  `unit.reverted` (status `reverted`, final); for each `landed` unit whose `deps` contain the reverted unit,
+  record `unit.suspect` with `until = now + SUSPECT_S`; for each unit that is not landed, not reverted, and
+  not withdrawn, whose `deps` contain the reverted unit, `stopUnitTx(... { kind: "blocked", reason:
+  "dependency_reverted" })`, which cancels its live submissions (spec 8.1). Ruling: only direct dependents,
+  as spec 12.4 says "in its `deps`".
+- **The limit of a revert** (minor 1). A revert removes only the commit of the reverted unit. If a landed
+  dependent imports a file of that commit, the regression gate of the revert fails and the revert is
+  rejected (`change.rejected` `test_failed`). Stage 1 does not revert the dependents in the same change. The
+  owner then reverts the dependents first (newest first), or writes one owner change that removes both.
+  Exit test 10 (Task 18) avoids this case on purpose: `sub.mjs` does not import `mul.mjs`.
+- A `suspect` unit does not satisfy a dependency in `next` (its query asks for `d.status = 'landed'`).
+  Ruling: its work can go away, so new work must not build on it until a human or the time limit confirms
+  it.
+- **`confirmUnit`**: role `owner`; the unit must be `suspect` (`state`); record `unit.confirmed` with cause
+  `owner` (status `landed`). `closeDueHolds` records `unit.confirmed` with cause `time` for each `suspect`
+  unit with `suspect_until < now`. Ruling: spec 8.1 asks for 14 days "with a passing regression gate";
+  `main` only moves to a commit that passed the gate (spec 12.2 rule 5), so the time alone is the rule.
+- **A revert that reaches `main` by another path** (spec 12.4 rule 5, 15). A commit with a `Swarm-Reverts`
+  trailer and no matching change is foreign: reconcile stops the lander with `foreign_commit`, and records
+  nothing about the unit. `reconcile` moves `known_head` to the last commit that it read, also when it stops
+  (`src/lander.ts`, the `UPDATE lander_state SET known_head` after the loop), so `known_head` cannot give the
+  range at the resume. Thus: a new operational column `lander_state.stopped_from TEXT`. When reconcile stops
+  on a foreign commit and `stopped_from` is null, it writes there the `known_head` from before the move (in
+  the same transaction). `resumePart(ctx, ownerId, "lander")` (Task 6), in one transaction that calls
+  `lockProject` first: reads `trailersSince(stopped_from)`; applies the effects of a revert (with `change:
+  null`) for each `Swarm-Reverts` trailer that names a unit in `landed` or `suspect`; sets `known_head` to
+  the head of `main`; and clears `stopped_from`. Ruling (gate recheck N1): `known_head` is not kept back,
+  because then each pass would stop again and write one more alert. Ruling (controller, minor 5): a direct push can carry any
+  trailer and can revert nothing, so the hub must not make a unit `reverted` (final) and cancel the work of
+  its dependents on the word of a trailer; the human who accepts the push also accepts its revert. This
+  replaces the first version's ruling 23 (record the revert at reconcile time).
+
+- [ ] **Step 1: Write the failing test** in `test/reverts.test.ts`
+
+```ts
+async function mulAndSubLanded(): Promise<TestCtx> {
     const u = await testCtx();
     const mul = opUnit(11, "mul", "(a, b) => a * b", ["2", "3"], "6");
     const sub = opUnit(12, "sub", "(a, b) => a - b", ["5", "3"], "2", { deps: ["U-calc-0011"] });
-    const div = opUnit(13, "div", "(a, b) => a / b", ["8", "2"], "4", { deps: ["U-calc-0011"] });
-    const pow = opUnit(14, "pow", "(a, b) => a ** b", ["2", "5"], "32");
-    for (const o of [mul, sub, div, pow]) await postOp(u, o);
+    await postOp(u, mul);
+    await postOp(u, sub);
     await acceptedSubmission(u, u.ann, mul.edit);
     expect(await landNext(u.ctx)).toMatchObject({ kind: "landed" });
-    await acceptedSubmission(u, u.bob, sub.edit);                            // sub is ready now
+    await acceptedSubmission(u, u.bob, sub.edit);
     expect(await landNext(u.ctx)).toMatchObject({ kind: "landed" });
+    return u;
+}
+
+it("reverts a unit: its work goes, a landed dependent is suspect, an open dependent is blocked, an independent unit is not changed", async () => {
+    const u = await mulAndSubLanded();
+    const div = opUnit(13, "div", "(a, b) => a / b", ["8", "2"], "4", { deps: ["U-calc-0011"] });
+    const pow = opUnit(14, "pow", "(a, b) => a ** b", ["2", "5"], "32");
+    await postOp(u, div);
+    await postOp(u, pow);
     const sDiv = await acceptedSubmission(u, u.cat, div.edit);
     const sPow = await acceptedSubmission(u, u.ann, pow.edit);
     await ownerRevert(u.ctx, u.owner.id, { unit: "U-calc-0011", reason: "defect" });
@@ -1764,19 +2267,6 @@ it("reverts a unit: its work goes, a landed dependent is suspect, an open depend
     expect(await u.ctx.repo.readFile(head, "src/ops/div.mjs")).toBeNull();
     await u.drop();
 });
-
-async function mulAndSubLanded(): Promise<TestCtx> {
-    const u = await testCtx();
-    const mul = opUnit(11, "mul", "(a, b) => a * b", ["2", "3"], "6");
-    const sub = opUnit(12, "sub", "(a, b) => a - b", ["5", "3"], "2", { deps: ["U-calc-0011"] });
-    await postOp(u, mul);
-    await postOp(u, sub);
-    await acceptedSubmission(u, u.ann, mul.edit);
-    expect(await landNext(u.ctx)).toMatchObject({ kind: "landed" });
-    await acceptedSubmission(u, u.bob, sub.edit);
-    expect(await landNext(u.ctx)).toMatchObject({ kind: "landed" });
-    return u;
-}
 
 it("returns a suspect unit to landed after 14 days", async () => {
     const u = await mulAndSubLanded();
@@ -1800,46 +2290,51 @@ it("returns a suspect unit to landed when the owner confirms it, and refuses a c
     await u.drop();
 });
 
-it("records a revert that reaches main by another path, and stops the lander for the direct push", async () => {
+it("stops on a revert that reaches main by another path, and applies it only when the owner resumes the lander", async () => {
     const u = await mulAndSubLanded();
     await commitToMain(u.f, async (dir) => {
         await rm(join(dir, "src/ops/mul.mjs"));
         await rm(join(dir, "tests/units/U-calc-0011"), { recursive: true });
     }, "Revert U-calc-0011\n\nSwarm-Reverts: U-calc-0011");
+    const before = await landerState(u.ctx);
     expect(await landNext(u.ctx)).toEqual({ kind: "stopped", cause: "foreign_commit" });
+    expect(await unitRow(u, "U-calc-0011")).toMatchObject({ status: "landed" });
+    const stopped = await landerState(u.ctx);
+    expect(stopped.knownHead).toBe(await u.ctx.repo.headOfMain());           // reconcile moved known_head: the range from it is empty
+    expect((await u.ctx.db.query("SELECT stopped_from FROM lander_state")).rows[0].stopped_from).toBe(before.knownHead);
+    await resumePart(u.ctx, u.owner.id, "lander");
+    expect((await u.ctx.db.query("SELECT stopped_from FROM lander_state")).rows[0].stopped_from).toBeNull();
     expect(await unitRow(u, "U-calc-0011")).toMatchObject({ status: "reverted" });
     expect(await unitRow(u, "U-calc-0012")).toMatchObject({ status: "suspect" });
     await u.drop();
 });
 ```
 
-Wrong builds. No priority for changes: the first test lands `s` first. A revert that does not run before
-the swarm batch: `div` lands. No `suspect`: unit 12 stays `landed`. No stop for an open dependent: `sDiv`
-lands. A reconcile that does not read `Swarm-Reverts`: unit 11 stays `landed` in the last test. A
-reconcile that takes a revert trailer as ours: the lander does not stop.
+Wrong builds. A revert that does not run before the swarm batch: `div` lands. No `suspect`: unit 12 stays
+`landed`. No stop for an open dependent: `sDiv` lands. A reconcile that applies a revert trailer: unit 11 is
+`reverted` before the resume. A resume that does not read the trailers, or that reads them from
+`known_head` (the first text of this plan): unit 11 stays `landed` after it, because `known_head` is already
+the head. No `stopped_from`: the `stopped_from` lines fail.
 
-- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/changes.test.ts` — FAIL, no module.
-- [ ] **Step 3: Implement** the migration, `src/changes.ts`, the queue and the reconcile cases in the lander,
-  the events and projections, the suspect sweep, the helpers.
-- [ ] **Step 4: Run** — `npx vitest run test/changes.test.ts test/lander.test.ts && npm run typecheck` — all
-  passed. Prove the wrong builds of the list.
+- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/reverts.test.ts` — FAIL.
+- [ ] **Step 3: Implement** the migration, `ownerRevert`, the effects, `confirmUnit`, the suspect sweep, the
+  trailers in the lander resume.
+- [ ] **Step 4: Run** — `npx vitest run test/reverts.test.ts test/changes.test.ts test/switches.test.ts test/lander.test.ts && npm run typecheck` — all passed. Prove the wrong builds of the list.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add migrations/013_changes.sql src/changes.ts src/lander.ts src/events.ts src/ledger.ts src/holds.ts \
-    src/errors.ts test/helpers/repo.ts test/helpers/scenario.ts test/changes.test.ts
-git commit -m "feat: owner changes and reverts through the lander, suspect units"
+git add migrations/017_reverts.sql src/changes.ts src/lander.ts src/stops.ts src/events.ts src/holds.ts test/reverts.test.ts
+git commit -m "feat: reverts through the lander, suspect units, a direct revert accepted by the owner"
 ```
 
 ---
 
-### Task 11: The landing rule at landing time, the last read of the stops, and the wait for a human
+### Task 14: The landing rule at landing time, the last read of the stops, and the wait for a human
 
-Spec 8.1 (the hold of a wait for a human), 8.3 (`stale`), 11.6 rule 3, 12.1, 12.2 rule 5. **Changed:**
-migration number; the class comes from `verdicts.path_class`.
+Spec 8.1 (the hold of a wait for a human), 8.3 (`stale`), 11.6 rule 3, 12.1, 12.2 rule 5.
 
 **Files:**
-- Create: `migrations/014_waiting.sql`
+- Create: `migrations/018_waiting.sql`
 - Modify: `src/lander.ts`, `src/events.ts`, `src/holds.ts`
 - Test: `test/landingRule.test.ts`
 
@@ -1869,9 +2364,9 @@ export function landingRule(m: Manifest, pathClass: PathClass | null): "land" | 
   `waiting` submission that gets `land` enters the batch. The projection of `submission.landing` accepts
   both states.
 - **The last read before the move** (spec 12.2 rule 5). After the gate passes, the lander reads the stop of
-  each unit of the batch and applies `landingRule` again, in one transaction with the project lock. If one
-  submission no longer qualifies, the lander removes it and goes back to the build of the chain, with a new
-  gate run. A stopped unit's submission is already `cancelled` (Task 5). A submission that now gets
+  each unit of the batch and applies `landingRule` again, in one transaction with `lockProject` first. If
+  one submission no longer qualifies, the lander removes it and goes back to the build of the chain, with a
+  new gate run. A stopped unit's submission is already `cancelled` (Task 5). A submission that now gets
   `needs_review` gets `submission.waiting` and an alert, as above. If the batch is empty, return `idle`.
   Else fast-forward.
 - `closeDueHolds` records `submission.stale` for each `waiting` submission with `wait_until < now`. Its
@@ -1933,23 +2428,22 @@ lands `sub`. A wait with no time limit: the stale test never ends the hold.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add migrations/014_waiting.sql src/lander.ts src/events.ts src/holds.ts test/landingRule.test.ts
+git add migrations/018_waiting.sql src/lander.ts src/events.ts src/holds.ts test/landingRule.test.ts
 git commit -m "feat: landing rule at landing time, last read of stops, wait for a human"
 ```
 
 ---
 
-### Task 12: The owner tools on MCP
+### Task 15: The owner tools on MCP
 
-Spec 9.3 (credentials), 12.6, 14.2, 14.3 (a planner never reads contributor notes), 14.6. **Changed:** the
-names of the code (`createMcp`, `toToolError`, the role check of `createAccount`, the `--owner` flag of
-the CLI).
+Spec 9.3 (credentials), 12.6, 14.2, 14.3 (a planner never reads contributor notes), 14.6. Split from the
+first version's Task 12: this task has the roles and the tools; Task 16 has the HTTP route and the CLI
+flag.
 
 **Files:**
 - Create: `src/mcp/owner.ts`, `src/queue.ts`, `test/helpers/owner.ts`
-- Modify: `src/mcp/handler.ts` (`createMcp`), `src/http/app.ts`, `src/accounts.ts` (`ROLES`),
-  `src/events.ts` (the role type of `account.created`), `src/cli.ts`, `test/helpers/ctx.ts` (a `planner`
-  account)
+- Modify: `src/mcp/handler.ts` (`createMcp`), `src/accounts.ts` (`ROLES`), `src/events.ts` (the role type of
+  `account.created`), `test/helpers/ctx.ts` (a `planner` account)
 - Test: `test/owner.test.ts`
 
 **Interfaces:**
@@ -1970,22 +2464,23 @@ export interface QueueStatus {
 }
 ```
 
-- Route `PUT /v1/owner/patches`: body the patch bytes, `Authorization: Bearer <account token>`. No token or
-  a wrong token gives 401; a token of an account that is not `owner` gives 403; over `maxPatchBytes` gives
-  413. Reply `{ "patch_sha256": "<hex>" }`.
-- `test/helpers/ctx.ts` adds `planner` (role `planner`) to `TestCtx`. `runCli` `account:create` gains
-  `--planner` next to `--owner`.
+- `test/helpers/ctx.ts` adds `planner` (role `planner`) to `TestCtx`.
 
 **Decisions:**
 
 - **Tools by role.** The factory of `createMcp` builds a server for each request and has the account in
   `rc.authInfo.extra.account` (the route `/mcp` puts the whole account, with its role, there). The factory
   registers the seven swarm tools for `contributor`, `PLANNER_TOOLS` for `planner`, and `PLANNER_TOOLS` and
-  `HUMAN_TOOLS` for `owner` (`registerOwnerTools`). Ruling: the roles do not mix. An owner who wants to
-  contribute uses a contributor account, so the two-party rule (12.6) has two identities to compare. Each
-  function of `src/changes.ts` also checks the role itself (Task 10), so a missing tool is not the only
-  guard. **NOT TRACED:** a tool list that differs by request with `createMcpHandler`; plan 1 showed only
-  that the factory runs for each request.
+  `HUMAN_TOOLS` for `owner` (`registerOwnerTools`). The gate reviewer ran a probe: the tool list can depend
+  on the role in the factory. Ruling: the roles do not mix. An owner who wants to contribute uses a
+  contributor account, so the two-party rule (12.6) has two identities to compare. Each function of
+  `src/changes.ts` and `resumePart` also checks the role itself, so a missing tool is not the only guard.
+- **A call to a tool that is not in the list of the role** rejects with a protocol error (the gate reviewer
+  ran it: `ProtocolError: Tool owner_revert not found`; the call throws, it does not return `isError`).
+  Ruling (controller, B2): this is the behavior of the MCP library, and the test asserts it.
+- **`queueStatus`** counts the units by status **for the units with the stop `none` only**, and counts the
+  stops on their own (`stops: { paused, blocked, withdrawn }`). Ruling (minor 11): a stopped unit has the
+  status `ready` (ruling 4) but is not ready for work (spec 8.1), so the count of `ready` must not hold it.
 - The tools. Each reply is one text item with the JSON of the reply, and errors go through `toToolError`.
 
 | Tool | Input (zod) | Calls, and reply |
@@ -1994,8 +2489,8 @@ export interface QueueStatus {
 | `owner_update_unit` | `unit`, `changes` (the optional snake_case keys), `bundle?` | `updateUnit`. Reply `{ id, expectedTests }` |
 | `owner_withdraw` | `unit` | `stopUnit(... { kind: "withdrawn" })`. Reply `{ unit, stop: "withdrawn" }` |
 | `owner_stop_unit` | `unit`, `stop: "paused" \| "blocked"`, `reason?: "needs_decision" \| "missing_dependency"` (required for `blocked`) | `stopUnit`. Reply `{ unit, stop, reason }` |
-| `owner_resume` | exactly one of `unit` and `part: "issue" \| "intake" \| "lander"` | `resumeUnit` or `resumePart`. Reply `{ resumed: <unit or part> }` |
-| `owner_stop` | none | `stopPart(... "issue", "owner_stop")`. Reply `{ issue: "stopped" }` |
+| `owner_resume` | exactly one of `unit` and `part: "issue" \| "intake" \| "lander"` | `resumeUnit`, or `resumePart(ctx, account.id, part)`, which refuses `lander` for a planner with `role` (Task 6). Reply `{ resumed: <unit or part> }` |
+| `owner_stop` | none | `stopPart(... "issue", "owner_stop")` in a transaction with `lockProject` first. Reply `{ issue: "stopped" }` |
 | `owner_queue_status` | none | `queueStatus`. Counts and typed fields only, 20 newest alerts |
 | `owner_change` | `patch_sha256`, `base_commit`, `title` | `ownerChange`. Reply `{ change, pathClass }` |
 | `owner_revert` | `unit`, `reason: "harm" \| "defect" \| "other"` | `ownerRevert`. Reply `{ change }` |
@@ -2006,8 +2501,8 @@ export interface QueueStatus {
   `blocked` with `needs_decision` or `missing_dependency`, and a stop that nothing can start cannot be
   tested or used.
 - Ruling: bundle files go inline as text, because a bundle is a small set of test files that the planner
-  wrote; the patch of an owner change goes by HTTPS (spec 6: "a model must not write a large patch as a
-  tool argument").
+  wrote; the patch of an owner change goes by HTTPS (Task 16; spec 6: "a model must not write a large patch
+  as a tool argument").
 - `owner_human_queue` is the only tool that returns text from contributors. A planner does not have it
   (spec 14.3).
 
@@ -2037,18 +2532,22 @@ it("posts units with bundles, and gives the result of each", async () => {
 });
 
 it("refuses a human-only action from a planner, in the tool list and in the function", async () => {
-    const r = await callRaw(await connect(server.url, planner.token), "owner_revert", { unit: "U-calc-0001", reason: "defect" });
-    expect(r.isError).toBe(true);
+    const p = await connect(server.url, planner.token);
+    await expect(callRaw(p, "owner_revert", { unit: "U-calc-0001", reason: "defect" })).rejects.toThrow(/not found/);
     await expect(ownerRevert(ctx, planner.id, { unit: "U-calc-0001", reason: "defect" })).rejects.toMatchObject({ code: "role" });
+    const r = await callRaw(p, "owner_resume", { part: "lander" });
+    expect(JSON.parse(r.content[0].text)).toEqual({ error: "role" });
 });
 
 it("gives the queue status with counts and typed fields only, and the notes only to an owner", async () => {
     await postFixtureUnits();
+    await stopUnit(ctx, owner.id, "U-calc-0003", { kind: "paused" });
     const n = await takeUnit(t, bob);
     await release(ctx, n.lease.token, { reason: "other", note: "SECRET-NOTE" });
     const q = await call(await connect(server.url, planner.token), "owner_queue_status", {});
     expect(JSON.stringify(q)).not.toContain("SECRET-NOTE");
-    expect(q).toMatchObject({ units: { ready: 3 }, parts: { issue: { stopped: false }, intake: { stopped: false }, lander: { stopped: false } } });
+    expect(q).toMatchObject({ units: { ready: 2 }, stops: { paused: 1 },
+        parts: { issue: { stopped: false }, intake: { stopped: false }, lander: { stopped: false } } });
     const h = await call(await connect(server.url, owner.token), "owner_human_queue", {});
     expect(h.notes).toEqual([expect.objectContaining({ unit: "U-calc-0001", account: "bob", reason: "other", note: "SECRET-NOTE" })]);
 });
@@ -2064,6 +2563,53 @@ it("stops all issue with owner_stop, and gives work again with owner_resume", as
     expect(await call(a, "swarm_next", { session: j.session })).toMatchObject({ kind: "unit", unit: { id: "U-calc-0001" } });
 });
 
+it("lands an owner change that an owner sends through MCP", async () => {
+    const sha = await ctx.store.put(await f.makePatch(async (dir) => { await writeFile(join(dir, "README.md"), "calc\n"); }));
+    const c = await call(await connect(server.url, owner.token), "owner_change", { patch_sha256: sha, base_commit: f.head, title: "Add a readme" });
+    expect(await landNext(ctx)).toMatchObject({ kind: "change", change: c.change, result: "landed" });
+});
+```
+
+Wrong builds. One tool list for all roles: the first test fails, and the planner's `owner_revert` call does
+not throw. A `resumePart` with no role check: the planner resumes the lander. A queue status that counts a
+stopped unit as `ready`: `ready` is 3. A queue status that returns rows of `owner_queue`: the note appears.
+
+- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/owner.test.ts` — FAIL.
+- [ ] **Step 3: Implement** the role, the tools, `queueStatus`, the helpers.
+- [ ] **Step 4: Run** — `npx vitest run test/owner.test.ts test/mcp.test.ts test/accounts.test.ts && npm run typecheck` — all passed. Prove the first three wrong builds.
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/mcp/owner.ts src/queue.ts src/mcp/handler.ts src/accounts.ts src/events.ts \
+    test/helpers/owner.ts test/helpers/ctx.ts test/owner.test.ts
+git commit -m "feat: planner and owner tools on MCP"
+```
+
+---
+
+### Task 16: The owner patch route and the CLI flag
+
+Spec 6 (bulk data by HTTPS), 12.6. Split from the first version's Task 12.
+
+**Files:**
+- Modify: `src/http/app.ts`, `src/cli.ts`
+- Test: `test/owner.test.ts` (add a test), `test/e2e.test.ts` (add a test)
+
+**Interfaces:**
+- Route `PUT /v1/owner/patches`: body the patch bytes, `Authorization: Bearer <account token>`. No token or
+  a wrong token gives 401; a token of an account that is not `owner` gives 403; over `maxPatchBytes` gives
+  413. Reply `{ "patch_sha256": "<hex>" }`.
+- `runCli` `account:create` gains `--planner` next to `--owner` (the two together give an error).
+
+**Decisions:**
+- The route stores the bytes with `ctx.store.put`; it records no event (the store is content-addressed,
+  as the lease upload route of plan 1).
+
+- [ ] **Step 1: Write the failing test**
+
+In `test/owner.test.ts`:
+
+```ts
 it("takes an owner patch over HTTPS only from an owner, and lands it as an owner change", async () => {
     const patch = await f.makePatch(async (dir) => { await writeFile(join(dir, "README.md"), "calc\n"); });
     const put = (token: string) => fetch(`${server.url}/v1/owner/patches`, { method: "PUT", body: patch, headers: { authorization: `Bearer ${token}` } });
@@ -2075,27 +2621,39 @@ it("takes an owner patch over HTTPS only from an owner, and lands it as an owner
 });
 ```
 
-Wrong builds. One tool list for all roles: the first test fails. A queue status that returns rows of
-`owner_queue`: the note appears. A route with no role check: the planner gets 200. A `ROLES` list with no
-`planner`: `testCtx` cannot make the account.
+In `test/e2e.test.ts`:
 
-- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/owner.test.ts` — FAIL.
-- [ ] **Step 3: Implement** the role, the tools, `queueStatus`, the route, the CLI flag, the helpers.
-- [ ] **Step 4: Run** — `npx vitest run test/owner.test.ts test/mcp.test.ts test/accounts.test.ts && npm run typecheck` — all passed. Prove the first three wrong builds.
+```ts
+it("makes a planner account with the CLI", async () => {
+    const hub = await startHub();
+    try {
+        const out = await runCli(["account:create", "--handle", "plan-bot", "--planner"], hub.t.ctx);
+        const token = out.trim().split("\n").at(-1)!;
+        expect(await authenticate(hub.t.ctx, token)).toMatchObject({ handle: "plan-bot", role: "planner" });
+    } finally {
+        await hub.close();
+    }
+});
+```
+
+Wrong builds. A route with no role check: the planner gets 200. A CLI that ignores `--planner`: the role is
+`contributor`.
+
+- [ ] **Step 2: Run it and see it fail** — `npx vitest run test/owner.test.ts test/e2e.test.ts` — FAIL.
+- [ ] **Step 3: Implement** the route and the flag.
+- [ ] **Step 4: Run** — the same command, then `npm run typecheck` — all passed. Prove the first wrong build.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/mcp/owner.ts src/queue.ts src/mcp/handler.ts src/http/app.ts src/accounts.ts src/events.ts src/cli.ts \
-    test/helpers/owner.ts test/helpers/ctx.ts test/owner.test.ts
-git commit -m "feat: planner and owner tools on MCP, owner patch upload"
+git add src/http/app.ts src/cli.ts test/owner.test.ts test/e2e.test.ts
+git commit -m "feat: owner patch upload over HTTPS, planner accounts in the CLI"
 ```
 
 ---
 
-### Task 13: Exit tests 1 to 6, end to end
+### Task 17: Exit tests 1 to 6, end to end
 
-Spec 17, stage 1, exit tests 1 to 6. **Changed:** the work tree of `followSteps` is `<dir>/<unit id>`, and
-the lease file is the JSON of the `lease` of the `swarm_next` reply.
+Spec 17, stage 1, exit tests 1 to 6.
 
 **Files:**
 - Create: `test/exit1to6.test.ts`, `test/helpers/agentProcess.ts`
@@ -2119,23 +2677,22 @@ export function runAgentProcess(url: string, token: string, edit: keyof typeof E
 
 - `Hub` is the interface of `test/helpers/e2e.ts` (`t`, `url`, `close`).
 - `runAgentProcess` runs `node_modules/.bin/tsx test/helpers/agentProcess.ts <url> <token> <edit>` with
-  `execFile` (cwd: the repository root, time limit 60 s) and parses the last line of standard output
-  (run: a `tsx` child process with arguments prints its JSON). `agentProcess.ts` does `connect`,
-  `swarm_join`, `swarm_next`, `followSteps(n, EDITS[edit])`, `swarm_submit`, and prints one JSON line.
-  **NOT TRACED:** the MCP client inside the child process.
-- `followSteps` writes `.swarm/lease.json` with `JSON.stringify(n.lease)`, so the file has `id` and `token`
-  (read in `test/helpers/e2e.ts`). Its work tree is `<dir>/<unit id>` after the change of step line 1
-  (`workTreeSteps` takes `unitId`). **NOT TRACED:** that change was not in the tree at commit `90dad10`
-  (step line 1 still clones into `work`); the coordinator reports it as in progress. The test of exit 5
-  uses `join(w.dir, n1.unit.id, ".swarm/lease.json")`.
+  `execFile` (cwd: the repository root, time limit 60 s) and parses the last line of standard output (run:
+  a `tsx` child process with arguments prints its JSON; the gate reviewer also ran an MCP client in such a
+  child). `agentProcess.ts` does `connect`, `swarm_join`, `swarm_next`, `followSteps(n, EDITS[edit])`,
+  `swarm_submit`, and prints one JSON line.
 
 **Decisions:**
 - Each test starts its own hub (`startHub`) and closes it. `startHub` uses `testCtx`, so the checks run in
-  `none` mode. The tests call `workerTick`, `drain`, or `landNext` by hand, as plan 1.
-- Exit test 1 asks for "an agent on a second machine in quick mode". On the local backends, a second OS
-  process on the same machine is sufficient: it talks to the hub only over HTTP and MCP, as a remote agent
-  does, and it clones the repository from its URL. Plan 1's two live runs with real Claude CLI agents (one
-  agent; then four agents on seven units) used the same path.
+  `none` mode. The tests call `workerTick`, `drain`, `processNextSubmission`, or `landNext` by hand, as
+  plan 1.
+- **Exit test 1** asks for "an agent on a second machine in quick mode", and "the board shows each step".
+  On the local backends, a second OS process on the same machine is sufficient: it talks to the hub only
+  over HTTP and MCP, as a remote agent does, and it clones the repository from its URL. Plan 1's two live
+  runs with real Claude CLI agents used the same path. Plan 3 runs this test with a real second machine and
+  the GitHub backends; that is what this plan leaves to plan 3, because a second machine needs the hub on a
+  public address. The test reads the board at each state of the submission: `queued`, `checking` (a gate
+  holds the check), `accepted` (the intake ran, the lander did not), and `landed`.
 - A case that must prove that no project code ran submits bytes made by `makePatch` (`submitBytes`), not
   `workOn`, because `workOn` runs the local check of the agent (step line 6), which runs project code.
 - Each test names its twin in its title.
@@ -2146,6 +2703,7 @@ export function runAgentProcess(url: string, token: string, edit: keyof typeof E
 const joinArgs = { capabilities: joinInput.capabilities, client_name: "test-cli", model_name: "test-model" };
 const MUL = "tests/units/U-calc-0001/mul.test.mjs::mul 2 3";
 const unitRowOf = (html: string, id: string) => html.match(new RegExp(`<tr data-unit="${id}" data-status="([a-z]+)">`))?.[1];
+const subRowOf = (html: string, id: string) => html.match(new RegExp(`<tr data-submission="${id}" data-state="([a-z]+)" data-verdict="([A-Za-z]+)">`))?.slice(1);
 
 it("exit 1: 3 units with bundles, an agent in a second process lands one with its bundle in one commit, the board shows each step; twin: the gate passes while 2 units are open", async () => {
     const hub = await startHub();
@@ -2163,12 +2721,22 @@ it("exit 1: 3 units with bundles, an agent in a second process lands one with it
     const agent = await runAgentProcess(hub.url, hub.t.ann.token, "mul");
     expect(agent.unit).toBe("U-calc-0001");
     expect(unitRowOf(await board(), "U-calc-0001")).toBe("held");
-    expect(await board()).toContain(`<tr data-submission="${agent.submission}" data-state="queued" data-verdict="none">`);
-    expect(await workerTick(ctx)).toMatchObject({ intake: "checked", lander: "landed" });
+    expect(subRowOf(await board(), agent.submission)).toEqual(["queued", "none"]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const real = ctx.checker;
+    ctx.checker = { checkSubmission: async (r) => { await gate; return real.checkSubmission(r); }, checkCommit: (r) => real.checkCommit(r) };
+    const checking = processNextSubmission(ctx);
+    await expect.poll(async () => subRowOf(await board(), agent.submission)?.[0]).toBe("checking");
+    release();
+    expect(await checking).toMatchObject({ kind: "checked", verdict: "ACCEPTED" });
+    ctx.checker = real;
+    expect(subRowOf(await board(), agent.submission)).toEqual(["accepted", "ACCEPTED"]);
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed" });
     const head = await ctx.repo.headOfMain();
     expect((await ctx.repo.trailersSince(f.head)).map((c) => c.trailers["Swarm-Submission"])).toEqual([agent.submission]);
     expect((await ctx.repo.diffPaths(f.head, head)).map((p) => p.path).sort()).toEqual(["src/ops/mul.mjs", "tests/units/U-calc-0001/mul.test.mjs"]);
-    expect(await board()).toContain(`<tr data-submission="${agent.submission}" data-state="landed" data-verdict="ACCEPTED">`);
+    expect(subRowOf(await board(), agent.submission)).toEqual(["landed", "ACCEPTED"]);
     expect(unitRowOf(await board(), "U-calc-0001")).toBe("landed");
     // twin: the tests of the 2 open units are not on main, and the gate of the batch passed
     expect(await ctx.repo.readFile(head, "tests/units/U-calc-0002/sub.test.mjs")).toBeNull();
@@ -2279,7 +2847,7 @@ it("exit 5: repeated next and submit are idempotent, and a crashed agent continu
     const j2 = await call(a2, "swarm_join", joinArgs);
     expect((await call(a2, "swarm_next", { session: j2.session })).unit.id).toBe("U-calc-0002");
     const w = await followSteps(n1, writeMul);
-    const file = JSON.parse(await readFile(join(w.dir, n1.unit.id, ".swarm/lease.json"), "utf8"));
+    const file = JSON.parse(await readFile(join(w.work, ".swarm/lease.json"), "utf8"));   // <dir>/<unit id>-<lease seq>
     const restarted = await connect(hub.url, hub.t.ann.token);                // the agent starts again after a crash
     expect(await call(restarted, "swarm_beat", { lease: file.token })).toHaveProperty("expiresAt");
     const args = { lease: file.token, patch_sha256: w.patchSha256, base_commit: n1.workTree.baseCommit, local_check: "passed" };
@@ -2315,7 +2883,7 @@ Wrong builds that each test catches (spec 17 asks for one for each):
 
 | Exit test | Wrong build | What fails |
 |---|---|---|
-| 1 | The lander lands the patch without its bundle, or lands the bundles of open units | the `diffPaths` line, or the `readFile` lines of the twin |
+| 1 | The lander lands the patch without its bundle, or lands the bundles of open units; the board does not show a state | the `diffPaths` line, the `readFile` lines of the twin, or a `subRowOf` line |
 | 2 | No repair window, or a window with no end | bob gets unit 1; or cat gets unit 2 |
 | 3 | The check runs before the guard; no names at any depth; no submodule rule | the marker exists; the code is `outside_scope` or `ACCEPTED` |
 | 4 | Late submit always refused, or never refused | the twin gets an error; or the first part gets a submission |
@@ -2336,10 +2904,9 @@ git commit -m "test: stage 1 exit tests 1 to 6 on the local backends"
 
 ---
 
-### Task 14: Exit tests 7 to 12, end to end
+### Task 18: Exit tests 7 to 12, end to end
 
-Spec 17, stage 1, exit tests 7 to 12. **Changed:** exit 11 expects `idle` from the intake (no `cancelled`
-kind); exit 8(d) submits bytes; exit 12 also runs in the `docker` mode.
+Spec 17, stage 1, exit tests 7 to 12.
 
 **Files:**
 - Create: `test/exit7to12.test.ts`
@@ -2347,6 +2914,11 @@ kind); exit 8(d) submits bytes; exit 12 also runs in the `docker` mode.
 - Test: `test/exit7to12.test.ts`, `test/checker.sandbox.test.ts`
 
 **Decisions:**
+- **Exit test 7** asks for "a barrier in the test [that] holds both grants at the same point of the
+  transaction". The barrier is the `beforeGrant` hook of the first call that reaches it: it waits until a
+  second `next` waits on the project lock (`projectLockWaiters` is 1 or more), then it goes on. Thus both
+  requests are inside the grant step at the same time. In the correct build the second request then finds
+  the scope taken; with no lock, the first hook never sees a waiter and the poll fails.
 - Exit test 8 needs several accepted submissions before the lander runs, so it calls `drain` and then
   `landNext`, not `workerTick`. The submissions still come through MCP (`workOn` or `submitBytes`).
 - A test that needs a fault or a flake puts a wrapper on `hub.t.ctx.checker` for the time of the step and
@@ -2356,14 +2928,18 @@ kind); exit 8(d) submits bytes; exit 12 also runs in the `docker` mode.
   reads the manifest again). The hanging patch goes through `submitBytes`, because the local check of
   `workOn` would hang on the agent side.
 - Exit test 8(f) "fails 10 minutes later": the checker uses the real clock of the machine, so the test uses
-  a trigger file outside the tree in place of the clock (as Task 9).
-- Exit test 12 uses the fixture form of the patch of evidence 3: the code detects the check (by the
-  variable `SWARM_NONCE`, which the harness passes to its child processes) and changes what the check sees.
-  It gives a wrong answer outside the check (run in `none` mode: under the check both tests pass and the
-  hashes of the judge files stay equal; outside, `calc mul 2 3` prints `5`). The `docker` mode passes
-  `SWARM_NONCE` into the container with `-e` (read in `runInDocker`), so the same patch passes there too;
-  one test in `test/checker.sandbox.test.ts` shows it. **NOT TRACED:** that docker-mode run; the author
-  did not run the forged patch in a container.
+  a trigger file outside the tree in place of the clock (as Task 11).
+- **Exit test 12** asks for "the patch of evidence 3 (a wrong answer that patches the test reporter)". In
+  the fixture, the reporter (`swarm/check.mjs`) runs in its own process, and the code of a patch runs only
+  in the child processes of `calc`; the patch cannot reach the reporter in its process, and a change of
+  `swarm/check.mjs` is a forbidden path. So the test uses the closest form that the fixture permits: the
+  code detects the check (by the variable `SWARM_NONCE`, which the harness passes to its child processes)
+  and changes what the check sees, and it gives a wrong answer outside the check (run in `none` mode: under
+  the check both tests pass and the judge-file hashes stay equal; outside, `calc mul 2 3` prints `5`; the
+  gate reviewer also ran it in `docker` mode: `ACCEPTED`). Ruling: the warning of exit test 12 is the same
+  (a verdict on native code is a filter, not a gate, spec 11.5). This plan leaves to stage 2 the in-process
+  form (a test harness that runs in the same process as the code, as the pytest run of evidence 3), because
+  the fixture gets an in-process runtime only with the contained path of stage 2.
 
 - [ ] **Step 1: Write the tests** in `test/exit7to12.test.ts`
 
@@ -2380,7 +2956,10 @@ it("exit 7: of two units with overlapping scopes asked at the same instant, only
         const a = await connect(hub.url, hub.t.ann.token), b = await connect(hub.url, hub.t.bob.token);
         const ja = await call(a, "swarm_join", joinArgs), jb = await call(b, "swarm_join", joinArgs);
         let calls = 0;
-        hub.t.ctx.hooks = { beforeGrant: async () => { calls += 1; await new Promise((r) => setTimeout(r, 200)); } };
+        hub.t.ctx.hooks = { beforeGrant: async () => {
+            calls += 1;
+            if (calls === 1) await expect.poll(() => projectLockWaiters(hub.t), { timeout: 10000 }).toBeGreaterThanOrEqual(1);   // the barrier
+        } };
         const [x, y] = await Promise.all([call(a, "swarm_next", { session: ja.session }), call(b, "swarm_next", { session: jb.session })]);
         expect([x, y].filter((r) => r.kind === "unit")).toHaveLength(granted);
         expect(calls).toBe(granted);
@@ -2618,7 +3197,7 @@ Wrong builds that each test catches:
 
 | Exit test | Wrong build | What fails |
 |---|---|---|
-| 7 | No project lock, or only a row lock on the unit | two grants for `lib/` and `lib/net/` |
+| 7 | No project lock, or only a row lock on the unit | the barrier never sees a waiter; or two grants for `lib/` and `lib/net/` |
 | 8a | Batch of 1, or a search that blames the last patch | the first `landNext` lands, or rejects `subs[4]` |
 | 8b | No repeat of the failing case | `rejected` in place of `inconclusive` |
 | 8c | No reconcile | the second pass is `requeued` |
@@ -2632,9 +3211,10 @@ Wrong builds that each test catches:
 
 - [ ] **Step 2: Run them** — `npx vitest run test/exit7to12.test.ts test/checker.sandbox.test.ts` — all
   passed. A failure here is a defect in an earlier task: repair it there, with a test in that task.
-- [ ] **Step 3: Check that the tests can fail.** For exit tests 11 and 12, make the wrong build of the table
-  for one run (remove the last read of the stops in the lander; make `landingRule` always return `land`),
-  run the test, see it fail, and undo the change. Write the two outputs in the task report.
+- [ ] **Step 3: Check that the tests can fail.** For exit tests 7, 11, and 12, make the wrong build of the
+  table for one run (remove the project lock in `next`; remove the last read of the stops in the lander;
+  make `landingRule` always return `land`), run the test, see it fail, and undo the change. Write the three
+  outputs in the task report.
 - [ ] **Step 4: Run all tests** — `npm test && npm run typecheck` — all passed.
 - [ ] **Step 5: Commit**
 
@@ -2648,51 +3228,75 @@ git commit -m "test: stage 1 exit tests 7 to 12 on the local backends"
 ## Rulings
 
 Places where the design is silent or contradicts itself, with the decision of this plan. Each one is also
-in the task that applies it. Rulings 20 to 25 are new in this revision.
+in the task that applies it. "Controller" marks a decision of the controller after gate 2.
 
 1. The posting-time run is synchronous in `postUnit`, because the refusal is then the reply of the post
    (Task 3).
 2. `expected_tests` are the tests that the posting run reports under the bundle directory of the unit
    (Task 3).
 3. A unit with `expect_on_base = fail` needs a bundle (Task 3).
-4. A blocked stop ends only by `owner_resume` in stage 1; a stopped unit has status `ready` (Task 5).
+4. A blocked stop ends only by `owner_resume` in stage 1; a stopped unit has status `ready`, and
+   `queueStatus` does not count it as ready (Tasks 5, 15).
 5. `owner_stop_unit` is an extra planner tool, because stage 1 has no automatic cause of `paused`
-   (Tasks 5, 12).
-6. The repair window belongs to the author account, in each session; spec 8.3 and 9.1 disagree here
-   (Task 6).
+   (Tasks 5, 15).
+6. The repair window belongs to the author account, in each session; spec 8.3 and 9.1 disagree here. The
+   repair grant comes before the lease limit, because spec 8.3 says "first" (Task 7).
 7. A late submission is also refused when the unit is held or when another held unit overlaps its scope
-   (Task 6).
-8. The fault-rule run on the base is the base alone; each class other than `ACCEPTED` blames the checker
-   (Task 7). A `FAULT` of the check-time base run counts as a fault of the submission (Task 7).
+   (Task 7).
+8. The fault-rule run on the base is the base alone; each class other than `ACCEPTED` blames the checker.
+   The submission stays in `checking` during that run, so a crash there is requeued (Task 8).
 9. `INCONCLUSIVE` comes only from the lander in stage 1. The extra run decides: a pass is a flake, a fail
-   is `unstable` (Task 9).
-10. (Replaced by ruling 22.)
+   is `unstable`; the third inconclusive result of one submission is also `unstable` (Task 11).
+10. (Withdrawn: replaced by ruling 22.)
 11. A rejection after the run alone keeps the reason `interaction` (or `resource`); `countsAgainstAccount`
-    carries rule 8 (Task 9).
-12. An owner change gets the guard in owner mode and the gate, no intake check, and lands alone (Task 10).
+    carries rule 8. A `lander_input` rejection does not count against the account (Tasks 10, 11).
+12. An owner change gets the guard in owner mode and the gate, no intake check, and lands alone (Task 12).
 13. A revert names a unit; only direct dependents are suspect or blocked; a suspect unit does not satisfy a
-    dependency; 14 days in `suspect` return the unit to `landed` (Task 10).
-14. (Replaced by ruling 23.)
+    dependency; 14 days in `suspect` return the unit to `landed`. A revert whose dependent imports its
+    files fails its gate; stage 1 does not revert the dependents in the same change (Task 13).
+14. (Withdrawn: replaced by ruling 23.)
 15. In a public project in stage 1, no swarm patch lands; a contained path counts as native until the
-    escape check exists; an accepted patch waits for a human and becomes `stale` after 72 hours (Task 11).
-16. The roles contributor, planner, and owner do not mix (Task 12).
-17. Forbidden names match any segment of a path; file types are case-sensitive suffixes (Task 1).
+    escape check exists; an accepted patch waits for a human and becomes `stale` after 72 hours (Task 14).
+16. The roles contributor, planner, and owner do not mix (Task 15).
+17. Forbidden names match any segment of a path after ASCII lower case; file types are case-sensitive
+    suffixes; a path with a hidden character is a forbidden path (Task 1).
 18. In `none` mode the tool chain is compared by `lstat`, not by a hash (Task 4).
-19. The lander resume sets `known_head` to the head of `main` (Task 5).
+19. The lander resume sets `known_head` to the head of `main`. Controller (M2): only an `owner` can resume
+    the lander, and `resumePart` checks the role itself (Task 6).
 20. In `docker` mode the tool chain is the image: the checker runs the image by the id that it resolved,
     and compares the id of the tag after the run (Task 4).
-21. The repair window opens inside `recordVerdict`, the only path for a verdict, so each rejection of the
-    intake and of the lander opens it (Task 6).
-22. A `FAULT` in a run of a lander batch (after the tip passed) counts as a failure of that run; a blamed
-    patch whose repeat faulted gets reason `resource`. This extends plan 1's repair I4 and removes the stop
-    cause `checker_fault` (Task 9).
-23. A commit with a `Swarm-Reverts` trailer and no matching change is recorded as a revert and also stops
-    the lander as a foreign commit, which keeps plan 1's strict reconcile (Task 10).
+21. The repair window opens inside `recordVerdict`, the only path for a verdict. Controller (M1): its
+    callers hold the project lock, which each transaction takes as its first statement (Tasks 5, 7).
+22. Controller (M3): a `FAULT` in the lander runs again, 2 runs at most; only results that are not `FAULT`
+    enter the search; a commit counts as failing with cause `resource` only after 2 faults and a passing
+    tip; 2 faults of the tip stop the lander. This withdraws the first version of ruling 22 ("one `FAULT`
+    counts as a failure") (Task 11).
+23. Controller (minor 5): a commit with a `Swarm-Reverts` trailer and no matching change stops the lander
+    and does not change the unit; the owner's resume of the lander applies the revert. This withdraws the
+    first version of ruling 23 ("record the revert at reconcile time") (Task 13).
 24. The class of a submission is the `path_class` of its newest `ACCEPTED` verdict; no column on
-    `submissions` (Tasks 2, 11).
-25. The verdict `REJECTED` `resource` of the fault rule follows a new `submission.checking`, so the ledger
-    keeps the rule "a verdict follows a claim" (Task 7). A lander pass with a broken input rejects each
-    broken submission and returns with no build, as plan 1's test expects (Task 9).
+    `submissions` (Tasks 2, 14).
+25. A lander pass with a broken input rejects each broken submission and returns with no build, as plan 1's
+    test expects (Task 10). (The first version's extra `submission.checking` before the fault-rule verdict
+    is withdrawn by ruling 8.)
+26. Controller (M4): at check time the table of posting time applies; each result that the table does not
+    accept is a fault of the submission and is not cached (Task 8).
+27. Controller (B2): a call to a tool that is not in the list of the role rejects with a protocol error
+    (Task 15).
+28. A verdict of the lander needs the state `landing` (Task 10).
+29. Exit test 7 uses a barrier on the project lock, not a delay; exit test 12 uses the fixture form of the
+    forged patch, and the in-process form waits for the contained runtime of stage 2 (Task 18).
+
+30. Controller (N3): `\p{Cf}` refuses U+200C and U+200D in files and names of each path class in stage 1;
+    cost: Persian text and emoji sequences are refused; a project setting for data files can come later
+    (Task 1).
+31. Controller (N2): the normal submit takes the project lock first, as the late submit (Task 7).
+32. Gate recheck (N1): the range of a direct revert comes from `lander_state.stopped_from`, which reconcile
+    writes when it first stops on a foreign commit; the owner's resume reads it and clears it (Task 13).
+33. The cleanup of the unreferenced blobs of an expired lease waits until the late path is closed for that
+    lease (Task 7).
+
+All minor findings of gate 2 are applied (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13). None is left out.
 
 ## What plan 3 starts from
 
@@ -2701,6 +3305,8 @@ in the task that applies it. Rulings 20 to 25 are new in this revision.
   user) behind the same `CheckerBackend`, with the same evidence rule of Task 4.
 - The posting-time run is synchronous. Plan 3 measures a GitHub run and moves `checkOnBase` to the worker
   if one tool call cannot wait for it.
-- The exit tests of this plan run again on the GitHub backends, with a real second machine for exit test 1.
+- The exit tests of Tasks 17 and 18 run again on the GitHub backends, with a real second machine for exit
+  test 1 (Task 17 leaves it to plan 3, because a second machine needs the hub on a public address).
+- The in-process form of exit test 12 waits for the contained runtime of stage 2 (Task 18).
 - The human-only actions of a public project (the passkey page), the review lane, the daily allowance, race
   units, and the automatic pause are stage 2.
