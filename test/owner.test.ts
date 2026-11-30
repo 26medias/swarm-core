@@ -1,4 +1,3 @@
-import http from "node:http";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -12,6 +11,7 @@ import { testCtx, type TestCtx } from "./helpers/ctx";
 import { unitArg } from "./helpers/owner";
 import { joinInput, landUnit1, takeUnit, unitRow } from "./helpers/scenario";
 import { call, callRaw, connect, startTestServer } from "./helpers/wire";
+import { chunkedUpload } from "./helpers/chunkedUpload";
 
 let t: TestCtx;
 let server: { url: string; close(): Promise<void> };
@@ -23,30 +23,6 @@ afterEach(async () => {
     await server.close();
     await t.drop();
 });
-
-/** Sends a chunked body (no content-length) in 64 KiB chunks until the server answers or `max` bytes are sent. */
-function chunkedUpload(url: string, headers: Record<string, string>, max: number): Promise<{ status: number; sent: number }> {
-    return new Promise((resolve, reject) => {
-        const u = new URL(url);
-        let sent = 0;
-        let done = false;
-        const req = http.request({ host: u.hostname, port: u.port, path: u.pathname, method: "PUT", headers: { ...headers, "transfer-encoding": "chunked" } }, (res) => {
-            done = true;
-            res.resume();
-            res.on("end", () => resolve({ status: res.statusCode ?? 0, sent }));
-        });
-        req.on("error", (e) => (done ? undefined : reject(e)));
-        const chunk = Buffer.alloc(65536, 0x61);
-        const pump = () => {
-            while (!done && sent < max) {
-                sent += chunk.length;
-                if (!req.write(chunk)) return void req.once("drain", pump);
-            }
-            if (!done) req.end();
-        };
-        pump();
-    });
-}
 
 const SWARM_TOOLS = ["swarm_beat", "swarm_context", "swarm_join", "swarm_next", "swarm_release", "swarm_status", "swarm_submit"];
 const names = async (token: string) => (await (await connect(server.url, token)).listTools()).tools.map((x) => x.name).sort();
@@ -130,7 +106,8 @@ it("takes an owner patch over HTTPS only from an owner, and lands it as an owner
 it("stops the read of an owner patch at the limit when the body has no content length", async () => {
     const offered = 64 * 1024 * 1024;
     const r = await chunkedUpload(`${server.url}/v1/owner/patches`, { authorization: `Bearer ${t.owner.token}` }, offered);
-    expect(r.status).toBe(413);
+    // The hub answers 413, or it closes the connection before the client reads the answer (EPIPE, ECONNRESET).
+    expect(r.status === 413 || r.closed, `status ${r.status}, closed ${r.closed}`).toBe(true);
     expect(r.sent).toBeLessThan(16 * t.ctx.config.maxPatchBytes);
     expect((await fetch(`${server.url}/v1/owner/patches`, { method: "PUT", body: Buffer.alloc(t.ctx.config.maxPatchBytes + 1), headers: { authorization: `Bearer ${t.owner.token}` } })).status).toBe(413);
 }, 120000);
