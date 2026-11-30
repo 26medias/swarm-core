@@ -80,10 +80,16 @@ export type LedgerEvent =
         subject: string;
         /** No log tail: it is output of the project code. It goes to the operational table `check_logs`. */
         data: Omit<VerdictRecord, "class" | "logTail"> & {
-            class: "ACCEPTED" | "REJECTED";
+            class: "ACCEPTED" | "REJECTED" | "INCONCLUSIVE";
             /** False for a verdict of the hub that is not a fault of the author (a missing input of the lander). */
             countsAgainstAccount: boolean;
         };
+    }
+    | {
+        type: "check.flaked";
+        subject: string;
+        /** `subject` is the commit. `tests` are the failed tests of the first result. `suspect` is the submission. */
+        data: { tests: string[]; submissions: string[]; suspect: string };
     }
     | {
         type: "submission.requeued";
@@ -281,9 +287,21 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             // A rejection does not free the unit: `unit.repair_opened` (the repair window) follows it.
             await tx.query("UPDATE submissions SET state = $2, state_since = $3 WHERE id = $1", [
                 event.subject,
-                data.class === "ACCEPTED" ? "accepted" : "rejected",
+                data.class === "ACCEPTED" ? "accepted" : data.class === "INCONCLUSIVE" ? "unstable" : "rejected",
                 event.time,
             ]);
+            break;
+        }
+        case "check.flaked": {
+            const data = event.data as Extract<LedgerEvent, { type: "check.flaked" }>["data"];
+            for (const test of new Set(data.tests)) {
+                await tx.query(
+                    `INSERT INTO flakes (test_id, count, last_seq) VALUES ($1, 1, $2)
+                     ON CONFLICT (test_id) DO UPDATE SET count = flakes.count + 1, last_seq = $2`,
+                    [test, event.seq],
+                );
+            }
+            await tx.query("UPDATE submissions SET inconclusive_count = inconclusive_count + 1 WHERE id = $1", [data.suspect]);
             break;
         }
         case "submission.requeued": {

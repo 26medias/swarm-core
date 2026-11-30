@@ -8,11 +8,11 @@ import { stopUnit } from "../src/stops";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
-import { alwaysRejects, beforeRun, bundleFailsOnce, chainFailsOnce, diskLow, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce, spyChecker } from "./helpers/faults";
+import { alwaysRejects, beforeRun, bundleFailsOnce, chainFailsOnce, diskLow, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce, scriptCommitRuns, spyChecker } from "./helpers/faults";
 import { breakAddWhenMulExists, breakerUnit, opUnit, postOp } from "./helpers/ops";
 import { pushCommitWith, pushForeignCommit } from "./helpers/repo";
 import type { CheckerBackend } from "../src/check/checker";
-import { acceptedSubmission, FAULT, latestVerdict, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
+import { acceptedSubmission, FAULT, latestVerdict, submissionState, submitPatch, unitRow, unitStatus } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
@@ -52,8 +52,8 @@ it("rejects with reason interaction when a patch breaks landed work only on the 
         await postUnit(u.ctx, u.owner.id, { ...u.unit3, id: "U-calc-0006", scopeWrite: ["src/ops/add.mjs"] }, []);
         const s1 = await acceptedSubmission(u, u.ann, writeMul);                  // unit 1
         const s6 = await acceptedSubmission(u, u.bob, breakAddWhenMulExists);     // unit 6; it passes on the old base
-        expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });
         expect(await landNext(u.ctx)).toEqual({ kind: "rejected", submission: s6 });
+        expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submission: s1 });
         expect(await landNext(u.ctx)).toEqual({ kind: "idle" });              // a rejected submission does not land
         expect((await u.ctx.db.query("SELECT class, reason FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [s6])).rows[0])
             .toEqual({ class: "REJECTED", reason: "interaction" });
@@ -300,7 +300,7 @@ it("lands 5 patches in one batch, with one gate run and one commit for each patc
     }
 });
 
-it("lands a batch of 2 that fails as a whole by its first patch alone, and the second on the next pass", async () => {
+it("rejects the second patch of a batch of 2 that fails only with the first, and lands the first on the next pass", async () => {
     const u = await testCtx();
     try {
         await postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);
@@ -309,12 +309,11 @@ it("lands a batch of 2 that fails as a whole by its first patch alone, and the s
         const s1 = await acceptedSubmission(u, u.ann, writeMul);
         const s2 = await acceptedSubmission(u, u.bob, breaker.edit);
         const spy = spyChecker(u.ctx.checker);
-        expect(await landNext({ ...u.ctx, checker: spy.checker })).toMatchObject({ kind: "landed", submission: s1, submissions: [s1] });
-        expect(await submissionState(u, s2)).toBe("accepted");           // back for the next pass
-        expect(spy.commitRuns).toHaveLength(3);                           // the batch, the head alone, the first alone
+        expect(await landNext({ ...u.ctx, checker: spy.checker })).toEqual({ kind: "rejected", submission: s2 });
+        expect(spy.commitRuns).toHaveLength(5);                           // gate, tip, 1 search run, repeat, alone
         expect(spy.commitRuns[1].commit).toBe(u.f.head);
-        expect(spy.commitRuns[2].commit).toBe(await u.ctx.repo.headOfMain());
-        expect(spy.commitRuns[0].commit).not.toBe(spy.commitRuns[2].commit);
+        expect(await submissionState(u, s1)).toBe("accepted");           // back for the next pass
+        expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submissions: [s1] });
     } finally {
         await u.drop();
     }
@@ -376,4 +375,112 @@ it("does not requeue a submission that a stop cancelled before the chain was bui
     const repo = chainFailsOnce(ctx.repo, 0, 0, () => stopUnit(ctx, owner.id, "U-calc-0001", { kind: "paused" }));
     await landNext({ ...ctx, repo });
     expect(await submissionState(t, s)).toBe("cancelled");
+});
+
+it("finds the patch that breaks the gate only with an earlier patch, and does not count it against the account", async () => {
+    const u = await testCtx();
+    try {
+        const [mul, sub, , div, pow] = fiveOps();
+        const breaker = breakerUnit(16);
+        const units = [mul, sub, breaker, div, pow];
+        for (const o of units) await postOp(u, o);
+        const who = [u.ann, u.bob, u.cat, u.ann, u.bob];
+        const s: string[] = [];
+        for (let k = 0; k < 5; k++) s.push(await acceptedSubmission(u, who[k], units[k].edit));
+        const spy = spyChecker(u.ctx.checker);
+        expect(await landNext({ ...u.ctx, checker: spy.checker })).toEqual({ kind: "rejected", submission: s[2] });
+        expect(spy.commitRuns).toHaveLength(6);                     // gate, tip, 2 search runs, repeat, alone
+        expect(await latestVerdict(u, s[2])).toMatchObject({ class: "REJECTED", reason: "interaction", counts_against_account: false });
+        expect(await unitStatus(u, "U-calc-0016")).toBe("held");     // the repair window
+        expect(await landNext(u.ctx)).toMatchObject({ kind: "landed", submissions: [s[0], s[1], s[3], s[4]] });
+    } finally {
+        await u.drop();
+    }
+});
+
+const bombEdit = (bomb: string) => async (dir: string) => {
+    await writeFile(join(dir, "src/ops/mul.mjs"), `import { existsSync } from "node:fs";\n`
+        + `export default (a, b) => existsSync(${JSON.stringify(bomb)}) ? a + b : a * b;\n`);
+};
+
+it("rejects a patch that also fails alone on the tip, and counts the rejection", async () => {
+    const bomb = join(t.ctx.config.dataDir, "bomb");               // its presence stands for "10 minutes later"
+    const s = await acceptedSubmission(t, t.ann, bombEdit(bomb));
+    await writeFile(bomb, "");
+    expect(await landNext(t.ctx)).toEqual({ kind: "rejected", submission: s });
+    expect(await latestVerdict(t, s)).toMatchObject({ reason: "interaction", counts_against_account: true });
+});
+
+const FLAKY_TEST = "tests/base/add.test.mjs::add 2 3";
+
+it("gives INCONCLUSIVE for a test that fails one time and then passes, and blames no patch", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const flaky = scriptCommitRuns(ctx.checker, { 1: "fail" }, FLAKY_TEST);
+    expect(await landNext({ ...ctx, checker: flaky })).toEqual({ kind: "inconclusive", submission: s });
+    expect(await submissionState(t, s)).toBe("accepted");
+    expect((await ctx.db.query("SELECT test_id, count FROM flakes")).rows).toEqual([{ test_id: FLAKY_TEST, count: 1 }]);
+    expect((await ctx.db.query("SELECT inconclusive_count FROM submissions WHERE id = $1", [s])).rows[0].inconclusive_count).toBe(1);
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts WHERE submission = $1 AND class = 'REJECTED'", [s])).rows[0].n).toBe(0);
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
+});
+
+it("marks the patch unstable after its third inconclusive result", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const flaky = scriptCommitRuns(ctx.checker, { 1: "fail", 5: "fail", 9: "fail" }, FLAKY_TEST);
+    const c2 = { ...ctx, checker: flaky };
+    expect(await landNext(c2)).toEqual({ kind: "inconclusive", submission: s });
+    expect(await landNext(c2)).toEqual({ kind: "inconclusive", submission: s });
+    expect(await landNext(c2)).toEqual({ kind: "unstable", submission: s });
+});
+
+it("marks the patch unstable and blocks its unit when the extra run fails again", async () => {
+    const { ctx, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const flaky = scriptCommitRuns(ctx.checker, { 1: "fail", 4: "fail" }, FLAKY_TEST);
+    expect(await landNext({ ...ctx, checker: flaky })).toEqual({ kind: "unstable", submission: s });
+    expect(await submissionState(t, s)).toBe("unstable");
+    expect(await latestVerdict(t, s)).toMatchObject({ class: "INCONCLUSIVE", counts_against_account: false });
+    expect(await unitRow(t, "U-calc-0001")).toMatchObject({ stop: "blocked", stop_reason: "check_unstable" });
+    expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'unit.repair_opened'")).rows[0].n).toBe(0);
+});
+
+it("runs a faulting repeat again, and blames the patch only after 2 faults and a passing tip", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const bad = scriptCommitRuns(ctx.checker, { 1: "fail", 3: "fault", 4: "fault" }, FLAKY_TEST);
+    expect(await landNext({ ...ctx, checker: bad })).toEqual({ kind: "rejected", submission: s });
+    expect(await latestVerdict(t, s)).toMatchObject({ class: "REJECTED", reason: "resource", counts_against_account: false });
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+it("does not reject a suspect whose unit got a stop during the search", async () => {
+    const { ctx, ann, owner } = t;
+    const bomb = join(ctx.config.dataDir, "bomb");
+    const s = await acceptedSubmission(t, ann, bombEdit(bomb));
+    await writeFile(bomb, "");
+    let calls = 0;
+    const stopping: CheckerBackend = {
+        checkSubmission: (r) => ctx.checker.checkSubmission(r),
+        checkCommit: async (r) => { calls += 1; if (calls === 3) await stopUnit(ctx, owner.id, "U-calc-0001", { kind: "withdrawn" }); return ctx.checker.checkCommit(r); },
+    };
+    await landNext({ ...ctx, checker: stopping });
+    expect(await submissionState(t, s)).toBe("cancelled");
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts WHERE submission = $1 AND class = 'REJECTED'", [s])).rows[0].n).toBe(0);
+});
+
+it("does not stop, and does not blame a patch, when a run of the search has a disk_low fault", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    let calls = 0;
+    const low: CheckerBackend = {
+        checkSubmission: (r) => ctx.checker.checkSubmission(r),
+        checkCommit: async (r) => { calls += 1; return calls === 3 ? diskLow().checkCommit(r) : calls === 1 ? alwaysRejects(ctx.checker).checkCommit(r) : ctx.checker.checkCommit(r); },
+    };
+    expect(await landNext({ ...ctx, checker: low })).toEqual({ kind: "idle" });   // gate fails, tip passes, the repeat is disk_low
+    expect(calls).toBe(3);
+    expect(await submissionState(t, s)).toBe("accepted");
+    expect((await landerState(ctx)).stopped).toBe(false);
+    expect(await ctx.repo.headOfMain()).toBe(f.head);
 });

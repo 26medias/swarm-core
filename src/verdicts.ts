@@ -10,7 +10,7 @@ const SYSTEM_ACTOR = "system";
  * Records a verdict on a submission and tells the author. Call it inside a transaction. The ledger event has
  * no log tail: the log tail is output of the project code, so it goes to the operational table `check_logs`.
  * The inbox is not a projection either: a rebuild touches neither table. A `REJECTED` verdict opens the repair
- * window of the author (`openRepair`). The caller holds the project lock (`lockProject` is the first statement of
+ * window of the author (`openRepair`); an `INCONCLUSIVE` verdict opens none. The caller holds the project lock (`lockProject` is the first statement of
  * its transaction). `countsAgainstAccount` is true by default; the lander passes false for a fault of the hub.
  * Returns the seq of the event.
  */
@@ -18,7 +18,7 @@ export async function recordVerdict(
     ctx: Ctx,
     tx: pg.PoolClient,
     sub: { id: string; unit: string; account: string },
-    verdict: VerdictRecord & { class: "ACCEPTED" | "REJECTED" },
+    verdict: VerdictRecord & { class: "ACCEPTED" | "REJECTED" | "INCONCLUSIVE" },
     opts: { countsAgainstAccount?: boolean } = {},
 ): Promise<number> {
     const { logTail, ...data } = verdict;

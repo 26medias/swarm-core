@@ -338,7 +338,8 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
         await requeueRestart(ctx, claimed);
         return { kind: "idle" };
     }
-    if (result.class === "FAULT") return handleFault(ctx, claimed);
+    // A checker never gives INCONCLUSIVE (only the lander does). If one did, it is not a verdict: it counts as a fault.
+    if (result.class === "FAULT" || result.class === "INCONCLUSIVE") return handleFault(ctx, claimed);
 
     const verdict = result.class;
     const recorded = await withTx(ctx.db, async (tx) => {

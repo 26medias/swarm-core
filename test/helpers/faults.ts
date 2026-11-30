@@ -170,3 +170,34 @@ export function alwaysFaults(): CheckerBackend {
     const verdict: VerdictRecord = { class: "FAULT", failures: [], tests: [], logTail: "", runner: "test", durationMs: 0 };
     return { checkSubmission: async () => verdict, checkCommit: async () => verdict };
 }
+
+/**
+ * Counts the `checkCommit` calls from 1. A call whose number is in `script` returns `REJECTED` (reason `test_failed`,
+ * one failure and one failed test with the id `failingTest`) or `FAULT`. Each other call delegates.
+ * `checkSubmission` always delegates.
+ */
+export function scriptCommitRuns(inner: CheckerBackend, script: Record<number, "fail" | "fault">, failingTest: string): CheckerBackend {
+    let calls = 0;
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            calls += 1;
+            const step = Object.hasOwn(script, calls) ? script[calls] : undefined;
+            if (step === undefined) return inner.checkCommit(req);
+            const verdict: VerdictRecord = step === "fault"
+                ? { class: "FAULT", failures: [], tests: [], logTail: "", runner: "test", durationMs: 0 }
+                : {
+                    class: "REJECTED",
+                    reason: "test_failed",
+                    failures: [{ name: failingTest }],
+                    tests: [{ id: failingTest, outcome: "failed" }],
+                    logTail: "",
+                    runner: "test",
+                    durationMs: 0,
+                };
+            return verdict;
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}

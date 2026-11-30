@@ -8,7 +8,7 @@ export interface Failure {
 }
 
 export interface VerdictRecord {
-    class: "ACCEPTED" | "REJECTED" | "FAULT";
+    class: "ACCEPTED" | "REJECTED" | "FAULT" | "INCONCLUSIVE";
     reason?: "test_failed" | "guard" | "empty" | "interaction" | "resource";
     guardCode?: GuardCode | "does_not_apply";
     failures: Failure[];

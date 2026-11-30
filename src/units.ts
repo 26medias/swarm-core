@@ -130,7 +130,7 @@ export function judgeBaseRun(input: {
     const dir = `${input.judgeRoot}/units/${input.unitId}/`;
     const expectedTests = run.tests.filter((x) => x.id.startsWith(dir)).map((x) => x.id);
     const failedTests = run.tests.filter((x) => x.outcome === "failed" && x.id.startsWith(dir)).map((x) => x.id);
-    if (run.class === "FAULT") return { ok: false, code: "base_check" };
+    if (run.class === "FAULT" || run.class === "INCONCLUSIVE") return { ok: false, code: "base_check" };
     const testFailed = run.class === "REJECTED" && run.reason === "test_failed";
     if (expectOnBase === "fail") {
         if (run.class === "ACCEPTED") return { ok: false, code: "passes_on_base" };

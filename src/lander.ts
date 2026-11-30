@@ -4,8 +4,9 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
 import { record } from "./ledger";
-import { BATCH_MAX } from "./limits";
-import { lockProject, stopPart } from "./stops";
+import { BATCH_MAX, MAX_INCONCLUSIVE } from "./limits";
+import { MAX_FAULTS } from "./intake";
+import { lockProject, stopPart, stopUnitTx } from "./stops";
 import { loadManifestAt } from "./units";
 import { recordVerdict } from "./verdicts";
 
@@ -18,6 +19,8 @@ export type LandResult =
     | { kind: "landed"; submission: string; submissions: string[]; commit: string } // submission = submissions[0], kept for plan 1 callers
     | { kind: "rejected"; submission: string }
     | { kind: "requeued"; submission: string }
+    | { kind: "inconclusive"; submission: string }
+    | { kind: "unstable"; submission: string }
     | { kind: "stopped"; cause: StopCause };
 
 interface LanderRow {
@@ -187,6 +190,8 @@ export async function landNext(ctx: Ctx): Promise<LandResult> {
 
 interface Member {
     sub: { id: string; unit: string; account: string };
+    /** The count of `INCONCLUSIVE` results that the submission had when the pass began. */
+    inconclusiveCount: number;
     patches: Buffer[];
     message: string;
     expectedTests: string[];
@@ -214,7 +219,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     }
 
     const found = await ctx.db.query(
-        `SELECT s.id, s.unit, s.account, s.patch_sha256, u.title, u.bundle_sha256, u.check_id, u.expected_tests, a.handle
+        `SELECT s.id, s.unit, s.account, s.patch_sha256, s.inconclusive_count, u.title, u.bundle_sha256, u.check_id, u.expected_tests, a.handle
          FROM submissions s
          JOIN units u ON u.id = s.unit
          JOIN accounts a ON a.id = s.account
@@ -245,6 +250,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         }
         members.push({
             sub,
+            inconclusiveCount: row.inconclusive_count,
             patches: bundle === null ? [patch] : [patch, bundle],
             expectedTests: row.expected_tests,
             message: [
@@ -266,7 +272,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     }
 
     // Record `landing` for each submission that is still `accepted` (a stop can have cancelled one since the read).
-    let batch: Member[] = [];
+    const batch: Member[] = [];
     await withTx(ctx.db, async (tx) => {
         await lockProject(tx, ctx.config.projectId);
         for (const member of members) {
@@ -324,52 +330,108 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
             return FAULT_RESULT; // An exception of a run counts as a FAULT.
         }
     };
-    // A disk that is nearly full is not a fault of the patch or of the main branch. The pass ends, the lander
-    // does not stop, and the submissions go back to `accepted` for the next pass.
     const diskLow = (run: VerdictRecord): boolean =>
         run.class === "FAULT" && run.failures.some((failure) => failure.name === "disk_low");
 
-    // The gate: the last commit of the chain, with the expected tests of the whole batch.
-    // Task 11 adds the search for the bad submission. Until then, a batch that fails is cut to its first submission.
-    let headPasses = false;
-    for (;;) {
-        const tip = commits[commits.length - 1];
-        await ctx.repo.pushStaging(tip);
-        const result = await regression(tip, batch.flatMap((member) => member.expectedTests));
-        if (diskLow(result)) {
-            await abortAll();
-            return { kind: "idle" };
+    // `judged`: one run of the check, run again after a `FAULT`, `MAX_FAULTS` runs in all. A result that is not
+    // `FAULT` is the result. After 2 faults the result is `FAULT`: the caller reads it as a failure only after it
+    // saw the tip pass in this pass (spec 8.3, the fault rule). A `disk_low` fault ends the pass at once.
+    const judged = async (at: string, expectedTests?: string[]): Promise<VerdictRecord> => {
+        if (at !== head) await ctx.repo.pushStaging(at);
+        let result = FAULT_RESULT;
+        for (let run = 0; run < MAX_FAULTS; run++) {
+            result = await regression(at, expectedTests);
+            if (diskLow(result)) throw new DiskLow();
+            if (result.class !== "FAULT") return result;
         }
-        if (result.class === "ACCEPTED") break;
-        // Spec 12.2 rule 6: the head alone. If it also fails or faults, the main branch or the checker is the cause.
-        if (!headPasses) {
-            const alone = await regression(head);
-            if (diskLow(alone)) {
-                await abortAll();
-                return { kind: "idle" };
+        return result;
+    };
+    const expected = (members: Member[]): string[] => members.flatMap((member) => member.expectedTests);
+    const stopAndAbort = async (): Promise<LandResult> => {
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "base_fails", { commit: head });
+        });
+        await abortAll();
+        return { kind: "stopped", cause: "base_fails" };
+    };
+    const abortWithout = (suspect: Member) => abort(batch.filter((member) => member !== suspect).map((member) => member.sub.id));
+
+    // The gate: the last commit of the chain, with the expected tests of the whole batch. Returns null when it
+    // passes. Else it finds the first submission whose prefix fails (spec 12.2 rules 6 to 8).
+    const gate = async (): Promise<LandResult | null> => {
+        const n = batch.length;
+        const first = await judged(commits[n - 1], expected(batch));
+        if (first.class === "ACCEPTED") return null;
+        // Rule 6: the head alone. If it also fails or faults, the main branch or the checker is the cause.
+        const tip = await judged(head);
+        if (tip.class !== "ACCEPTED") return stopAndAbort();
+        // The tip passed in this pass, so a gate with 2 faults counts as a failure. Rule 7: the first i where
+        // patches 1..i fail and 1..i-1 pass. Prefix 0 passes and prefix n fails.
+        let lo = 0;
+        let hi = n;
+        let failing = first;
+        while (hi - lo > 1) {
+            const mid = Math.floor((lo + hi) / 2);
+            const run = await judged(commits[mid - 1], expected(batch.slice(0, mid)));
+            if (run.class === "ACCEPTED") lo = mid;
+            else {
+                hi = mid;
+                failing = run;
             }
-            if (alone.class !== "ACCEPTED") {
-                await withTx(ctx.db, async (tx) => {
-                    await lockProject(tx, ctx.config.projectId);
-                    await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "base_fails", { commit: head });
+        }
+        const suspect = batch[hi - 1];
+        const prefix = batch.slice(0, hi);
+        const repeat = await judged(commits[hi - 1], expected(prefix));
+        if (repeat.class === "ACCEPTED") {
+            // The two results disagree: the check is INCONCLUSIVE. The flake counts against the test, not the patch.
+            const tests = [...new Set(failing.tests.filter((test) => test.outcome === "failed").map((test) => test.id))];
+            await withTx(ctx.db, async (tx) => {
+                await lockProject(tx, ctx.config.projectId);
+                await rec(ctx, tx, {
+                    type: "check.flaked",
+                    subject: commits[hi - 1],
+                    data: { tests, submissions: prefix.map((member) => member.sub.id), suspect: suspect.sub.id },
                 });
+            });
+            const extra = await judged(commits[hi - 1], expected(prefix));
+            if (extra.class === "ACCEPTED" && suspect.inconclusiveCount + 1 < MAX_INCONCLUSIVE) {
                 await abortAll();
-                return { kind: "stopped", cause: "base_fails" };
+                return { kind: "inconclusive", submission: suspect.sub.id };
             }
-            headPasses = true;
+            // The check stayed INCONCLUSIVE: the submission is unstable and its unit is blocked.
+            const { reason: _reason, ...evidence } = extra.class === "ACCEPTED" ? failing : extra;
+            await withTx(ctx.db, async (tx) => {
+                await lockProject(tx, ctx.config.projectId);
+                if (!(await stillIn(tx, suspect.sub.id, "landing"))) return;
+                await recordVerdict(ctx, tx, suspect.sub, { ...evidence, class: "INCONCLUSIVE" }, { countsAgainstAccount: false });
+                await stopUnitTx(ctx, tx, SYSTEM_ACTOR, suspect.sub.unit, { kind: "blocked", reason: "check_unstable" });
+            });
+            await abortWithout(suspect);
+            return { kind: "unstable", submission: suspect.sub.id };
         }
-        if (batch.length > 1) {
-            await abort(batch.slice(1).map((member) => member.sub.id));
-            batch = batch.slice(0, 1);
-            commits = commits.slice(0, 1);
-            continue;
-        }
-        // The head passes and the head with this patch fails: the patch breaks landed work. When the run with the
-        // patch faults, the patch is the cause too (spec 8.3, fault rule): reason `resource`.
-        const reason = result.class === "FAULT" ? "resource" : "interaction";
-        await verdictOf(ctx, batch[0].sub, "landing", { ...result, class: "REJECTED", reason });
-        return { kind: "rejected", submission: batch[0].sub.id };
+        // Rule 8: the suspect alone on the head. It counts against the account only if it fails there too.
+        const aloneChain = await ctx.repo.buildChain(head, [{ patches: suspect.patches, message: suspect.message }]);
+        const alone = aloneChain.ok ? await judged(aloneChain.commits[0], expected([suspect])) : null;
+        // A run with the patch that faults 2 times, after a passing tip, blames the patch (reason `resource`).
+        const reason = repeat.class === "FAULT" ? "resource" : "interaction";
+        await verdictOf(ctx, suspect.sub, "landing", { ...repeat, class: "REJECTED", reason }, {
+            countsAgainstAccount: alone !== null && alone.class !== "ACCEPTED",
+        });
+        await abortWithout(suspect);
+        return { kind: "rejected", submission: suspect.sub.id };
+    };
+    let outcome: LandResult | null;
+    try {
+        outcome = await gate();
+    } catch (error) {
+        if (!(error instanceof DiskLow)) throw error;
+        // A disk that is nearly full is not a fault of a patch or of the main branch. The pass ends, the lander
+        // does not stop, and the submissions go back to `accepted` for the next pass.
+        await abortAll();
+        return { kind: "idle" };
     }
+    if (outcome) return outcome;
 
     const tip = commits[commits.length - 1];
     const pushed = await ctx.repo.fastForwardMain(tip);
@@ -403,6 +465,9 @@ async function verdictOf(
         await recordVerdict(ctx, tx, sub, verdict, opts);
     });
 }
+
+/** Thrown inside a pass when a run has the fault `disk_low`. */
+class DiskLow extends Error {}
 
 /** The result of a run that threw an exception. */
 const FAULT_RESULT: VerdictRecord = { class: "FAULT", failures: [], tests: [], logTail: "", runner: "lander", durationMs: 0 };
