@@ -79,6 +79,9 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
 | `SWARM_HUB_URL` | no | Address that agents use to reach the hub. Default: `http://127.0.0.1:<PORT>` |
 | `SWARM_DATA_DIR` | no | Directory for the patch store and the scratch clones. Default: `./data` |
 | `PORT` | no | Port of the HTTP server. Default: `8787` |
+| `SWARM_LEASE_MAX_UPLOADS` | no | The most patches that one lease can upload. Default: `20`. Over it the upload route answers `429` (`upload_limit`) |
+| `SWARM_LEASE_MAX_UPLOAD_BYTES` | no | The most bytes that one lease can upload. Default: `8388608` (8 MB). Over it: `429` (`upload_limit`) |
+| `SWARM_STORE_MAX_BYTES` | no | The most bytes of all uploaded patches in the store (the bundles of the owner do not count). Default: `1073741824` (1 GB). Over it: `507` (`store_full`) |
 | `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. Each other value is an error |
 
 ## Commands
@@ -93,6 +96,12 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
   One hub serves a data directory: `serve` writes its process id to `<SWARM_DATA_DIR>/hub.lock`. A second
   `serve` with the same data directory stops with exit code 1 and changes nothing. When the process of the
   lock is gone (for example after a crash), the next `serve` takes the lock over. A clean stop removes it.
+
+## The patch store
+
+The hub keeps a record of each patch that a lease uploads, in the operational table `uploads`. When a lease
+ends (submitted, released, or expired), the next pass of the worker removes each patch of that lease that no
+submission references. A patch that a submission references, and the bundle of a unit, are never removed.
 
 ## When the lander stops
 

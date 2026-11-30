@@ -9,6 +9,8 @@ export type DomainCode =
     | "modelName"
     | "path"
     | "too_large"
+    | "upload_limit"
+    | "store_full"
     | "id"
     | "title"
     | "statement"

@@ -8,6 +8,9 @@ export interface Config {
     secret: string;
     leaseTtlS: number; // default 900
     maxPatchBytes: number; // default 1048576
+    maxLeaseUploads: number; // default 20: the most blobs that one lease can upload
+    maxLeaseUploadBytes: number; // default 8388608 (8 MB): the most bytes that one lease can upload
+    maxStoreBytes: number; // default 1073741824 (1 GB): the most bytes of all uploaded blobs in the store
     hubUrl: string;
     dataDir: string;
 }

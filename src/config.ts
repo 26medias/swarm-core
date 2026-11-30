@@ -24,6 +24,15 @@ function sandboxMode(env: NodeJS.ProcessEnv): SandboxMode {
     return value;
 }
 
+/** A positive whole number from the environment, or the default when the variable is not set. */
+function positive(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+    const text = env[name];
+    if (text === undefined || text === "") return fallback;
+    const value = Number(text);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive whole number, got ${text}`);
+    return value;
+}
+
 /**
  * Reads the configuration from the environment. A missing or short value throws an error that names
  * the variable. `projectId` is empty here: `buildCtx` reads it from the manifest at the head of `main`.
@@ -42,6 +51,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config & { databaseUrl: stri
         secret,
         leaseTtlS: 900,
         maxPatchBytes: 1048576,
+        maxLeaseUploads: positive(env, "SWARM_LEASE_MAX_UPLOADS", 20),
+        maxLeaseUploadBytes: positive(env, "SWARM_LEASE_MAX_UPLOAD_BYTES", 8 * 1024 * 1024),
+        maxStoreBytes: positive(env, "SWARM_STORE_MAX_BYTES", 1024 * 1024 * 1024),
         hubUrl: env.SWARM_HUB_URL || `http://127.0.0.1:${port}`,
         dataDir: path.resolve(env.SWARM_DATA_DIR || "./data"),
         databaseUrl,

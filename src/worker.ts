@@ -3,13 +3,14 @@ import type { Ctx } from "./ctx";
 import { expireLeases } from "./desk";
 import { processNextSubmission, requeueStuck, type IntakeResult } from "./intake";
 import { landNext, type LandResult } from "./lander";
+import { removeEndedUploads } from "./submit";
 
 /** A submission in `checking` for longer than this many seconds is a leftover of a stop of the hub. */
 const STUCK_AFTER_S = 600;
 
 /**
- * One pass of the worker, in this order: expire leases, check one submission, land one submission.
- * `runWorker` first requeues the stuck submissions in each pass.
+ * One pass of the worker, in this order: expire leases, check one submission, land one submission, remove the
+ * blobs of the leases that ended. `runWorker` first requeues the stuck submissions in each pass.
  */
 export async function workerTick(
     ctx: Ctx,
@@ -17,6 +18,7 @@ export async function workerTick(
     const expired = await expireLeases(ctx);
     const intake = (await processNextSubmission(ctx)).kind;
     const lander = (await landNext(ctx)).kind;
+    await removeEndedUploads(ctx);
     return { expired, intake, lander };
 }
 

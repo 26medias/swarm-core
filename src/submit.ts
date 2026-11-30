@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
@@ -12,10 +12,83 @@ export type SubmissionState = "queued" | "checking" | "accepted" | "landing" | "
 const MAX_LISTED = 20;
 const UNIQUE_VIOLATION = "23505";
 
-/** Stores the patch of a lease. It needs an active lease and renews it. */
+/**
+ * The key of the advisory lock of the patch store. An upload and a removal of blobs hold it, so a removal never
+ * deletes a blob that an upload stores at the same time. The schema is in the key, as for the lander lock.
+ */
+const STORE_LOCK = "hashtext('swarm.store:' || current_schema())";
+
+/**
+ * Stores the patch of a lease. It needs an active lease and renews it. The operational table `uploads` keeps
+ * one row for each blob of the lease. A lease can upload at most `maxLeaseUploads` blobs and
+ * `maxLeaseUploadBytes` bytes (DomainError `upload_limit`). All uploaded blobs together can hold at most
+ * `maxStoreBytes` bytes (DomainError `store_full`). The same bytes again for the same lease count one time.
+ */
 export async function storePatchForLease(ctx: Ctx, token: string, bytes: Buffer): Promise<{ patchSha256: string }> {
-    await useLease(ctx, token);
-    return { patchSha256: await ctx.store.put(bytes) };
+    const lease = await useLease(ctx, token);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const { maxLeaseUploads, maxLeaseUploadBytes, maxStoreBytes } = ctx.config;
+    await withTx(ctx.db, async (tx) => {
+        await tx.query(`SELECT pg_advisory_xact_lock(${STORE_LOCK})`);
+        const known = await tx.query("SELECT 1 FROM uploads WHERE lease = $1 AND patch_sha256 = $2", [lease.id, sha]);
+        if (!known.rowCount) {
+            const own = (await tx.query("SELECT count(*) AS n, coalesce(sum(bytes), 0) AS b FROM uploads WHERE lease = $1", [lease.id])).rows[0];
+            if (own.n + 1 > maxLeaseUploads) {
+                throw new DomainError("upload_limit", `a lease can upload at most ${maxLeaseUploads} patches`);
+            }
+            if (own.b + bytes.length > maxLeaseUploadBytes) {
+                throw new DomainError("upload_limit", `a lease can upload at most ${maxLeaseUploadBytes} bytes`);
+            }
+            const stored = await tx.query("SELECT 1 FROM uploads WHERE patch_sha256 = $1 LIMIT 1", [sha]);
+            if (!stored.rowCount) {
+                const total = (await tx.query(
+                    "SELECT coalesce(sum(bytes), 0) AS b FROM (SELECT DISTINCT ON (patch_sha256) bytes FROM uploads) AS blobs",
+                )).rows[0].b;
+                if (total + bytes.length > maxStoreBytes) {
+                    throw new DomainError("store_full", `the patch store holds at most ${maxStoreBytes} bytes`);
+                }
+            }
+            await tx.query("INSERT INTO uploads (lease, patch_sha256, bytes, created_at) VALUES ($1, $2, $3, $4)", [
+                lease.id,
+                sha,
+                bytes.length,
+                ctx.clock(),
+            ]);
+        }
+        await ctx.store.put(bytes);
+    });
+    return { patchSha256: sha };
+}
+
+/**
+ * Removes the blobs of each lease that ended (submitted, released, or expired): each upload row of such a lease
+ * that no submission of the lease references goes, and its blob goes when nothing else uses it (no other upload
+ * row, no submission, and no unit bundle). A blob that a submission references is never removed. Returns how
+ * many blobs it removed. The worker calls it in each pass.
+ */
+export async function removeEndedUploads(ctx: Ctx): Promise<number> {
+    return withTx(ctx.db, async (tx) => {
+        await tx.query(`SELECT pg_advisory_xact_lock(${STORE_LOCK})`);
+        const ended = await tx.query(
+            `DELETE FROM uploads u
+             USING leases l
+             WHERE l.id = u.lease AND l.state <> 'active'
+               AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.lease = u.lease AND s.patch_sha256 = u.patch_sha256)
+             RETURNING u.patch_sha256`,
+        );
+        let removed = 0;
+        for (const sha of new Set<string>(ended.rows.map((row) => row.patch_sha256))) {
+            const used = await tx.query(
+                `SELECT 1 FROM uploads WHERE patch_sha256 = $1
+                 UNION ALL SELECT 1 FROM submissions WHERE patch_sha256 = $1
+                 UNION ALL SELECT 1 FROM units WHERE bundle_sha256 = $1
+                 LIMIT 1`,
+                [sha],
+            );
+            if (!used.rowCount && (await ctx.store.remove(sha))) removed += 1;
+        }
+        return removed;
+    });
 }
 
 /** The judge bundle of the unit of a lease, or null when the unit has none. It needs an active lease and renews it. */

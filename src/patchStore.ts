@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "./errors";
 
@@ -23,6 +23,18 @@ export class PatchStore {
         await writeFile(temporary, bytes);
         await rename(temporary, path.join(this.dir, sha));
         return sha;
+    }
+
+    /** Removes a blob. Returns false when it is not there or the name is not 64 hex characters. */
+    async remove(sha256: string): Promise<boolean> {
+        if (!SHA256_HEX.test(sha256)) return false;
+        try {
+            await unlink(path.join(this.dir, sha256));
+            return true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+            throw error;
+        }
     }
 
     /** Returns the bytes, or null when the blob is not there or the name is not 64 hex characters. */
