@@ -112,7 +112,7 @@ export function createMcp(ctx: Ctx) {
             "swarm_next",
             {
                 description:
-                    "Ask for a unit of work. The reply has the unit, a lease token, and the steps to follow. If you already hold a lease, it returns that lease again.",
+                    "Ask for a unit of work. The reply has the unit, a lease token, and the steps to follow. If you already hold a lease, it returns that lease again. If no unit is ready (kind none), wait retryAfterS seconds and call swarm_next again, or stop if your task gave you a fixed number of units.",
                 inputSchema: z.object({
                     session: session,
                     another: z

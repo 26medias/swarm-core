@@ -43,6 +43,14 @@ it("lists the seven tools", async () => {
         "swarm_beat", "swarm_context", "swarm_join", "swarm_next", "swarm_release", "swarm_status", "swarm_submit"]);
 });
 
+it("tells the agent in swarm_next what to do when no unit is ready (N1)", async () => {
+    const client = await connect(server.url, t.ann.token);
+    const tool = (await client.listTools()).tools.find((x) => x.name === "swarm_next")!;
+    expect(tool.description).toContain(
+        "If no unit is ready (kind none), wait retryAfterS seconds and call swarm_next again, or stop if your task gave you a fixed number of units.",
+    );
+});
+
 it("joins, takes a unit, gets the bundle, uploads a patch, and submits, all through the wire", async () => {
     const { f, ann } = t;
     const client = await connect(server.url, ann.token);
