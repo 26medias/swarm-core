@@ -47,7 +47,8 @@ authority. Each place where this plan does less than the spec is in "Not in this
 **Gate 2:** a reviewer ran the claims of this plan against `99ab5b1` (`.superpowers/sdd/gate2-plan3.md`,
 runs R1 to R18). This revision applies its 3 MAJOR repairs (M1 in Task 5, M2 in Task 6, M3 in Task 5) and
 its 21 MINOR repairs. The one part of a MINOR repair that is not applied says why in its place (m3, the
-stop after 3 push errors, Task 6).
+stop after 3 push errors, Task 6). The recheck (`.superpowers/sdd/gate2-plan3-recheck.md`, runs Q1 to Q7)
+found N1, N2 (MAJOR), and N3; this revision applies them in Tasks 4, 5, and 6.
 
 **Runs for this plan (2026-11-30, on the operator's computer, read-only):**
 
@@ -182,7 +183,9 @@ New in this plan:
 - **Each network Git command has a time limit.** It runs in its own process group, and the hub kills the
   group with SIGKILL when the time passes (run: no child process stays). The limits are in
   `src/limits.ts` (Task 4). A killed fetch or clone can leave a lock file or a partial clone (gate 2 runs
-  R3, R4, R5), so the backend removes the clone after such a kill and clones again (Task 5).
+  R3, R4, R5), so the backend removes stale lock files before each fetch, and removes a partial clone
+  before each clone. It never removes a clone while the hub runs, because a check can still use a commit
+  that the hub built in it (Task 5, gate 2 recheck N2).
 - **A Git task never waits for a database lock** (review N2). No file in `src/git/` imports a module that
   opens a transaction or a database client. A test enforces this (Task 6).
 - **Under the project lock, the only Git calls are:** the push to `main` in `lastReadAndPush` (the call
@@ -656,8 +659,9 @@ export interface FakeSsh {
     /**
      * The mode of the next calls. "hang-before" and "hang-after": a `git-receive-pack` call sleeps 60 s before
      * or after the command. "fetch-slow": a `git-upload-pack` call sleeps 60 s before the command (Task 5).
+     * "fetch-fail": a `git-upload-pack` call prints nothing and exits 255, as a network drop (Task 5).
      */
-    setMode(mode: "normal" | "hang-before" | "hang-after" | "fetch-slow"): Promise<void>;
+    setMode(mode: "normal" | "hang-before" | "hang-after" | "fetch-slow" | "fetch-fail"): Promise<void>;
     /** Each call, one line: all arguments joined with a space. */
     log(): Promise<string[]>;
     cleanup(): Promise<void>;
@@ -674,6 +678,7 @@ printf '%s\n' "$*" >> "$dir/log"
 mode=$(cat "$dir/mode" 2>/dev/null || echo normal)
 case "$last" in git-receive-pack*) [ "$mode" = hang-before ] && sleep 60;; esac
 case "$last" in git-upload-pack*) [ "$mode" = fetch-slow ] && sleep 60;; esac
+case "$last" in git-upload-pack*) [ "$mode" = fetch-fail ] && exit 255;; esac
 sh -c "$last"
 code=$?
 case "$last" in git-receive-pack*) [ "$mode" = hang-after ] && sleep 60;; esac
@@ -786,6 +791,8 @@ export interface RemoteOptions {
     limits?: Partial<{ cloneMs: number; fetchMs: number; stagingPushMs: number; mainPushMs: number }>;
     /** Tests only: awaited at the start of each queue task, with the name of the method. */
     beforeTask?: (name: string) => Promise<void>;
+    /** Tests only: called with the arguments of each git process that the backend spawns. */
+    onSpawn?: (args: string[]) => void;
 }
 export class LocalGitRepository implements RepositoryBackend {
     constructor(remote: string, scratchDir: string, options?: RemoteOptions);
@@ -807,15 +814,24 @@ limits.
   R4: 28 of 40 killed fetches left a lock). A killed clone leaves a partial directory, and each later
   `git clone` to that path fails with `already exists and is not an empty directory` (run R5). `clone()`
   (`src/git/localRepo.ts:90-101`) clones to one fixed path, so without a repair only a restart of the hub
-  helps (`src/cli.ts:146-148` removes the scratch directory). The repair:
-  - `clone()` runs `rm -rf <scratchDir>/clone` before each `git clone`.
-  - When a `fetch` ends with `GitTimeout` or with an exit code that is not 0, the same queue task removes
-    the clone (`rm -rf`, `clonePath = undefined`, `fetchedAt = 0`) and rethrows. The next task clones
-    again with `cloneMs`.
+  helps (`src/cli.ts:146-148` removes the scratch directory). The repair (gate 2 recheck N2):
+  - `clone()` runs `rm -rf <scratchDir>/clone` before each `git clone`. (No clone exists yet, so no built
+    commit is lost.)
+  - Before each `git fetch`, the same queue task removes each stale lock file of the clone: each regular
+    file whose name ends with `.lock` below `<clone>/.git`, found with `readdir` (recursive) and removed
+    with `rm`, not with a shell. This is safe because `enqueue` runs one task at a time, and only this
+    instance runs Git in this clone: no other Git process can hold a lock there. A fetch that is killed
+    leaves only lock files and unused temporary packs (gate 2 runs R3, R4; recheck Q2: after the delete,
+    the fetch works, and a local-only commit stays). A fetch that fails without a kill leaves no lock
+    (recheck Q3: 7 network drops, exit 128, no lock).
+  - The clone is never removed while the hub runs. Thus a commit that the hub built and did not push stays
+    until the task that uses it ends. Reason: one check is several queue tasks (`buildCommit`, then
+    `diffPaths` and `readFile`, then `materialize`, `src/check/localChecker.ts:456-470,501`; the bundle run
+    of the intake, `src/intake.ts:134-136`). A removal between them loses the commit (recheck Q4: `not a
+    tree object`), the run is a FAULT, and two FAULTs give `REJECTED` `resource` `fault_twice` against the
+    account (`src/intake.ts:303-325`, `src/verdicts.ts:29`), which blames a patch for a fault of the hub.
   - A push to a URL writes nothing in the clone, so a killed push needs no clean-up (run R1: no lock after
     a killed push).
-  - Each commit that the hub built and did not push is lost with the clone. This is safe: the lander and
-    the intake build their commits again in each pass, and `known_head` is on `main`.
 - **The fetch cache.** The instance keeps `fetchedAt` (ms) and `head` (the commit of
   `refs/remotes/origin/<mainBranch>` after the last fetch). `fetch()` does nothing when `fetchIntervalMs >
   0` and `Date.now() - fetchedAt < fetchIntervalMs`. `headOfMain()` returns `head` WITHOUT the queue when
@@ -830,10 +846,12 @@ limits.
 - **The deadline of `fastForwardMain`** (gate 2 M1) starts at the call: `deadline = Date.now() +
   mainPushMs`. The call returns a promise that settles at the deadline at the latest. A timer of
   `mainPushMs` rejects it with `GitTimeout("push main", mainPushMs)` and sets `abandoned = true` on the
-  queued task. The queued task checks `abandoned` as its first statement. When it is true, it pushes
-  nothing and sets no cache value (it only sets `fetchedAt = 0`). When the task starts before the
-  deadline, it pushes with `timeoutMs = deadline - Date.now()`, and the process-group timer kills it at
-  the deadline. Thus the project lock of `lastReadAndPush` (`src/lander.ts:529`) waits at most
+  queued task. The queued task checks `abandoned || Date.now() >= deadline` immediately before it spawns
+  the push (after `clone()`). When the check is true, the task spawns nothing and sets no cache value (it
+  only sets `fetchedAt = 0`). Else it pushes with `timeoutMs = deadline - Date.now()`, and the
+  process-group timer kills it at the deadline. (Without the check, a late task computes a negative limit;
+  Node changes it to 1 ms, so the push dies at once and `main` does not move, gate 2 recheck Q1. The
+  process must not start at all.) Thus the project lock of `lastReadAndPush` (`src/lander.ts:529`) waits at most
   `mainPushMs` plus the time of `update-ref`, also when other tasks are in the queue. Reason: `enqueue`
   (`src/git/localRepo.ts:84-88`) chains each task after all earlier tasks, and other callers enqueue
   fetches, clones, and `materialize` (`src/units.ts:239`, `src/mcp/handler.ts:147`, `src/desk.ts:537`).
@@ -910,8 +928,10 @@ describe("the fetch cache of a remote", () => {
     });
 
     it("settles the push at its deadline and pushes nothing when the queue is busy", async () => {
+        const mainPushes: string[][] = [];
         const repo = remoteOver(u, fake, { fetchIntervalMs: 0, limits: { mainPushMs: 1000, fetchMs: 10000 },
-            beforeTask: async (name) => { if (name === "materialize") await sleep(3000); } });
+            beforeTask: async (name) => { if (name === "materialize") await sleep(3000); },
+            onSpawn: (args) => { if (args[args.length - 1].endsWith(":refs/heads/main")) mainPushes.push(args); } });
         const chain = await repo.buildChain(u.f.head, [{ patches: [await u.f.makePatch(writeMul)], message: "m" }]);
         if (!chain.ok) throw new Error("the chain must build");
         const slow = repo.materialize(u.f.head, join(fake.dir, "slow"));   // holds the queue for 3000 ms
@@ -920,6 +940,7 @@ describe("the fetch cache of a remote", () => {
         expect(Date.now() - started).toBeLessThan(1000 + 300);
         await slow;
         await sleep(500);
+        expect(mainPushes).toEqual([]);
         expect(await revParse(u.f.barePath, "main")).toBe(u.f.head);
     });
 
@@ -934,6 +955,24 @@ describe("the fetch cache of a remote", () => {
         await fake.setMode("normal");
         expect(await repo.headOfMain()).toBe(u.f.head);
     });
+
+    it("a clone that is killed does not break the next read", async () => {
+        const repo = remoteOver(u, fake, { fetchIntervalMs: 0, limits: { cloneMs: 1000 } });
+        await fake.setMode("fetch-slow");                                // a clone also calls git-upload-pack
+        await expect(repo.headOfMain()).rejects.toBeInstanceOf(GitTimeout);
+        await fake.setMode("normal");
+        expect(await repo.headOfMain()).toBe(u.f.head);
+    });
+
+    it("a failed fetch keeps the commits that the hub built", async () => {
+        const repo = remoteOver(u, fake, { fetchIntervalMs: 0 });
+        const chain = await repo.buildChain(u.f.head, [{ patches: [await u.f.makePatch(writeMul)], message: "m" }]);
+        if (!chain.ok) throw new Error("the chain must build");
+        await fake.setMode("fetch-fail");                                // a network drop: exit 255, no kill
+        await expect(repo.headOfMain()).rejects.toThrow();
+        await fake.setMode("normal");
+        await expect(repo.materialize(chain.commits[0], join(fake.dir, "m"))).resolves.toBeUndefined();
+    });
 });
 ```
 
@@ -943,14 +982,17 @@ describe("the fetch cache of a remote", () => {
 Wrong builds. No `update-ref` after the push: in the first cache test, `headOfMain` returns the old head
 (or fetches: the log count grows). No cache reset after a failed push: the second cache test reads the old
 head. A deadline that rejects only when the queue task starts: the elapsed time is about 3000 ms. No
-`abandoned` check in the task: `main` moves after `slow` ends. No clean-up of the clone after a killed
-fetch: the last test fails with `cannot lock ref`. `cloneUrl` returns the remote: the third contract test
-fails for `ssh`.
+`abandoned` or deadline check before the spawn: `mainPushes` has one entry (gate 2 recheck Q1: the push
+with a negative limit dies at 1 ms, so `main` does not move, and only the spawn shows the defect). No
+removal of stale locks before a fetch: the killed-fetch test fails with `cannot lock ref`. No `rm -rf`
+before a clone: the killed-clone test fails with `already exists and is not an empty directory`. Removal
+of the clone after a failed fetch: the last test fails with `not a tree object`. `cloneUrl` returns the
+remote: the third contract test fails for `ssh`.
 
 - [ ] **Step 2: Run**: `npx vitest run test/remoteRepo.test.ts`. Result: FAIL.
 - [ ] **Step 3: Implement** the options, the cache, `isOnMain`, the deadline, and the `wrapRepo` line.
 - [ ] **Step 4: Run**: `npx vitest run test/remoteRepo.test.ts test/localRepo.test.ts test/lander.test.ts
-  && npm run typecheck`. Result: all pass. Prove the six wrong builds. Run the full suite one time.
+  && npm run typecheck`. Result: all pass. Prove the eight wrong builds. Run the full suite one time.
 - [ ] **Step 5: Commit**
 
 ```bash
@@ -1087,18 +1129,25 @@ it("resumes the lander after a rewrite, also with a new clone that lacks the old
     // As the test above, up to the stop. Then remove the staging branch of the bare repository, so that no
     // reference keeps the old known_head: git(["update-ref", "-d", "refs/heads/swarm-staging"], { cwd: u.f.barePath }).
     // A new backend (a restart): remoteOver(u, fake, { fetchIntervalMs: 0 }) with a new scratch directory.
+    // It MUST be remoteOver (the fake ssh transport). A clone by local path hard-links all objects and keeps
+    // the old commit, so the wrong build would stay green (gate 2 recheck Q5).
     await resumePart(u.ctx, u.owner.id, "lander");
     expect((await landerState(u.ctx)).stopped).toBe(false);
     expect((await landerState(u.ctx)).knownHead).toBe(u.f.head);
 }, 30000);
 
-it("does not hold the project lock while next reads the head of main", async () => {
-    await u.postFixtureUnits();
+it("does not hold the project lock while next reads the head of main or the manifest", async () => {
+    await u.postFixtureUnits();                                        // this fills the cache of the first backend
+    const repo = remoteOver(u, fake, { fetchIntervalMs: 600000 });     // a new instance: a cold manifest cache
     const seen: number[] = [];
-    const real = u.ctx.repo.headOfMain.bind(u.ctx.repo);
-    u.ctx.repo.headOfMain = async () => { seen.push(await projectLockHolders(u)); return real(); };
+    let reads = 0;
+    const realHead = repo.headOfMain.bind(repo);
+    const realRead = repo.readFile.bind(repo);
+    repo.headOfMain = async () => { seen.push(await projectLockHolders(u)); return realHead(); };
+    repo.readFile = async (commit, path) => { reads += 1; seen.push(await projectLockHolders(u)); return realRead(commit, path); };
     await takeUnit(u, u.ann);
-    expect(seen.length).toBeGreaterThan(0);
+    expect(reads).toBeGreaterThan(0);
+    expect(seen.length).toBeGreaterThan(1);
     expect(seen.every((n) => n === 0)).toBe(true);
 });
 
@@ -1134,8 +1183,8 @@ Wrong builds. `GitTimeout` not caught in `landPass`: the first test rejects. No 
 failed push: the first test stays `accepted` after the second pass (the old cache hides the commit), or the
 second pass gives `requeued`. No `isOnMain` check in `reconcile`: the fourth test gives `idle`. No
 `update-ref` after a push (Task 5): the twin of the fourth test stops the lander after the own push 2. The
-head read inside the transaction of `next`: the "does not hold the project lock" test sees 1 holder. No
-manifest cache, or the manifest read inside the transaction of `next`: the last test takes about 5000 ms.
+head or the manifest read inside the transaction of `next`: the "does not hold the project lock" test sees
+1 holder. No manifest cache: the last test takes about 5000 ms.
 No `isOnMain(from)` check in `resumePart`: the resume test throws (`git log` exits 128). `import "../db"`
 in `src/git/localRepo.ts`: the isolation test fails.
 
@@ -1146,7 +1195,7 @@ in `src/git/localRepo.ts`: the isolation test fails.
   access) does not stop the lander: each pass writes `worker: pass failed` with `git push failed` in the
   journal, and nothing lands until the cause is repaired.
 - [ ] **Step 4: Run**: the two files, `test/lander.test.ts`, `test/exit7to12.test.ts`, `test/desk.test.ts`,
-  and `npm run typecheck`. Result: all pass. Prove the nine wrong builds. Run the full suite one time.
+  and `npm run typecheck`. Result: all pass. Prove the eight wrong builds. Run the full suite one time.
 - [ ] **Step 5: Commit**
 
 ```bash
@@ -1865,7 +1914,7 @@ The operator can see the real cost after one week in the billing page of the new
 9. Not relevant (gate 2): Caddy streams JSON and `text/event-stream` replies.
 10. How long a `next` that returns an own lease waits for the Git queue under the project lock when the
     manifest cache is cold (the first call after a restart). Task 10 reports the slowest `swarm_next`.
-11. Whether the clean-up of the clone after a killed fetch (Task 5) also covers a kill during `git gc
+11. Whether the removal of stale lock files before a fetch (Task 5) also covers a kill during `git gc
     --auto` that a fetch can start. The Task 5 test covers a lock file of a reference only.
 
 ## What plan 4 starts from
