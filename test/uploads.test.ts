@@ -183,7 +183,9 @@ it("keeps a blob that the submission of another lease references, when the lease
     const a = await takeUnit(t, ann);
     const sha = shaOf((await upload(a.lease, "the same bytes for two leases")).text);
     const b = await takeUnit(t, bob);
-    // Bob submits the blob of ann with no upload of his own: the submit needs only the blob in the store.
+    // Bob uploads the same bytes under his own lease (the store keeps one blob), then submits them. A submit of a
+    // blob that the lease did not upload is refused (M2), so bob needs an upload record of his own.
+    expect(shaOf((await upload(b.lease, "the same bytes for two leases")).text)).toBe(sha);
     await submit(ctx, b.lease.token, { patchSha256: sha, baseCommit: b.workTree.baseCommit, localCheck: "not_run" });
     await release(ctx, a.lease.token, { reason: "too_hard" });
     await removeEndedUploads(ctx);

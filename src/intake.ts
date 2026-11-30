@@ -82,7 +82,7 @@ const isDiskLow = (result: VerdictRecord): boolean =>
     result.class === "FAULT" && result.failures.some((failure) => failure.name === "disk_low");
 
 /** The result of `runCheck`: a result of the checker, or the news that the unit is obsolete on the base. */
-type CheckOutcome = { kind: "result"; result: VerdictRecord } | { kind: "obsolete" };
+type CheckOutcome = { kind: "result"; result: VerdictRecord } | { kind: "obsolete" } | { kind: "missing_input" };
 
 /** Records `bundle.base_checked` (the cache of the run on the base) in its own transaction. */
 async function cacheBaseCheck(
@@ -164,9 +164,16 @@ async function runCheck(ctx: Ctx, claimed: Claimed): Promise<CheckOutcome> {
     ).rows[0];
     if (!unit) throw new Error(`intake: unit ${claimed.unit} is not in the projection`);
     const patch = await ctx.store.get(claimed.patchSha256);
-    if (patch === null) throw new Error(`intake: patch ${claimed.patchSha256} is not in the store`);
+    // A blob that is gone from the store is a fault of the hub, not of the author: `rejectMissingInput`.
+    if (patch === null) {
+        process.stderr.write(`intake: patch ${claimed.patchSha256} of ${claimed.id} is not in the store\n`);
+        return { kind: "missing_input" };
+    }
     const bundle = unit.bundle_sha256 ? await ctx.store.get(unit.bundle_sha256) : null;
-    if (unit.bundle_sha256 && bundle === null) throw new Error(`intake: bundle ${unit.bundle_sha256} is not in the store`);
+    if (unit.bundle_sha256 && bundle === null) {
+        process.stderr.write(`intake: bundle ${unit.bundle_sha256} of ${claimed.id} is not in the store\n`);
+        return { kind: "missing_input" };
+    }
     const manifest = await loadManifestAt(ctx, claimed.baseCommit);
     const check = Object.hasOwn(manifest.checks, unit.check_id) ? manifest.checks[unit.check_id] : undefined;
     if (!check) throw new Error(`intake: check ${unit.check_id} is not in the manifest at ${claimed.baseCommit}`);
@@ -218,6 +225,34 @@ async function requeueRestart(ctx: Ctx, claimed: Claimed): Promise<void> {
             ctx.clock(),
         );
     });
+}
+
+/**
+ * The patch or the bundle of the submission is not in the store. The author did not cause that, so the verdict is
+ * `REJECTED` `resource` with `countsAgainstAccount` false (as the lander does for its own missing input). It is
+ * not a fault of the check: no run, no fault count, and the intake does not stop.
+ */
+async function rejectMissingInput(ctx: Ctx, claimed: Claimed): Promise<IntakeResult> {
+    const done = await withTx(ctx.db, async (tx) => {
+        if (!(await stillCheckingLocked(ctx, tx, claimed))) return false;
+        await recordVerdict(
+            ctx,
+            tx,
+            claimed,
+            {
+                class: "REJECTED",
+                reason: "resource",
+                failures: [{ name: "intake_input" }],
+                tests: [],
+                logTail: "",
+                runner: "intake",
+                durationMs: 0,
+            },
+            { countsAgainstAccount: false },
+        );
+        return true;
+    });
+    return done ? { kind: "checked", submission: claimed.id, verdict: "REJECTED" } : { kind: "idle" };
 }
 
 /** The unit is obsolete on the base of the submission: it passes with no patch. Supersede, and block the unit. */
@@ -330,6 +365,7 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
         outcome = { kind: "result", result: exceptionFault() };
     }
     if (outcome.kind === "obsolete") return supersede(ctx, claimed);
+    if (outcome.kind === "missing_input") return rejectMissingInput(ctx, claimed);
     const result = outcome.result;
 
     if (isDiskLow(result)) {

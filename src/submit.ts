@@ -209,6 +209,10 @@ export async function submit(
             const locked = await tx.query("SELECT state FROM leases WHERE id = $1 FOR UPDATE", [lease.id]);
             const first = await findSubmission(tx, lease.id, input.patchSha256);
             if (first) return submitReply(tx, lease.account, first);
+            // The patch must be a blob that THIS lease uploaded: the store is shared, so a hash of a blob of another
+            // lease is not a patch of this lease (and a cleanup of that lease would remove the blob).
+            const own = await tx.query("SELECT 1 FROM uploads WHERE lease = $1 AND patch_sha256 = $2", [lease.id, input.patchSha256]);
+            if (!own.rowCount) throw new DomainError("patch", "the patch was not uploaded under this lease");
             if (locked.rows[0]?.state === "withdrawn") throw new DomainError("stopped", "the lease is withdrawn");
             if (locked.rows[0]?.state !== (late ? "expired" : "active")) {
                 throw new DomainError("lease", `the lease is ${locked.rows[0]?.state}`);
