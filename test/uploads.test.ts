@@ -244,7 +244,14 @@ it("the temporary files of one lease stay inside its byte quota (I3)", async () 
     t.ctx.config.maxLeaseUploadBytes = 300000;
     const n = await takeUnit(t, t.ann);
     // The quota is 300000 bytes and the patch limit is 1 MB: the upload stops at the quota (429), not at the patch limit.
+    const caps: number[] = [];
+    const realStage = t.ctx.store.stage.bind(t.ctx.store);
+    t.ctx.store.stage = (body, max) => {
+        caps.push(max);
+        return realStage(body, max);
+    };
     const big = await upload(n.lease, Buffer.alloc(600000, 0x61));
+    expect(caps, "the hub stages at most the bytes that the quota of the lease has left").toEqual([300000]);
     expect(big.status).toBe(429);
     expect(big.text).toMatch(/^upload_limit/);
     expect(await tmpBytes()).toBe(0);

@@ -203,6 +203,9 @@ it("no gc --auto or maintenance starts in the clone, whatever the configuration 
     const clone = join(scratchOf(repo), "clone");
     await repo.headOfMain();
     await appendFile(join(clone, ".git/config"), "[gc]\n\tauto = 1\n\tautoDetach = false\n[maintenance]\n\tauto = true\n");
+    // `gc --auto` counts only the loose objects of the directory objects/17. Junk files there make it start.
+    await mkdir(join(clone, ".git/objects/17"), { recursive: true });
+    for (const fill of ["0", "1", "2"]) await writeFile(join(clone, ".git/objects/17", fill.repeat(38)), "junk");
     const packsOf = async () => (await readdir(join(clone, ".git/objects/pack"))).filter((name) => name.endsWith(".pack")).sort();
     const before = await packsOf(); // the clone itself has one pack
     await buildOne(repo, u.f.head);
