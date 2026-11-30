@@ -5,6 +5,7 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { record } from "./ledger";
 import { loadManifestAt } from "./units";
+import { lockProject } from "./stops";
 import { recordVerdict } from "./verdicts";
 
 const SYSTEM_ACTOR = "system";
@@ -33,6 +34,7 @@ interface Claimed {
  */
 async function claimNext(ctx: Ctx): Promise<Claimed | null> {
     return withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
         const found = await tx.query(
             `SELECT id, unit, account, patch_sha256, base_commit, fault_count
              FROM submissions
@@ -106,6 +108,16 @@ async function stillChecking(tx: pg.PoolClient, claimed: Claimed): Promise<boole
 }
 
 /**
+ * The first statements of each transaction of the intake that records a result: the project lock, and then
+ * `stillChecking` (the row lock). LOCK ORDER: with the row lock first, a stop that holds the project lock and
+ * cancels the submission deadlocks with this transaction.
+ */
+async function stillCheckingLocked(ctx: Ctx, tx: pg.PoolClient, claimed: Claimed): Promise<boolean> {
+    await lockProject(tx, ctx.config.projectId);
+    return stillChecking(tx, claimed);
+}
+
+/**
  * Checks the oldest queued submission. The claim and the result are two transactions; the check runs
  * between them with no transaction open.
  */
@@ -120,7 +132,7 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
             // The hub stops, and the check did not finish. This is not a fault of the submission: it goes back
             // in `queued` with the cause `restart` (no change of `fault_count`), as after a stop of the hub.
             await withTx(ctx.db, async (tx) => {
-                if (!(await stillChecking(tx, claimed))) return;
+                if (!(await stillCheckingLocked(ctx, tx, claimed))) return;
                 await record(
                     tx,
                     ctx.config.projectId,
@@ -140,7 +152,7 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
 
     if (result.class === "FAULT") {
         const requeued = await withTx(ctx.db, async (tx) => {
-            if (!(await stillChecking(tx, claimed))) return false;
+            if (!(await stillCheckingLocked(ctx, tx, claimed))) return false;
             await record(
                 tx,
                 ctx.config.projectId,
@@ -159,7 +171,7 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
     const verdict = result.class;
     const recorded = await withTx(ctx.db, async (tx) => {
         // A requeue may have taken the submission while the check ran. Then this result is old.
-        if (!(await stillChecking(tx, claimed))) return false;
+        if (!(await stillCheckingLocked(ctx, tx, claimed))) return false;
         await recordVerdict(ctx, tx, claimed, { ...result, class: verdict });
         return true;
     });

@@ -23,7 +23,9 @@ export type DomainCode =
     | "fails_on_base"
     | "base_check"
     | "role"
-    | "capabilities";
+    | "capabilities"
+    | "stopped"
+    | "state";
 
 /** An error of the domain. The message starts with the code. Only this error reaches a client as a code. */
 export class DomainError extends Error {

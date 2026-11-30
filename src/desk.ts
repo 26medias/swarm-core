@@ -5,6 +5,7 @@ import { withTx } from "./db";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
 import { scopesOverlap } from "./scope";
+import { lockProject } from "./stops";
 import { workTreeSteps } from "./mcp/steps";
 import { loadManifestAt } from "./units";
 
@@ -223,7 +224,7 @@ async function renew(ctx: Ctx, tx: pg.PoolClient, lease: LeaseRow, now: Date): P
 
 /**
  * Checks the token, expires the lease if its time passed, and renews an active lease.
- * Gives DomainError("lease") for a lease that is not active.
+ * Gives DomainError("stopped") for a withdrawn lease, and DomainError("lease") for each other lease that is not active.
  */
 export async function useLease(ctx: Ctx, token: string): Promise<LeaseRow> {
     const result = await withLease<{ lease: LeaseRow } | { state: LeaseState }>(
@@ -236,6 +237,7 @@ export async function useLease(ctx: Ctx, token: string): Promise<LeaseRow> {
         (lease) => ({ state: lease.state }),
     );
     if ("lease" in result) return result.lease;
+    if (result.state === "withdrawn") throw new DomainError("stopped", "the lease is withdrawn");
     throw new DomainError("lease", `the lease is ${result.state}`);
 }
 
@@ -432,7 +434,7 @@ export async function next(
 ): Promise<NextReply> {
     const project = ctx.config.projectId;
     return withTx(ctx.db, async (tx) => {
-        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [project]);
+        await lockProject(tx, project);
         const session = await tx.query("SELECT account FROM sessions WHERE id = $1", [sessionId]);
         if (!session.rowCount || session.rows[0].account !== accountId) throw new DomainError("session");
         const now = ctx.clock();

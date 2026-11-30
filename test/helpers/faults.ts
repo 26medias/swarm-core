@@ -126,3 +126,25 @@ export function spyChecker(inner: CheckerBackend): { checker: CheckerBackend; su
     if (inner.stop) checker.stop = () => inner.stop!();
     return { checker, submissionRuns, commitRuns };
 }
+
+/** Before the first call of that kind, awaits `fn` one time. Then it delegates, now and for each later call. */
+export function beforeRun(inner: CheckerBackend, which: "submission" | "commit", fn: () => Promise<unknown>): CheckerBackend {
+    let done = false;
+    const once = async () => {
+        if (done) return;
+        done = true;
+        await fn();
+    };
+    const checker: CheckerBackend = {
+        async checkSubmission(req) {
+            if (which === "submission") await once();
+            return inner.checkSubmission(req);
+        },
+        async checkCommit(req) {
+            if (which === "commit") await once();
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}

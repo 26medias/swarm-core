@@ -43,14 +43,14 @@ const tooLarge = (c: Context) => c.text("too large", 413, { connection: "close" 
 
 /**
  * The status of an error of a lease route. The token is already good here, so a `lease` error
- * means that the lease is not active.
+ * means that the lease is not active, and `stopped` means that the lease is withdrawn.
  */
 function leaseErrorStatus(error: unknown): 409 | 413 | 429 | 507 | null {
     if (!(error instanceof DomainError)) return null;
     if (error.code === "too_large") return 413;
     if (error.code === "upload_limit") return 429;
     if (error.code === "store_full") return 507;
-    if (error.code === "lease") return 409;
+    if (error.code === "lease" || error.code === "stopped") return 409;
     return null;
 }
 

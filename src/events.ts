@@ -1,6 +1,8 @@
 import type pg from "pg";
 import type { VerdictRecord } from "./check/verdict";
 import type { Capabilities, ReleaseReason } from "./desk";
+import { LIVE_SUBMISSION_STATES } from "./states";
+import type { BlockReason } from "./stops";
 
 /** One member for each kind of event. Each later task adds its members here. */
 export type LedgerEvent =
@@ -84,6 +86,12 @@ export type LedgerEvent =
     | { type: "submission.landing_aborted"; subject: string; data: Record<string, never> }
     | { type: "submission.landed"; subject: string; data: { commit: string } }
     | { type: "unit.landed"; subject: string; data: { submission: string; commit: string } }
+    | {
+        type: "unit.stopped";
+        subject: string;
+        data: { stop: "paused" | "blocked" | "withdrawn"; reason: BlockReason | null; leases: string[]; submissions: string[] };
+    }
+    | { type: "unit.resumed"; subject: string; data: Record<string, never> }
     | {
         type: "project.lander_stopped";
         subject: string;
@@ -261,10 +269,10 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                          status = CASE WHEN status = 'held'
                                         AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
                                         AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
-                                                        AND state IN ('queued', 'checking', 'accepted', 'landing'))
+                                                        AND state = ANY($3::text[]))
                                        THEN 'ready' ELSE status END
                      WHERE id = $1`,
-                    [updated.rows[0].unit, JSON.stringify([{ reason: "rejected" }])],
+                    [updated.rows[0].unit, JSON.stringify([{ reason: "rejected" }]), [...LIVE_SUBMISSION_STATES]],
                 );
             }
             break;
@@ -310,6 +318,27 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             await tx.query("UPDATE units SET status = 'landed' WHERE id = $1", [event.subject]);
             break;
         }
+        case "unit.stopped": {
+            const data = event.data as Extract<LedgerEvent, { type: "unit.stopped" }>["data"];
+            // The holds end, so a `held` unit becomes `ready` and the scope lock ends.
+            await tx.query(
+                `UPDATE units
+                 SET stop = $2, stop_reason = $3, status = CASE WHEN status = 'held' THEN 'ready' ELSE status END
+                 WHERE id = $1`,
+                [event.subject, data.stop, data.reason],
+            );
+            await tx.query("UPDATE leases SET state = 'withdrawn' WHERE id = ANY($1::text[]) AND state = 'active'", [data.leases]);
+            await tx.query(
+                `UPDATE submissions SET state = 'cancelled', state_since = $2
+                 WHERE id = ANY($1::text[]) AND state = ANY($3::text[])`,
+                [data.submissions, event.time, [...LIVE_SUBMISSION_STATES]],
+            );
+            break;
+        }
+        case "unit.resumed": {
+            await tx.query("UPDATE units SET stop = 'none', stop_reason = NULL WHERE id = $1", [event.subject]);
+            break;
+        }
         case "project.lander_stopped": {
             // `lander_state` is an operational table. The lander writes it next to `record()`.
             break;
@@ -333,9 +362,9 @@ async function endLease(tx: pg.PoolClient, leaseId: string, state: "released" | 
              status = CASE WHEN status = 'held'
                             AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
                             AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
-                                            AND state IN ('queued', 'checking', 'accepted', 'landing'))
+                                            AND state = ANY($3::text[]))
                            THEN 'ready' ELSE status END
          WHERE id = $1`,
-        [ended.rows[0].unit, JSON.stringify([{ reason }])],
+        [ended.rows[0].unit, JSON.stringify([{ reason }]), [...LIVE_SUBMISSION_STATES]],
     );
 }

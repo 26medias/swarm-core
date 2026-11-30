@@ -113,3 +113,25 @@ export async function projectionRows(t: TestCtx): Promise<Record<string, Record<
 export async function wipeProjections(t: TestCtx): Promise<void> {
     for (const table of PROJECTION_TABLES) await t.ctx.db.query(`DELETE FROM ${table}`);
 }
+
+/** The `units` row of a unit. */
+export async function unitRow(t: TestCtx, id: string): Promise<Record<string, any>> {
+    const result = await t.ctx.db.query("SELECT * FROM units WHERE id = $1", [id]);
+    if (!result.rowCount) throw new Error(`no row ${id} in units`);
+    return result.rows[0];
+}
+
+/**
+ * The count of sessions that wait for the advisory lock of the project (`lockProject`). `pg_advisory_xact_lock`
+ * with a bigint key puts the low 32 bits of the key in `objid`.
+ */
+export async function projectLockWaiters(t: TestCtx): Promise<number> {
+    const result = await t.ctx.db.query(
+        `SELECT count(*)::int AS n FROM pg_locks
+         WHERE locktype = 'advisory' AND NOT granted
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND objid::bigint = (hashtext($1)::bigint & 4294967295)`,
+        [t.ctx.config.projectId],
+    );
+    return result.rows[0].n;
+}

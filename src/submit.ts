@@ -6,8 +6,11 @@ import { withTx } from "./db";
 import { resolveLease, takeInbox, useLease, type InboxItem } from "./desk";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
+import { lockProject } from "./stops";
 
-export type SubmissionState = "queued" | "checking" | "accepted" | "landing" | "landed" | "rejected";
+export type SubmissionState =
+    | "queued" | "checking" | "accepted" | "waiting" | "landing" | "landed"
+    | "rejected" | "cancelled" | "superseded" | "stale" | "unstable";
 
 const MAX_LISTED = 20;
 const UNIQUE_VIOLATION = "23505";
@@ -154,10 +157,13 @@ export async function submit(
 
     try {
         return await withTx(ctx.db, async (tx) => {
-            // The lock makes two calls for one lease run one after the other.
+            // The project lock comes first (the lock order). A stop holds it, so a stop and a submit never cross.
+            await lockProject(tx, ctx.config.projectId);
+            // The row lock makes two calls for one lease run one after the other.
             const locked = await tx.query("SELECT state FROM leases WHERE id = $1 FOR UPDATE", [lease.id]);
             const first = await findSubmission(tx, lease.id, input.patchSha256);
             if (first) return submitReply(tx, lease.account, first);
+            if (locked.rows[0]?.state === "withdrawn") throw new DomainError("stopped", "the lease is withdrawn");
             if (locked.rows[0]?.state !== "active") throw new DomainError("lease", `the lease is ${locked.rows[0]?.state}`);
             const id = `S-${randomUUID()}`;
             const now = ctx.clock();
