@@ -52,7 +52,7 @@ export interface SshOptions {
     program?: string;
 }
 
-const SSH_PATH = /^\/[A-Za-z0-9/._-]+$/;
+export const SSH_PATH = /^\/[A-Za-z0-9/._-]+$/;
 
 /** The variable GIT_SSH_COMMAND for these options. Git runs it with a shell, so each path must be safe. */
 export function sshCommand(ssh: SshOptions): string {
@@ -195,7 +195,7 @@ export interface RemoteOptions {
 }
 
 const BRANCH_NAME = /^[A-Za-z0-9._/-]{1,100}$/;
-const PUBLIC_URL = /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._/-]+$/;
+export const PUBLIC_URL = /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._/-]+$/;
 
 export class LocalGitRepository implements RepositoryBackend {
     private tail: Promise<unknown> = Promise.resolve();

@@ -82,14 +82,17 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
 |---|---|---|
 | `DATABASE_URL` | yes | PostgreSQL connection string |
 | `SWARM_SECRET` | yes | Secret for lease tokens, 32 characters or more |
-| `SWARM_REPO` | yes | Path of the bare repository of the project |
+| `SWARM_REPO` | yes | The repository of the project. A path of a bare repository, or a remote URL: `git@<host>:<owner>/<name>.git` or `ssh://<host>/<path>`. A value that starts with `git@` or `ssh://` and has another form is an error. A remote needs `SWARM_GIT_SSH_KEY` and `SWARM_GIT_KNOWN_HOSTS` |
+| `SWARM_REPO_PUBLIC_URL` | for a remote, if there is no default | The `https://` address that contributors clone. For `git@github.com:<owner>/<name>.git` the default is `https://github.com/<owner>/<name>.git`. Any other remote needs it |
+| `SWARM_GIT_SSH_KEY` | for a remote | Absolute path of the private deploy key (a regular file, characters A-Z a-z 0-9 / . _ -). The file must have no permission for the group or for others (`chmod 600`). The hub never reads the content of the key: it gives the path to `ssh` |
+| `SWARM_GIT_KNOWN_HOSTS` | for a remote | Absolute path of the file with the pinned host keys of the remote. `ssh` accepts no other host key. For GitHub, use `deploy/github_known_hosts` |
 | `SWARM_HUB_URL` | no | Address that agents use to reach the hub. Default: `http://127.0.0.1:<PORT>` |
 | `SWARM_DATA_DIR` | no | Directory for the patch store and the scratch clones. Default: `./data` |
 | `PORT` | no | Port of the HTTP server. Default: `8787` |
 | `SWARM_LEASE_MAX_UPLOADS` | no | The most patches that one lease can upload. Default: `20`. Over it the upload route answers `429` (`upload_limit`) |
 | `SWARM_LEASE_MAX_UPLOAD_BYTES` | no | The most bytes that one lease can upload. Default: `8388608` (8 MB). Over it: `429` (`upload_limit`) |
 | `SWARM_STORE_MAX_BYTES` | no | The most bytes of all uploaded patches in the store (the bundles of the owner do not count). Default: `1073741824` (1 GB). Over it: `507` (`store_full`) |
-| `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. Each other value is an error |
+| `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. `none` is refused when `SWARM_HUB_URL` is not a loopback address (`127.0.0.1`, `::1`, or `localhost`): on a public hub it would run contributor code as the hub user, which can read the deploy key. Each other value is an error |
 
 ## Commands
 
