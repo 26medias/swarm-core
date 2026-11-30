@@ -57,7 +57,7 @@ export const DEFAULT_DISK_LIMITS: DiskLimits = {
     freeBytes: statfsFreeBytes,
 };
 
-/** The most output that the hub reads from one `du` process. More stops it, and the measure is unknown. */
+/** The most standard output that the hub reads from one `du` process. More stops it, and the measure is unknown. */
 const DU_MAX_OUTPUT = 4 * 1024 * 1024;
 
 /**
@@ -231,20 +231,43 @@ export function parseDu(stdout: string, end: DuEnd): number | undefined {
  * The hub never changes a mode for the measure: a directory that `du` cannot read counts as its own blocks.
  */
 async function measureDir(dir: string, timeoutMs: number, signal?: AbortSignal): Promise<number | undefined> {
-    try {
-        const { stdout } = await execFileP("du", ["-sxP", "--block-size=1", "--", dir], {
+    // The error output of `du` is ignored. A tree with many unreadable directories gives megabytes of error text,
+    // and with `execFile` that text counts against the limit of the output and stops `du`.
+    return new Promise((resolve) => {
+        let stdout = "";
+        let settled = false;
+        let timedOut = false;
+        let tooLong = false;
+        const child = spawn("du", ["-sxP", "--block-size=1", "--", dir], {
             env: { PATH: process.env.PATH ?? "", LC_ALL: "C" },
-            timeout: timeoutMs,
+            stdio: ["ignore", "pipe", "ignore"],
             signal,
-            maxBuffer: DU_MAX_OUTPUT,
         });
-        return parseDu(stdout, "ok");
-    } catch (error) {
-        const failure = error as { stdout?: unknown; killed?: boolean; code?: unknown };
-        // A number in `code` is the exit code. A text code (for example ABORT_ERR or ENOENT) is a stop or no start.
-        const end: DuEnd = failure.killed !== true && typeof failure.code === "number" ? "failed" : "killed";
-        return parseDu(typeof failure.stdout === "string" ? failure.stdout : "", end);
-    }
+        const timer = setTimeout(() => {
+            timedOut = true;
+            child.kill("SIGKILL");
+        }, timeoutMs);
+        const finish = (end: DuEnd): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(parseDu(stdout, end));
+        };
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+            stdout += chunk;
+            if (stdout.length > DU_MAX_OUTPUT) {
+                tooLong = true;
+                child.kill("SIGKILL");
+            }
+        });
+        // No start (for example ENOENT) or an abort: the measure is unknown.
+        child.on("error", () => finish("killed"));
+        child.on("close", (code) => {
+            // A number in `code` is the exit code. No number means that a signal ended `du`.
+            finish(typeof code === "number" && !timedOut && !tooLong ? (code === 0 ? "ok" : "failed") : "killed");
+        });
+    });
 }
 
 type DiskHit = "disk_limit" | "disk_low" | null;

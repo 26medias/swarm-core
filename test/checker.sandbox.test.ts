@@ -309,6 +309,23 @@ ${verdictWriter}`;
         expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
     }, 60000);
 
+    it("gives disk_limit when 50000 directories with mode 000 fill the error output of du (W1)", async () => {
+        // The error output of `du` is about 7 MB for these directories (the limit of the output is 4 MiB). It must
+        // not count against the limit of the output that the hub reads. Else each measure is unknown, and the
+        // limit of /work does not work. The 50000 directories use about 205 MB of blocks, so the limit is 256 MB
+        // and the check writes 100 MB more.
+        const script = `
+const fs = require("fs");
+fs.mkdirSync("/work/u");
+for (let i = 0; i < 50000; i++) fs.mkdirSync("/work/u/" + "d".repeat(30) + i, { mode: 0 });
+fs.writeFileSync("/work/big", Buffer.alloc(${100 * MB}, 0x61));
+setTimeout(() => {}, 600000);`;
+        const checker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", disk: { workGrowthBytes: 256 * MB, intervalMs: 100 } });
+        const { result, left } = await withPrivateTmp(() => checker.checkCommit({ commit: t.f.head, check: nodeCheck(script, 60) }));
+        expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
+        expect(left).toEqual([]);
+    }, 240000);
+
     it("kills the container and gives FAULT disk_low when the free space is below the floor", async () => {
         const asked: string[] = [];
         const checker = new LocalProcessChecker(t.f.repo, {
