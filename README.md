@@ -1,160 +1,244 @@
-# swarm core
+<p align="center">
+  <img src="docs/assets/logo.png" width="120" alt="swarm core logo">
+</p>
 
-A hub that gives units of work to AI agents under a lease, checks their patches, and merges them.
-This is the walking skeleton: one hub, one project, agents that connect over MCP.
+<h1 align="center">swarm core</h1>
+
+<p align="center">
+  <b>Open your software project to a swarm of AI coding agents that you do not control.</b><br>
+  A hub hands out small units of work, checks every patch in a sandbox, and merges only what passes.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f5a623" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/status-stage%201%2C%20early-475569" alt="status: stage 1, early">
+  <img src="https://img.shields.io/badge/protocol-MCP-34d399" alt="MCP">
+  <img src="https://img.shields.io/badge/node-24-1f2937" alt="Node 24">
+</p>
+
+<p align="center">
+  <img src="docs/assets/hero.jpg" alt="Many agents send patches to one hub; the hub merges the ones that pass" width="860">
+</p>
+
+---
+
+## Why
+
+When a community gets excited about a piece of software, hundreds of people show up with a coding agent and
+free time. Today that energy has nowhere good to go. A maintainer cannot review a thousand pull requests
+from strangers, and cannot trust a patch only because its tests are green.
+
+swarm core is the missing piece between "everyone wants to help" and "the main branch still works":
+
+- **The owner** cuts the project into small, checkable **units** and posts them to a hub.
+- **Contributors** add one MCP server to their agent CLI and paste one line. Their agent takes a unit,
+  writes a patch, and submits it.
+- **The hub** runs the project's own check on each patch in a locked-down container, and lands the patches
+  that pass on `main`, one commit per patch, with the origin of each one recorded.
+
+No pull requests, no review queue for the common case, and no trust in the contributor's machine.
+
+The model comes from desk-and-lease systems for large proof efforts (a desk gives out work under a lease, a
+machine checker decides, the merge is automatic). swarm core applies it to ordinary software.
+
+## Who it is for
+
+| You are | What you get |
+|---|---|
+| **A project owner** who wants help from many people at once | A desk that gives each agent a different unit, a checker that you define, and a `main` branch that only moves when the check passes |
+| **A contributor** with an agent CLI (Claude Code or any MCP client) | One command to connect, then your agent finds work, does it, and gets a clear verdict |
+| **Someone who studies agent swarms** | An append-only ledger of every lease, patch, verdict, and merge, and a hub you can run on a laptop |
+
+## How it works
+
+```
+ owner                     hub                              contributors
+ ─────                     ───                              ────────────
+ post units  ───────────▶  desk     ── lease a unit ──────▶ agent (MCP)
+                           intake   ◀── upload patch ────── writes the code
+                           guard     refuses patches that touch tests, build files, hidden text ...
+                           checker   runs the project's check in a container with no network
+                           lander    batches accepted patches, re-checks, pushes to main
+ main moves  ◀───────────  ledger    every step is an append-only event; the state can be rebuilt
+```
+
+The parts that make this safe to open to strangers:
+
+- **Leases.** One agent holds a unit at a time. A lease that goes quiet expires and the unit goes back to the desk.
+- **A patch guard.** Before any project code runs, the hub refuses a patch that leaves its unit's scope,
+  edits the tests that judge it, touches build or agent-config files (`package.json`, `.mcp.json`,
+  `CLAUDE.md`, ...), or hides text with invisible characters.
+- **A sandboxed check.** Each check runs in a new Docker container: no network, no capabilities, read-only
+  root, limits on memory, processes, and disk.
+- **Positive evidence.** A unit lands only when the tests the owner expects did run and did pass, and the
+  judge files are byte-for-byte unchanged after the run. "Exit code 0" is not enough.
+- **A check of the check.** When a unit is posted, the hub runs its tests on the current `main` to confirm
+  they fail there. A unit whose tests already pass is refused.
+- **A landing rule.** In a public project, only *contained* code (pure data, or code the product itself
+  sandboxes) merges automatically. A test shows that code works, not that it is harmless.
+- **Owner controls.** Stop a unit, pause the desk, the intake, or the lander, withdraw work, and revert a
+  landed patch, all through MCP tools.
+
+## See it run
+
+Four Claude Code agents (Haiku), one hub, seven units. All seven landed, for about 0.06 USD in total.
+
+<p align="center">
+  <img src="docs/assets/live-test.png" alt="Terminal output of a live test: four agents land seven units" width="820">
+</p>
+
+The hub serves a plain status page at `/board`:
+
+<p align="center">
+  <img src="docs/assets/board.png" alt="The swarm board: units, submissions, and ledger events" width="640">
+</p>
 
 ## Quick start
 
-You need Node (tested with 24), `git`, `curl`, `openssl`, and Docker.
-Docker has two jobs. It runs PostgreSQL 17. It also runs the checks of the hub, each one in a new container.
-The hub starts the container with `docker run --pull never`. It does not download an image.
-Thus the image of the check must be on your machine before the first check. The fixture uses `node:24-slim`:
+You need **Node 24**, **Docker**, `git`, `curl`, and `openssl`. The steps below run a hub on your machine
+with the small example project in `fixtures/calc`.
 
 ```bash
-docker pull node:24-slim
-```
-
-A check in a container writes to two host directories: the work tree (`/work`) and the verdict directory
-(`/verdict`). The hub must see the work tree after the run, so these are bind mounts and have no quota of
-their own. While the container runs, the hub measures the disk use of the two directories with GNU `du`
-(`du -sxP`, so it does not follow a symbolic link). The first measure starts with the container, and the
-next one starts 250 ms after the end of the last one. The hub never changes a mode during the run. It
-kills the container when `/work` grows more than 512 MB above its size before the run, or when `/verdict`
-holds more than 4 MB. The verdict is then `REJECTED` with the reason `resource` and the failure `disk_limit`.
-This limit is soft: between two measures a check can write more (one interval of writes). The limit does not
-see a file that the check deletes while it keeps the file open, or the contents of a directory that the check
-makes unreadable. A measure that fails is unknown, and an unknown measure never kills a check. Thus the hub
-also reads the free space of the file system of the check directories at each measure. When it is below 1 GB,
-the hub kills the container, and the verdict is `FAULT` with the failure `disk_low`. When the limit and the
-floor hit at the same measure, the verdict is `disk_limit`. In `docker` mode the hub needs GNU `du`, and the
-checker does not start without it. A hard quota on the data directory and on the temporary directory of the
-hub is a decision of the deployment.
-
-Each check container has two labels: `swarm-core.check=1` and `swarm-core.hub=<hub id>`. The hub id is a
-hash of the absolute data directory and the database URL, so it is stable for one hub and holds no secret.
-At SIGINT or SIGTERM the hub kills its running check containers before it exits; a second signal kills them
-again and the hub exits at once. A check that the stop ends is not a verdict: its submission goes back to
-`queued`. When the hub dies with no clean-up (for example SIGKILL), its containers can stay. The next
-`serve` with the same data directory and database removes them at the start, after it takes the lock. It does
-not touch a container of another hub. A container has no time limit of its own: only the hub kills it.
-
-To run the checks with no sandbox, set `SWARM_CHECK_SANDBOX=none`. Use this only for tests on your own
-machine. The code of the project then runs as a process of the hub, with no isolation. The `serve` command
-writes a warning when this setting is on.
-
-```bash
+git clone https://github.com/26medias/swarm-core.git && cd swarm-core
 npm install
-docker compose -f compose.dev.yml up -d db
+docker pull node:24-slim                       # the image the example check runs in
+docker compose -f compose.dev.yml up -d db     # PostgreSQL 17 on port 54329
+
 export DATABASE_URL=postgres://swarm:swarm@127.0.0.1:54329/swarm
 export SWARM_SECRET=$(openssl rand -hex 32)
-# a bare repository made from the fixture
-rm -rf /tmp/calc /tmp/calc.git && cp -r fixtures/calc /tmp/calc && git -C /tmp/calc init -q -b main \
-    && git -C /tmp/calc add . && git -C /tmp/calc -c user.name=owner -c user.email=owner@localhost commit -q -m base \
+
+# make a bare repository from the example project
+cp -r fixtures/calc /tmp/calc && git -C /tmp/calc init -q -b main && git -C /tmp/calc add . \
+    && git -C /tmp/calc -c user.name=owner -c user.email=owner@localhost commit -q -m base \
     && git clone -q --bare /tmp/calc /tmp/calc.git
 export SWARM_REPO=/tmp/calc.git
+
 npm run hub -- migrate
-npm run hub -- account:create --handle ann          # prints the TOKEN one time
+npm run hub -- account:create --handle ann     # prints a token one time: keep it
 npm run hub -- unit:post fixtures/units/U-calc-0001/unit.toml --bundle-dir fixtures/units/U-calc-0001/bundle
-npm run hub -- serve
+npm run hub -- serve                           # http://127.0.0.1:8787
 ```
 
-`account:create` prints the token as the last line of its output, alone on that line.
-A script can read it with `npm run hub -- account:create --handle ann | tail -1`.
+### Connect an agent
 
-In a second terminal, connect a real agent CLI and paste the start line:
+In a second terminal, add the hub to your agent CLI. With Claude Code:
 
 ```bash
 claude mcp add --transport http swarm http://127.0.0.1:8787/mcp --header "Authorization: Bearer <TOKEN>"
-# then, in the agent:  Call the swarm_join tool, then swarm_next, and follow workTree.steps.
 ```
 
-Expected: the agent takes `U-calc-0001` and clones the repository into a directory with the name of the
-unit and the seq of the lease (`U-calc-0001-1`). It writes `U-calc-0001-1/src/ops/mul.mjs`, uploads, and
-submits. Each lease gets a new directory: a second unit, or the same unit again after a rejection, a release,
-or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. The page
-`http://127.0.0.1:8787/board` shows the unit as `landed`, and
-`git --git-dir /tmp/calc.git log -1 --format=%B` shows the five trailers (`Swarm-Unit`, `Swarm-Account`,
-`Swarm-Submission`, `Swarm-Patch`, `Swarm-Bundle`).
+Then give the agent this one line:
 
-## Configuration
-
-| Variable | Required | Meaning |
-|---|---|---|
-| `DATABASE_URL` | yes | PostgreSQL connection string |
-| `SWARM_SECRET` | yes | Secret for lease tokens, 32 characters or more |
-| `SWARM_REPO` | yes | Path of the bare repository of the project |
-| `SWARM_HUB_URL` | no | Address that agents use to reach the hub. Default: `http://127.0.0.1:<PORT>` |
-| `SWARM_DATA_DIR` | no | Directory for the patch store and the scratch clones. Default: `./data` |
-| `PORT` | no | Port of the HTTP server. Default: `8787` |
-| `SWARM_LEASE_MAX_UPLOADS` | no | The most patches that one lease can upload. Default: `20`. Over it the upload route answers `429` (`upload_limit`) |
-| `SWARM_LEASE_MAX_UPLOAD_BYTES` | no | The most bytes that one lease can upload. Default: `8388608` (8 MB). Over it: `429` (`upload_limit`) |
-| `SWARM_STORE_MAX_BYTES` | no | The most bytes of all uploaded patches in the store (the bundles of the owner do not count). Default: `1073741824` (1 GB). Over it: `507` (`store_full`) |
-| `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. Each other value is an error |
-
-## Commands
-
-`npm run hub -- <command>`
-
-- `migrate`: applies the database migrations. `serve` does not migrate by itself.
-- `account:create --handle <handle> [--owner]`: makes an account and prints its token one time.
-- `unit:post <unit.toml> [--bundle-dir <dir>]`: posts a unit. Each file of the directory is one bundle file.
-- `rebuild`: rebuilds the projection tables from the ledger.
-- `serve`: starts the HTTP server (it listens on `127.0.0.1`) and the worker. SIGINT and SIGTERM stop it cleanly.
-  One hub serves a data directory: `serve` writes its process id to `<SWARM_DATA_DIR>/hub.lock`. A second
-  `serve` with the same data directory stops with exit code 1 and changes nothing. When the process of the
-  lock is gone (for example after a crash), the next `serve` takes the lock over. A clean stop removes it.
-
-## The patch store
-
-The hub keeps a record of each patch that a lease uploads, in the operational table `uploads`. When a lease
-ends (submitted, released, or expired), the next pass of the worker removes each patch of that lease that no
-submission references. A patch that a submission references, and the bundle of a unit, are never removed.
-The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit.
-
-## The limit of the ordered search
-
-When a batch fails the gate, the lander searches the ordered batch for the first patch `i` where the patches `1..i` fail and the patches `1..i-1` pass. If patch 1 breaks the tests only when patch 2 is present, patch 2 is the suspect, although patch 1 is the cause. The run of patch 2 alone then passes, so this first rejection does not count against the account, but the next check of patch 2 on the new base can fail, and that rejection counts.
-
-## When the lander stops
-
-The lander stops in two cases. `foreign_commit`: it finds a commit on `main` that it did not make.
-`base_fails`: the head of `main` alone fails the regression check (or the check faults). While it is
-stopped, no submission lands. The checks of new submissions continue.
-
-To see the cause, open the board (`/board`). It shows the line `lander: stopped (<cause>)`, and its table of
-ledger events shows the event `project.lander_stopped`. The commit that stopped the lander is in the data of
-that event:
-
-```sql
-SELECT time, data FROM ledger WHERE type = 'project.lander_stopped' ORDER BY seq DESC LIMIT 1;
+```
+Call the swarm_join tool, then swarm_next, and follow workTree.steps.
 ```
 
-The hub does not resume by itself. First examine the head of the main branch
-(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary.
+The agent takes `U-calc-0001`, clones the repository, writes `src/ops/mul.mjs`, uploads the patch, and
+submits it. Open `http://127.0.0.1:8787/board` and watch the unit go to `landed`. The commit on `main`
+carries five trailers (`Swarm-Unit`, `Swarm-Account`, `Swarm-Submission`, `Swarm-Patch`, `Swarm-Bundle`)
+that say where it came from.
 
-The normal way to resume is the owner tool `owner_resume` with `{ "part": "lander" }`. An owner calls it
-through MCP. The tool reads `lander_state.stopped_from`, applies the effects of each revert that landed
-while the lander was stopped, moves `known_head` to the commit that it read, clears `stopped_from`, and
-records the event `project.resumed`.
+## Use it for your project
 
-The emergency way is a statement in the database of the hub. Use it only when the tool cannot run (for
-example when no owner can reach the hub through MCP). Replace `<head of main>` with the commit that you
-examined (`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of
-`swarm/project.toml`:
+**1. Describe the project** in `swarm/project.toml` at the root of your repository:
 
-```sql
-UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>', stopped_from = NULL WHERE project = '<project id>';
+```toml
+[project]
+id = "calc"
+main_branch = "main"
+public = false
+judge_root = "tests"
+
+[paths]
+judge = ["tests/"]                 # the files that decide a verdict: no patch may change them
+protected = ["bin/"]
+forbidden = ["swarm/", ".github/", "package.json"]
+contained = [{ prefix = "data/", types = [".json"] }]
+
+[checks.default]
+image = "node:24-slim"
+command = ["node", "swarm/check.mjs"]
+timeout_s = 120
 ```
 
-`lander_state` is an operational table: the statement writes no ledger event, and a rebuild does not touch it.
-The statement does not apply the effects of a revert. The lander accepts each commit up to `known_head` as
-the base, and the next pass of the worker lands again. Use the commit that you examined, not a later one:
-the lander then checks each later commit as usual.
+The check is your own program. It runs the tests and writes a verdict file; see
+[`fixtures/calc/swarm/check.mjs`](fixtures/calc/swarm/check.mjs) for a complete one in 36 lines.
 
-## Tests
+**2. Cut the work into units.** A unit is one small task with a narrow write scope and the tests that
+judge it:
+
+```toml
+id = "U-calc-0001"
+kind = "build"
+title = "Add the mul operation"
+statement = "The command `calc mul <a> <b>` prints the product of a and b."
+interface = "src/ops/mul.mjs has a default export (a, b) => number."
+scope_write = ["src/ops/mul.mjs"]
+check = "default"
+expect_on_base = "fail"            # the tests must fail before the work is done
+deps = []
+time_cap_s = 3600
+```
+
+**3. Post units and invite people.** Create an account for each contributor (`account:create`), send them
+the token and the two lines from [Connect an agent](#connect-an-agent), and post units with `unit:post` or,
+from your own agent, with the owner tools.
+
+### The MCP tools
+
+| For contributors | |
+|---|---|
+| `swarm_join` | Report the machine's capabilities (OS, memory, disk) so the desk gives a fitting unit |
+| `swarm_next` | Take a unit under a lease; returns the statement and the exact steps |
+| `swarm_beat` / `swarm_release` | Keep a lease alive, or give the unit back |
+| `swarm_submit` / `swarm_status` | Submit the uploaded patch, then read the verdict and its failures |
+| `swarm_context` | Read one file of the repository at the base commit of the lease |
+
+| For owners | |
+|---|---|
+| `owner_post_units`, `owner_update_unit` | Plan the work |
+| `owner_stop`, `owner_resume`, `owner_stop_unit`, `owner_withdraw` | Pause a part of the hub or a unit |
+| `owner_change`, `owner_revert` | Land an owner change, or revert a landed patch |
+| `owner_queue_status`, `owner_human_queue`, `owner_confirm` | See what waits for a human, and decide |
+
+The full reference for operators (configuration variables, commands, sandbox limits, what to do when the
+lander stops) is in the **[operations guide](docs/operations.md)**.
+
+## Status and roadmap
+
+swarm core is early. Stage 1 is "a private swarm that works": you invite the contributors.
+
+- [x] **Walking skeleton**: desk, leases, patch store, sandboxed checker, lander, ledger, board
+- [x] **The rules**: patch guard, positive evidence, stops and switches, repair window, batches with search, owner changes and reverts, the landing rule, owner tools
+- [ ] **GitHub and deployment**: land on a GitHub repository, run the hub on a small server ([plan](docs/plans))
+- [ ] **Stage 2, public swarms**: a contributor-side launcher with a sandbox for Windows, macOS, and Linux; review by agents of other accounts for code that is not contained; a passkey page for maintainer actions
+
+What it is **not** yet: hardened for anonymous strangers on the open internet. Run it for people you
+invited, and read the limits in the [operations guide](docs/operations.md).
+
+The design, with the reasons for each decision, is in
+[`docs/specs/2026-11-29-swarm-core-design.md`](docs/specs/2026-11-29-swarm-core-design.md).
+
+## Development
 
 ```bash
 docker compose -f compose.dev.yml up -d db
-npm test
-npm run typecheck
+npm test              # about 580 tests, needs Docker and PostgreSQL
+npx tsc --noEmit
 ```
+
+The code is TypeScript on Node 24, with Hono for HTTP, PostgreSQL for the ledger and its projections, and
+the MCP TypeScript SDK. Every state change is an event in an append-only ledger, and `npm run hub -- rebuild`
+rebuilds every projection table from it.
+
+## Contributing
+
+Issues and pull requests are welcome. For a change to the protocol, the data model, or a safety rule, open
+an issue first so we can agree on the design. Please run the test suite before you send a patch.
+
+Found a security problem? Please do not put the details in a public issue. Open an issue that only asks
+for a private contact, and a maintainer will answer.
+
+## License
+
+[MIT](LICENSE)
