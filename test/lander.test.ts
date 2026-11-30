@@ -7,7 +7,7 @@ import { landerState, landNext } from "../src/lander";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
-import { alwaysRejects, bundleFailsOnce, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
+import { alwaysRejects, bundleFailsOnce, diskLow, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
 import { pushCommitWith, pushForeignCommit } from "./helpers/repo";
 import type { CheckerBackend } from "../src/check/checker";
 import { acceptedSubmission, FAULT, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
@@ -179,6 +179,24 @@ it("stops when the regression run faults on the staging commit and on the head a
     expect(await landNext({ ...ctx, checker: faulty })).toEqual({ kind: "stopped", cause: "base_fails" });
     expect(await submissionState(t, s)).toBe("accepted");
     expect(await ctx.repo.headOfMain()).toBe(f.head);
+});
+
+it("does not stop, and leaves the submission accepted, when the regression run has a disk_low fault (W2)", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const lowOnPatch: CheckerBackend = { checkSubmission: (req) => ctx.checker.checkSubmission(req), checkCommit: (req) => diskLow().checkCommit(req) };
+    const failsOnPatch: CheckerBackend = {
+        checkSubmission: (req) => ctx.checker.checkSubmission(req),
+        checkCommit: (req) => (req.commit === f.head ? diskLow().checkCommit(req) : alwaysRejects(ctx.checker).checkCommit(req)),
+    };
+    for (const checker of [lowOnPatch, failsOnPatch]) {
+        expect(await landNext({ ...ctx, checker })).toEqual({ kind: "idle" });
+        expect(await submissionState(t, s)).toBe("accepted");
+        expect((await landerState(ctx)).stopped).toBe(false);
+        expect(await ctx.repo.headOfMain()).toBe(f.head);
+    }
+    // The next pass with a good checker lands the submission.
+    expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
 });
 
 it("rejects with reason resource when the regression run faults only with the patch", async () => {

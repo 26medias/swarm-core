@@ -148,3 +148,16 @@ export function beforeRun(inner: CheckerBackend, which: "submission" | "commit",
     if (inner.stop) checker.stop = () => inner.stop!();
     return checker;
 }
+
+/** `checkSubmission` and `checkCommit` always return a FAULT with the failure `disk_low`, as when the disk is nearly full. */
+export function diskLow(): CheckerBackend {
+    const verdict: VerdictRecord = {
+        class: "FAULT",
+        failures: [{ name: "disk_low" }],
+        tests: [],
+        logTail: "",
+        runner: "test",
+        durationMs: 0,
+    };
+    return { checkSubmission: async () => verdict, checkCommit: async () => verdict };
+}

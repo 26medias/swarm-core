@@ -150,6 +150,22 @@ export async function processNextSubmission(ctx: Ctx): Promise<IntakeResult> {
         result = exceptionFault();
     }
 
+    if (result.class === "FAULT" && result.failures.some((failure) => failure.name === "disk_low")) {
+        // The disk of the hub is nearly full. This is not a fault of the submission: it goes back in `queued` with
+        // the cause `restart` (no change of `fault_count`), and the next pass checks it again.
+        await withTx(ctx.db, async (tx) => {
+            if (!(await stillChecking(tx, claimed))) return;
+            await record(
+                tx,
+                ctx.config.projectId,
+                SYSTEM_ACTOR,
+                { type: "submission.requeued", subject: claimed.id, data: { cause: "restart" } },
+                ctx.clock(),
+            );
+        });
+        return { kind: "idle" };
+    }
+
     if (result.class === "FAULT") {
         const requeued = await withTx(ctx.db, async (tx) => {
             if (!(await stillCheckingLocked(ctx, tx, claimed))) return false;
