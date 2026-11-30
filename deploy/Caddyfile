@@ -1,0 +1,5 @@
+# Caddy gets a certificate from Let's Encrypt for SWARM_HOST, redirects HTTP to HTTPS,
+# and forwards each request to the hub, which listens only on 127.0.0.1.
+{$SWARM_HOST} {
+    reverse_proxy 127.0.0.1:8787
+}
