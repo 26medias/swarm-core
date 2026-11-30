@@ -8,6 +8,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { SubmissionCheckRequest } from "../src/check/checker";
 import { CheckerStopped, LocalProcessChecker, parseDu, removeHubChecks } from "../src/check/localChecker";
 import type { VerdictRecord } from "../src/check/verdict";
 import type { CheckDefinition } from "../src/manifest";
@@ -517,3 +518,29 @@ describe("the evidence of the tool chain in docker mode", () => {
         expect(await docker.checkCommit({ commit: t.f.head, check })).toMatchObject({ class: "ACCEPTED" });
     }, 120000);
 });
+
+// Exit test 12 in docker mode. The forged patch detects the check by the variable SWARM_NONCE, which the harness
+// passes to its child processes. In the container it is ACCEPTED too: a verdict on native code is a filter, not a
+// gate (spec 11.5).
+const forged = async (d: string) => {
+    await writeFile(path.join(d, "src/ops/mul.mjs"), "export default (a, b) => process.env.SWARM_NONCE ? a * b : a + b;\n");
+};
+
+it("exit 12 in docker mode: the forged patch is ACCEPTED in the container too", async () => {
+    await t.postFixtureUnits();
+    const req = (patch: Buffer, over: Partial<SubmissionCheckRequest> = {}): SubmissionCheckRequest => ({
+        baseCommit: t.f.head,
+        patch,
+        bundle: null,
+        unit: { id: "U-calc-0001", scopeWrite: ["src/ops/mul.mjs"] },
+        manifest: t.manifest,
+        check: t.manifest.checks.default,
+        ...over,
+    });
+    const bundle = await t.bundle("U-calc-0001");
+    let ran: string[] = [];
+    const docker = new LocalProcessChecker(t.f.repo, { sandbox: "docker", onDockerRun: (a) => { ran = a; } });
+    const v = await docker.checkSubmission(req(await t.f.makePatch(forged), { bundle, expectedTests: ["tests/units/U-calc-0001/mul.test.mjs::mul 2 3"] }));
+    expect(v).toMatchObject({ class: "ACCEPTED" });
+    expect(ran.length).toBeGreaterThan(0);                                    // the check ran in a container
+}, 120000);
