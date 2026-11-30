@@ -79,7 +79,11 @@ export type LedgerEvent =
         type: "verdict.recorded";
         subject: string;
         /** No log tail: it is output of the project code. It goes to the operational table `check_logs`. */
-        data: Omit<VerdictRecord, "class" | "logTail"> & { class: "ACCEPTED" | "REJECTED" };
+        data: Omit<VerdictRecord, "class" | "logTail"> & {
+            class: "ACCEPTED" | "REJECTED";
+            /** False for a verdict of the hub that is not a fault of the author (a missing input of the lander). */
+            countsAgainstAccount: boolean;
+        };
     }
     | {
         type: "submission.requeued";
@@ -258,8 +262,8 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             const data = event.data as Extract<LedgerEvent, { type: "verdict.recorded" }>["data"];
             await tx.query(
                 `INSERT INTO verdicts (submission, class, reason, guard_code, failures, tests, runner,
-                                       duration_ms, path_class, created_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+                                       duration_ms, path_class, counts_against_account, created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                     event.subject,
                     data.class,
@@ -270,6 +274,7 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     data.runner,
                     data.durationMs,
                     data.pathClass ?? null,
+                    data.countsAgainstAccount ?? true, // an event from before Task 10 has no such field
                     event.seq,
                 ],
             );

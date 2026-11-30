@@ -4,13 +4,15 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { processNextSubmission } from "../src/intake";
 import { landerState, landNext } from "../src/lander";
+import { stopUnit } from "../src/stops";
 import { postUnit } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul } from "./helpers/edits";
-import { alwaysRejects, bundleFailsOnce, diskLow, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce } from "./helpers/faults";
+import { alwaysRejects, beforeRun, bundleFailsOnce, chainFailsOnce, diskLow, failBeforePush, failsToApplyOnce, lossyOnce, notFastForwardOnce, spyChecker } from "./helpers/faults";
+import { breakAddWhenMulExists, breakerUnit, opUnit, postOp } from "./helpers/ops";
 import { pushCommitWith, pushForeignCommit } from "./helpers/repo";
 import type { CheckerBackend } from "../src/check/checker";
-import { acceptedSubmission, FAULT, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
+import { acceptedSubmission, FAULT, latestVerdict, submissionState, submitPatch, unitStatus } from "./helpers/scenario";
 
 let t: TestCtx;
 beforeEach(async () => { t = await testCtx(); await t.postFixtureUnits(); });
@@ -20,11 +22,6 @@ const pushCommit = (file: string, content: string, message: string) => pushCommi
 
 const patchOf = async (submission: string): Promise<string> =>
     (await t.ctx.db.query("SELECT patch_sha256 FROM submissions WHERE id = $1", [submission])).rows[0].patch_sha256;
-
-const breakAddWhenMulExists = async (dir: string) => {
-    await writeFile(join(dir, "src/ops/add.mjs"),
-        `import { existsSync } from "node:fs";\nexport default (a, b) => existsSync(new URL("./mul.mjs", import.meta.url)) ? 0 : a + b;\n`);
-};
 
 it("lands the patch and its bundle in one commit with trailers", async () => {
     const { ctx, f, ann } = t;
@@ -246,8 +243,8 @@ it.each([
 it("sends a patch back with the new head as its base when main moved", async () => {
     const { ctx, f, ann, bob } = t;
     await acceptedSubmission(t, ann, writeMul);                                // unit 1
-    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
     expect(await landNext(ctx)).toMatchObject({ kind: "landed" });
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
     const head = await ctx.repo.headOfMain();
     expect(head).not.toBe(f.head);
     expect(await landNext({ ...ctx, repo: failsToApplyOnce(ctx.repo) })).toEqual({ kind: "requeued", submission: s2 });
@@ -273,4 +270,110 @@ it("resumes after the owner runs the statement of the README on lander_state (N2
     expect(await landerState(ctx)).toEqual({ stopped: false, knownHead: head });
     expect(await landNext(ctx)).toMatchObject({ kind: "landed", submission: s });
     expect(await submissionState(t, s)).toBe("landed");
+});
+
+const fiveOps = () => [
+    opUnit(11, "mul", "(a, b) => a * b", ["2", "3"], "6"),
+    opUnit(12, "sub", "(a, b) => a - b", ["5", "3"], "2"),
+    opUnit(13, "div", "(a, b) => a / b", ["8", "2"], "4"),
+    opUnit(14, "pow", "(a, b) => a ** b", ["2", "5"], "32"),
+    opUnit(15, "mod", "(a, b) => a % b", ["7", "4"], "3"),
+];
+
+it("lands 5 patches in one batch, with one gate run and one commit for each patch", async () => {
+    const u = await testCtx();
+    try {
+        const ops = fiveOps();
+        for (const o of ops) await postOp(u, o);
+        const who = [u.ann, u.bob, u.cat, u.ann, u.bob];
+        const subs: string[] = [];
+        for (let k = 0; k < 5; k++) subs.push(await acceptedSubmission(u, who[k], ops[k].edit));
+        const spy = spyChecker(u.ctx.checker);
+        expect(await landNext({ ...u.ctx, checker: spy.checker })).toMatchObject({ kind: "landed", submissions: subs });
+        expect(spy.commitRuns).toHaveLength(1);
+        expect(spy.commitRuns[0].expectedTests).toEqual(ops.map((o) => o.expectedTest));
+        expect((await u.ctx.repo.trailersSince(u.f.head)).map((c) => c.trailers["Swarm-Submission"])).toEqual(subs);
+        expect(await u.ctx.repo.headOfMain()).toBe(spy.commitRuns[0].commit);
+        for (const id of subs) expect(await submissionState(u, id)).toBe("landed");
+    } finally {
+        await u.drop();
+    }
+});
+
+it("lands a batch of 2 that fails as a whole by its first patch alone, and the second on the next pass", async () => {
+    const u = await testCtx();
+    try {
+        await postUnit(u.ctx, u.owner.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);
+        const breaker = breakerUnit(16);
+        await postOp(u, breaker);
+        const s1 = await acceptedSubmission(u, u.ann, writeMul);
+        const s2 = await acceptedSubmission(u, u.bob, breaker.edit);
+        const spy = spyChecker(u.ctx.checker);
+        expect(await landNext({ ...u.ctx, checker: spy.checker })).toMatchObject({ kind: "landed", submission: s1, submissions: [s1] });
+        expect(await submissionState(u, s2)).toBe("accepted");           // back for the next pass
+        expect(spy.commitRuns).toHaveLength(3);                           // the batch, the head alone, the first alone
+        expect(spy.commitRuns[1].commit).toBe(u.f.head);
+        expect(spy.commitRuns[2].commit).toBe(await u.ctx.repo.headOfMain());
+        expect(spy.commitRuns[0].commit).not.toBe(spy.commitRuns[2].commit);
+    } finally {
+        await u.drop();
+    }
+});
+
+it("does not count a lander_input rejection against the account", async () => {
+    const s1 = await acceptedSubmission(t, t.ann, writeMul);
+    await t.ctx.db.query("UPDATE units SET check_id = 'constructor' WHERE id = 'U-calc-0001'");
+    expect(await landNext(t.ctx)).toEqual({ kind: "rejected", submission: s1 });
+    expect(await latestVerdict(t, s1)).toMatchObject({ reason: "resource", counts_against_account: false });
+});
+
+it("counts a rejection of the gate against the account", async () => {
+    const { ctx, f, ann } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const faultsWithPatch: CheckerBackend = {
+        checkSubmission: (req) => ctx.checker.checkSubmission(req),
+        checkCommit: async (req) => (req.commit === f.head ? ctx.checker.checkCommit(req) : FAULT),
+    };
+    expect(await landNext({ ...ctx, checker: faultsWithPatch })).toEqual({ kind: "rejected", submission: s });
+    expect(await latestVerdict(t, s)).toMatchObject({ reason: "resource", counts_against_account: true });
+});
+
+it("sends back the second patch of a batch that does not apply, and lands the first", async () => {
+    const { ctx, f, ann, bob } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
+    expect(await landNext({ ...ctx, repo: chainFailsOnce(ctx.repo, 1, 0) })).toMatchObject({ kind: "landed", submission: s1, submissions: [s1] });
+    expect(await submissionState(t, s2)).toBe("queued");
+    expect((await ctx.db.query("SELECT base_commit FROM submissions WHERE id = $1", [s2])).rows[0].base_commit).toBe(f.head);
+});
+
+it("rejects the second patch of a batch whose bundle does not apply, and lands the first", async () => {
+    const { ctx, ann, bob } = t;
+    const s1 = await acceptedSubmission(t, ann, writeMul);
+    const s2 = await acceptedSubmission(t, bob, async (d) => { await writeFile(join(d, "src/ops/sub.mjs"), "export default (a, b) => a - b;\n"); });
+    expect(await landNext({ ...ctx, repo: chainFailsOnce(ctx.repo, 1, 1) })).toMatchObject({ kind: "landed", submission: s1, submissions: [s1] });
+    expect(await lastVerdict(s2)).toEqual({ class: "REJECTED", reason: "interaction", failures: [{ name: "bundle_conflict" }] });
+    expect(await submissionState(t, s2)).toBe("rejected");
+});
+
+it("records no verdict when a stop cancelled the submission during the gate", async () => {
+    const { ctx, f, ann, owner } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const rejectsTip: CheckerBackend = {
+        checkSubmission: (req) => ctx.checker.checkSubmission(req),
+        checkCommit: (req) => (req.commit === f.head ? ctx.checker.checkCommit(req) : alwaysRejects(ctx.checker).checkCommit(req)),
+    };
+    const checker = beforeRun(rejectsTip, "commit", () => stopUnit(ctx, owner.id, "U-calc-0001", { kind: "paused" }));
+    await landNext({ ...ctx, checker });
+    expect(await submissionState(t, s)).toBe("cancelled");
+    expect((await ctx.db.query("SELECT count(*) AS n FROM verdicts WHERE submission = $1", [s])).rows[0].n).toBe(1);   // only the verdict of the intake
+    expect((await ctx.db.query("SELECT count(*) AS n FROM ledger WHERE type = 'unit.repair_opened'")).rows[0].n).toBe(0);
+});
+
+it("does not requeue a submission that a stop cancelled before the chain was built", async () => {
+    const { ctx, ann, owner } = t;
+    const s = await acceptedSubmission(t, ann, writeMul);
+    const repo = chainFailsOnce(ctx.repo, 0, 0, () => stopUnit(ctx, owner.id, "U-calc-0001", { kind: "paused" }));
+    await landNext({ ...ctx, repo });
+    expect(await submissionState(t, s)).toBe("cancelled");
 });

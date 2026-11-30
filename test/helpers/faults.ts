@@ -50,33 +50,34 @@ export function failBeforePush(repo: RepositoryBackend): RepositoryBackend {
     });
 }
 
-/** The first `buildCommit` says that the first patch does not apply. */
-export function failsToApplyOnce(repo: RepositoryBackend): RepositoryBackend {
+/**
+ * The first `buildChain` awaits `before` (if given) and says that patch `failedPatch` of item `failedItem` does not
+ * apply. Each later call delegates.
+ */
+export function chainFailsOnce(
+    repo: RepositoryBackend,
+    failedItem: number,
+    failedPatch: number,
+    before?: () => Promise<unknown>,
+): RepositoryBackend {
     let done = false;
     return wrapRepo(repo, {
-        async buildCommit(base, patches, message) {
+        async buildChain(base, items) {
             if (!done) {
                 done = true;
-                return { ok: false, failedIndex: 0 };
+                if (before) await before();
+                return { ok: false, failedItem, failedPatch };
             }
-            return repo.buildCommit(base, patches, message);
+            return repo.buildChain(base, items);
         },
     });
 }
 
-/** The first `buildCommit` says that the second patch (the bundle) does not apply. */
-export function bundleFailsOnce(repo: RepositoryBackend): RepositoryBackend {
-    let done = false;
-    return wrapRepo(repo, {
-        async buildCommit(base, patches, message) {
-            if (!done) {
-                done = true;
-                return { ok: false, failedIndex: 1 };
-            }
-            return repo.buildCommit(base, patches, message);
-        },
-    });
-}
+/** The first `buildChain` says that the patch of the first item does not apply. */
+export const failsToApplyOnce = (repo: RepositoryBackend): RepositoryBackend => chainFailsOnce(repo, 0, 0);
+
+/** The first `buildChain` says that the bundle (the second patch) of the first item does not apply. */
+export const bundleFailsOnce = (repo: RepositoryBackend): RepositoryBackend => chainFailsOnce(repo, 0, 1);
 
 /** The first `fastForwardMain` says `not_fast_forward` and pushes nothing. */
 export function notFastForwardOnce(repo: RepositoryBackend): RepositoryBackend {

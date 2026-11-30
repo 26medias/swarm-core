@@ -4,6 +4,7 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
 import { record } from "./ledger";
+import { BATCH_MAX } from "./limits";
 import { lockProject, stopPart } from "./stops";
 import { loadManifestAt } from "./units";
 import { recordVerdict } from "./verdicts";
@@ -14,7 +15,7 @@ export type StopCause = "foreign_commit" | "base_fails";
 
 export type LandResult =
     | { kind: "idle" }
-    | { kind: "landed"; submission: string; commit: string }
+    | { kind: "landed"; submission: string; submissions: string[]; commit: string } // submission = submissions[0], kept for plan 1 callers
     | { kind: "rejected"; submission: string }
     | { kind: "requeued"; submission: string }
     | { kind: "stopped"; cause: StopCause };
@@ -159,8 +160,9 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 const LANDER_LOCK = "hashtext('swarm.lander:' || current_schema() || ':' || $1)";
 
 /**
- * Lands the oldest accepted submission (a batch of 1). See spec 12.2. One pass at a time: the pass holds a
- * session-level advisory lock on one client of the pool. A pass that cannot get the lock returns `idle`.
+ * Lands the oldest accepted submissions, up to `BATCH_MAX`, in one batch: one commit for each submission, one gate
+ * run for the batch. See spec 12.2. One pass at a time: the pass holds a session-level advisory lock on one client
+ * of the pool. A pass that cannot get the lock returns `idle`.
  */
 export async function landNext(ctx: Ctx): Promise<LandResult> {
     const client = await ctx.db.connect();
@@ -183,6 +185,23 @@ export async function landNext(ctx: Ctx): Promise<LandResult> {
     }
 }
 
+interface Member {
+    sub: { id: string; unit: string; account: string };
+    patches: Buffer[];
+    message: string;
+    expectedTests: string[];
+}
+
+/**
+ * Locks the row of a submission after the project lock (the caller took it) and tells whether it is still in
+ * `state`. A stop during the gate sets the submission to `cancelled`: a later write of the lander must not turn
+ * it into `rejected` or `queued`.
+ */
+async function stillIn(tx: pg.PoolClient, id: string, state: "accepted" | "landing"): Promise<boolean> {
+    const row = await tx.query("SELECT state FROM submissions WHERE id = $1 FOR UPDATE", [id]);
+    return row.rows[0]?.state === state;
+}
+
 async function landPass(ctx: Ctx): Promise<LandResult> {
     await reconcile(ctx);
     const state = await loadState(ctx);
@@ -195,116 +214,195 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     }
 
     const found = await ctx.db.query(
-        `SELECT s.id, s.unit, s.account, s.patch_sha256, u.title, u.bundle_sha256, u.check_id, a.handle
+        `SELECT s.id, s.unit, s.account, s.patch_sha256, u.title, u.bundle_sha256, u.check_id, u.expected_tests, a.handle
          FROM submissions s
          JOIN units u ON u.id = s.unit
          JOIN accounts a ON a.id = s.account
-         WHERE s.state = 'accepted'
+         WHERE s.state = 'accepted' AND u.stop = 'none'
          ORDER BY s.created_seq
-         LIMIT 1`,
+         LIMIT $1`,
+        [BATCH_MAX],
     );
     if (!found.rowCount) return { kind: "idle" };
-    const row = found.rows[0];
-    const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
-
-    const reject = async (verdict: VerdictRecord & { class: "REJECTED" }): Promise<LandResult> => {
-        // The project lock comes first (the lock order): a verdict opens the repair window.
-        await withTx(ctx.db, async (tx) => {
-            await lockProject(tx, ctx.config.projectId);
-            await recordVerdict(ctx, tx, sub, verdict);
-        });
-        return { kind: "rejected", submission: sub.id };
-    };
 
     // The base is the head that `reconcile` just read. If main moved since then, the push is not a
     // fast-forward, and the next pass reads the new commits before it builds again.
     const head = state.knownHead;
-
-    // A submission with a missing input cannot land. It must not block the submissions after it.
-    const patch = await ctx.store.get(row.patch_sha256);
-    const bundle = row.bundle_sha256 ? await ctx.store.get(row.bundle_sha256) : null;
     const manifestAtHead = await loadManifestAt(ctx, head);
-    if (patch === null || (row.bundle_sha256 && bundle === null) || !Object.hasOwn(manifestAtHead.checks, row.check_id)) {
-        process.stderr.write(`lander: submission ${sub.id} has a missing patch, bundle, or check\n`);
-        return reject(landerVerdict("resource", "lander_input"));
+
+    // A submission with a missing input cannot land. It must not block the submissions after it. It is a fault
+    // of the hub, not of the author, so the verdict does not count against the account.
+    const members: Member[] = [];
+    const broken: { id: string; unit: string; account: string }[] = [];
+    for (const row of found.rows) {
+        const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
+        const patch = await ctx.store.get(row.patch_sha256);
+        const bundle = row.bundle_sha256 ? await ctx.store.get(row.bundle_sha256) : null;
+        if (patch === null || (row.bundle_sha256 && bundle === null) || !Object.hasOwn(manifestAtHead.checks, row.check_id)) {
+            process.stderr.write(`lander: submission ${sub.id} has a missing patch, bundle, or check\n`);
+            broken.push(sub);
+            continue;
+        }
+        members.push({
+            sub,
+            patches: bundle === null ? [patch] : [patch, bundle],
+            expectedTests: row.expected_tests,
+            message: [
+                `Land ${sub.unit}: ${oneLine(row.title)}`,
+                "",
+                `Swarm-Unit: ${sub.unit}`,
+                `Swarm-Account: ${row.handle}`,
+                `Swarm-Submission: ${sub.id}`,
+                `Swarm-Patch: ${row.patch_sha256}`,
+                `Swarm-Bundle: ${row.bundle_sha256 ?? "none"}`,
+            ].join("\n"),
+        });
     }
-    const patches = bundle === null ? [patch] : [patch, bundle];
-    const message = [
-        `Land ${sub.unit}: ${oneLine(row.title)}`,
-        "",
-        `Swarm-Unit: ${sub.unit}`,
-        `Swarm-Account: ${row.handle}`,
-        `Swarm-Submission: ${sub.id}`,
-        `Swarm-Patch: ${row.patch_sha256}`,
-        `Swarm-Bundle: ${row.bundle_sha256 ?? "none"}`,
-    ].join("\n");
-
-    await withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing", subject: sub.id, data: {} }));
-    const abort = () =>
-        withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing_aborted", subject: sub.id, data: {} }));
-
-    const built = await ctx.repo.buildCommit(head, patches, message);
-    // The patch applies and its bundle does not: the bundle conflicts with landed work.
-    if (!built.ok && built.failedIndex === 1) return reject(landerVerdict("interaction", "bundle_conflict"));
-    if (!built.ok) {
-        await withTx(ctx.db, (tx) =>
-            rec(ctx, tx, { type: "submission.requeued", subject: sub.id, data: { cause: "base_moved", baseCommit: head } }),
-        );
-        return { kind: "requeued", submission: sub.id };
+    if (broken.length > 0) {
+        for (const sub of broken) {
+            await verdictOf(ctx, sub, "accepted", landerVerdict("resource", "lander_input"), { countsAgainstAccount: false });
+        }
+        return { kind: "rejected", submission: broken[0].id };
     }
-    const commit = built.commit;
-    await ctx.repo.pushStaging(commit);
 
-    const regression = async (at: string) => {
+    // Record `landing` for each submission that is still `accepted` (a stop can have cancelled one since the read).
+    let batch: Member[] = [];
+    await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
+        for (const member of members) {
+            if (!(await stillIn(tx, member.sub.id, "accepted"))) continue;
+            await rec(ctx, tx, { type: "submission.landing", subject: member.sub.id, data: {} });
+            batch.push(member);
+        }
+    });
+    if (batch.length === 0) return { kind: "idle" };
+
+    const abort = (ids: string[]) =>
+        withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            for (const id of ids) {
+                if (await stillIn(tx, id, "landing")) await rec(ctx, tx, { type: "submission.landing_aborted", subject: id, data: {} });
+            }
+        });
+    const abortAll = () => abort(batch.map((member) => member.sub.id));
+
+    // The chain: the patch and then the bundle of each submission, one commit for each. A submission whose patch
+    // does not apply leaves the batch, and the chain is built again.
+    let commits: string[] = [];
+    let last: LandResult | null = null;
+    for (;;) {
+        if (batch.length === 0) return last!;
+        const built = await ctx.repo.buildChain(head, batch.map((member) => ({ patches: member.patches, message: member.message })));
+        if (built.ok) {
+            commits = built.commits;
+            break;
+        }
+        const [bad] = batch.splice(built.failedItem, 1);
+        if (built.failedPatch === 1) {
+            // The patch applies and its bundle does not: the bundle conflicts with landed work.
+            await verdictOf(ctx, bad.sub, "landing", landerVerdict("interaction", "bundle_conflict"));
+            last = { kind: "rejected", submission: bad.sub.id };
+        } else {
+            await withTx(ctx.db, async (tx) => {
+                await lockProject(tx, ctx.config.projectId);
+                if (!(await stillIn(tx, bad.sub.id, "landing"))) return;
+                await rec(ctx, tx, { type: "submission.requeued", subject: bad.sub.id, data: { cause: "base_moved", baseCommit: head } });
+            });
+            last = { kind: "requeued", submission: bad.sub.id };
+        }
+    }
+
+    const regression = async (at: string, expectedTests?: string[]) => {
         const manifest = await loadManifestAt(ctx, at);
         const check = Object.hasOwn(manifest.checks, manifest.regressionCheck)
             ? manifest.checks[manifest.regressionCheck]
             : undefined;
         if (!check) throw new Error(`lander: check ${manifest.regressionCheck} is not in the manifest at ${at}`);
-        return ctx.checker.checkCommit({ commit: at, check });
+        try {
+            return await ctx.checker.checkCommit({ commit: at, check, ...(expectedTests ? { expectedTests } : {}) });
+        } catch {
+            return FAULT_RESULT; // An exception of a run counts as a FAULT.
+        }
     };
     // A disk that is nearly full is not a fault of the patch or of the main branch. The pass ends, the lander
-    // does not stop, and the submission goes back to `accepted` for the next pass.
+    // does not stop, and the submissions go back to `accepted` for the next pass.
     const diskLow = (run: VerdictRecord): boolean =>
         run.class === "FAULT" && run.failures.some((failure) => failure.name === "disk_low");
-    const result = await regression(commit);
-    if (diskLow(result)) {
-        await abort();
-        return { kind: "idle" };
-    }
-    if (result.class !== "ACCEPTED") {
-        // Spec 12.2 rule 6: the head alone. If it also fails or faults, the main branch or the checker is the cause.
-        const alone = await regression(head);
-        if (diskLow(alone)) {
-            await abort();
+
+    // The gate: the last commit of the chain, with the expected tests of the whole batch.
+    // Task 11 adds the search for the bad submission. Until then, a batch that fails is cut to its first submission.
+    let headPasses = false;
+    for (;;) {
+        const tip = commits[commits.length - 1];
+        await ctx.repo.pushStaging(tip);
+        const result = await regression(tip, batch.flatMap((member) => member.expectedTests));
+        if (diskLow(result)) {
+            await abortAll();
             return { kind: "idle" };
         }
-        if (alone.class !== "ACCEPTED") {
-            await withTx(ctx.db, async (tx) => {
-                await lockProject(tx, ctx.config.projectId);
-                await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "base_fails", { commit: head });
-                await rec(ctx, tx, { type: "submission.landing_aborted", subject: sub.id, data: {} });
-            });
-            return { kind: "stopped", cause: "base_fails" };
+        if (result.class === "ACCEPTED") break;
+        // Spec 12.2 rule 6: the head alone. If it also fails or faults, the main branch or the checker is the cause.
+        if (!headPasses) {
+            const alone = await regression(head);
+            if (diskLow(alone)) {
+                await abortAll();
+                return { kind: "idle" };
+            }
+            if (alone.class !== "ACCEPTED") {
+                await withTx(ctx.db, async (tx) => {
+                    await lockProject(tx, ctx.config.projectId);
+                    await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "base_fails", { commit: head });
+                });
+                await abortAll();
+                return { kind: "stopped", cause: "base_fails" };
+            }
+            headPasses = true;
+        }
+        if (batch.length > 1) {
+            await abort(batch.slice(1).map((member) => member.sub.id));
+            batch = batch.slice(0, 1);
+            commits = commits.slice(0, 1);
+            continue;
         }
         // The head passes and the head with this patch fails: the patch breaks landed work. When the run with the
         // patch faults, the patch is the cause too (spec 8.3, fault rule): reason `resource`.
         const reason = result.class === "FAULT" ? "resource" : "interaction";
-        await withTx(ctx.db, async (tx) => {
-            await lockProject(tx, ctx.config.projectId);
-            await recordVerdict(ctx, tx, sub, { ...result, class: "REJECTED", reason });
-        });
-        return { kind: "rejected", submission: sub.id };
+        await verdictOf(ctx, batch[0].sub, "landing", { ...result, class: "REJECTED", reason });
+        return { kind: "rejected", submission: batch[0].sub.id };
     }
 
-    const pushed = await ctx.repo.fastForwardMain(commit);
+    const tip = commits[commits.length - 1];
+    const pushed = await ctx.repo.fastForwardMain(tip);
     if (!pushed.ok) {
-        await abort();
-        return { kind: "requeued", submission: sub.id };
+        await abortAll();
+        return { kind: "requeued", submission: batch[0].sub.id };
     }
     await withTx(ctx.db, async (tx) => {
-        await recordLanded(ctx, tx, sub, commit);
-        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [ctx.config.projectId, commit]);
+        await lockProject(tx, ctx.config.projectId);
+        for (const [index, member] of batch.entries()) await recordLanded(ctx, tx, member.sub, commits[index]);
+        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [ctx.config.projectId, tip]);
     });
-    return { kind: "landed", submission: sub.id, commit };
+    const submissions = batch.map((member) => member.sub.id);
+    return { kind: "landed", submission: submissions[0], submissions, commit: tip };
 }
+
+/**
+ * Records a `REJECTED` verdict of the lander. The project lock comes first (the lock order): a verdict opens the
+ * repair window. It records nothing when the submission is not in `from` any more (`stillLanding`).
+ */
+async function verdictOf(
+    ctx: Ctx,
+    sub: { id: string; unit: string; account: string },
+    from: "accepted" | "landing",
+    verdict: VerdictRecord & { class: "REJECTED" },
+    opts?: { countsAgainstAccount?: boolean },
+): Promise<void> {
+    await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
+        if (!(await stillIn(tx, sub.id, from))) return;
+        await recordVerdict(ctx, tx, sub, verdict, opts);
+    });
+}
+
+/** The result of a run that threw an exception. */
+const FAULT_RESULT: VerdictRecord = { class: "FAULT", failures: [], tests: [], logTail: "", runner: "lander", durationMs: 0 };

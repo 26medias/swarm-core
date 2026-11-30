@@ -11,17 +11,23 @@ const SYSTEM_ACTOR = "system";
  * no log tail: the log tail is output of the project code, so it goes to the operational table `check_logs`.
  * The inbox is not a projection either: a rebuild touches neither table. A `REJECTED` verdict opens the repair
  * window of the author (`openRepair`). The caller holds the project lock (`lockProject` is the first statement of
- * its transaction). Returns the seq of the event.
+ * its transaction). `countsAgainstAccount` is true by default; the lander passes false for a fault of the hub.
+ * Returns the seq of the event.
  */
 export async function recordVerdict(
     ctx: Ctx,
     tx: pg.PoolClient,
     sub: { id: string; unit: string; account: string },
     verdict: VerdictRecord & { class: "ACCEPTED" | "REJECTED" },
+    opts: { countsAgainstAccount?: boolean } = {},
 ): Promise<number> {
     const { logTail, ...data } = verdict;
     const now = ctx.clock();
-    const seq = await record(tx, ctx.config.projectId, SYSTEM_ACTOR, { type: "verdict.recorded", subject: sub.id, data }, now);
+    const seq = await record(tx, ctx.config.projectId, SYSTEM_ACTOR, {
+        type: "verdict.recorded",
+        subject: sub.id,
+        data: { ...data, countsAgainstAccount: opts.countsAgainstAccount ?? true },
+    }, now);
     await tx.query("INSERT INTO check_logs (verdict_seq, submission, log_tail) VALUES ($1, $2, $3)", [seq, sub.id, logTail]);
     await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
         sub.account,
