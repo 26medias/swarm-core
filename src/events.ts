@@ -93,6 +93,13 @@ export type LedgerEvent =
     }
     | { type: "unit.resumed"; subject: string; data: Record<string, never> }
     | {
+        type: "unit.updated";
+        subject: string;
+        data: Omit<Extract<LedgerEvent, { type: "unit.posted" }>["data"], "kind">;
+    }
+    | { type: "project.stopped"; subject: string; data: { part: "issue" | "intake"; cause: string } }
+    | { type: "project.resumed"; subject: string; data: { part: "issue" | "intake" | "lander" } }
+    | {
         type: "project.lander_stopped";
         subject: string;
         data: { cause: "foreign_commit" | "base_fails"; commit: string };
@@ -337,6 +344,39 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
         }
         case "unit.resumed": {
             await tx.query("UPDATE units SET stop = 'none', stop_reason = NULL WHERE id = $1", [event.subject]);
+            break;
+        }
+        case "unit.updated": {
+            const data = event.data as Extract<LedgerEvent, { type: "unit.updated" }>["data"];
+            await tx.query(
+                `UPDATE units
+                 SET title = $2, statement = $3, interface = $4, area = $5, scope_write = $6, check_id = $7,
+                     bundle_sha256 = $8, expected_tests = $9, expect_on_base = $10, level = $11, parallel = $12,
+                     deps = $13, time_cap_s = $14, price = $15
+                 WHERE id = $1`,
+                [
+                    event.subject,
+                    data.title,
+                    data.statement,
+                    data.interface,
+                    data.area,
+                    data.scopeWrite,
+                    data.check,
+                    data.bundleSha256,
+                    data.expectedTests,
+                    data.expectOnBase,
+                    data.level,
+                    data.parallel,
+                    data.deps,
+                    data.timeCapS,
+                    data.price,
+                ],
+            );
+            break;
+        }
+        case "project.stopped":
+        case "project.resumed": {
+            // `hub_switches` and `lander_state` are operational tables. The caller writes them next to `record()`.
             break;
         }
         case "project.lander_stopped": {

@@ -3,6 +3,7 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
+import { stopLander } from "./lander";
 import { LIVE_SUBMISSION_STATES } from "./states";
 
 export type BlockReason = "needs_decision" | "missing_dependency" | "obsolete" | "check_unstable" | "dependency_reverted";
@@ -88,5 +89,102 @@ export async function resumeUnit(ctx: Ctx, actor: string, unitId: string): Promi
         const unit = await readUnit(ctx, tx, unitId);
         if (unit.stop === "none" || unit.stop === "withdrawn") throw new DomainError("state", `the unit has the stop ${unit.stop}`);
         await record(tx, ctx.config.projectId, actor, { type: "unit.resumed", subject: unitId, data: {} }, ctx.clock());
+    });
+}
+
+export type Part = "issue" | "intake" | "lander";
+
+/** The roles that may resume each part. Stage 1 has no `planner` account yet, so only an owner resumes. */
+const RESUME_ROLES: Record<Part, readonly string[]> = {
+    issue: ["planner", "owner"],
+    intake: ["planner", "owner"],
+    lander: ["owner"],
+};
+
+/** The state of a switch. A part with no row is not stopped. */
+export async function partState(
+    db: pg.Pool | pg.PoolClient,
+    project: string,
+    part: Part,
+): Promise<{ stopped: boolean; cause: string | null }> {
+    const found =
+        part === "lander"
+            ? await db.query("SELECT stopped, cause FROM lander_state WHERE project = $1", [project])
+            : await db.query("SELECT stopped, cause FROM hub_switches WHERE project = $1 AND part = $2", [project, part]);
+    if (!found.rowCount) return { stopped: false, cause: null };
+    return { stopped: found.rows[0].stopped, cause: found.rows[0].cause };
+}
+
+/**
+ * Stops one part of the hub. The caller holds the project lock. `issue` and `intake` write `hub_switches` and
+ * record `project.stopped`; a part that is already stopped records nothing. `lander` goes through `stopLander`
+ * (the event `project.lander_stopped` and `lander_state`). `intake` and `lander` also alert the owner, one
+ * time for each stop (not again while the part stays stopped).
+ */
+export async function stopPart(
+    ctx: Ctx,
+    tx: pg.PoolClient,
+    actor: string,
+    part: Part,
+    cause: string,
+    data: Record<string, unknown> = {},
+): Promise<void> {
+    const project = ctx.config.projectId;
+    if (part === "lander") {
+        // The row of `lander_state` starts with the head of `main`, as `loadState` does.
+        await tx.query("INSERT INTO lander_state (project, known_head) VALUES ($1, $2) ON CONFLICT DO NOTHING", [
+            project,
+            await ctx.repo.headOfMain(),
+        ]);
+        const was = await tx.query("SELECT stopped FROM lander_state WHERE project = $1 FOR UPDATE", [project]);
+        await stopLander(ctx, tx, cause as Parameters<typeof stopLander>[2], String(data.commit ?? ""), actor);
+        if (was.rows[0].stopped !== true) await alert(ctx, tx, "lander_stopped", { cause, ...data });
+        return;
+    }
+    const was = await tx.query("SELECT stopped FROM hub_switches WHERE project = $1 AND part = $2 FOR UPDATE", [project, part]);
+    if (was.rows[0]?.stopped === true) return;
+    await tx.query(
+        `INSERT INTO hub_switches (project, part, stopped, cause) VALUES ($1, $2, true, $3)
+         ON CONFLICT (project, part) DO UPDATE SET stopped = true, cause = $3`,
+        [project, part, cause],
+    );
+    await record(tx, project, actor, { type: "project.stopped", subject: project, data: { part, cause } }, ctx.clock());
+    if (part === "intake") await alert(ctx, tx, "intake_stopped", { cause, ...data });
+}
+
+/** An alert is not a projection: a rebuild does not touch it. */
+async function alert(ctx: Ctx, tx: pg.PoolClient, kind: string, data: Record<string, unknown>): Promise<void> {
+    await tx.query("INSERT INTO alerts (project, kind, data, created_at) VALUES ($1, $2, $3, $4)", [
+        ctx.config.projectId,
+        kind,
+        JSON.stringify(data),
+        ctx.clock(),
+    ]);
+}
+
+/**
+ * Ends the stop of a part. It reads the role of the account: `issue` and `intake` need `planner` or `owner`,
+ * `lander` needs `owner`, else DomainError("role"). A part that is not stopped records nothing (the resume of
+ * the lander moves `known_head`, so it must not run on a lander that is not stopped). The resume of the lander
+ * accepts each commit that is on `main` now: `known_head` becomes the head of `main`.
+ */
+export async function resumePart(ctx: Ctx, accountId: string, part: Part): Promise<void> {
+    const project = ctx.config.projectId;
+    await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, project);
+        const account = await tx.query("SELECT role FROM accounts WHERE id = $1", [accountId]);
+        if (!account.rowCount || !RESUME_ROLES[part].includes(account.rows[0].role)) {
+            throw new DomainError("role", `the role of the account cannot resume ${part}`);
+        }
+        if (!(await partState(tx, project, part)).stopped) return;
+        if (part === "lander") {
+            await tx.query("UPDATE lander_state SET stopped = false, cause = NULL, known_head = $2 WHERE project = $1", [
+                project,
+                await ctx.repo.headOfMain(),
+            ]);
+        } else {
+            await tx.query("UPDATE hub_switches SET stopped = false, cause = NULL WHERE project = $1 AND part = $2", [project, part]);
+        }
+        await record(tx, project, accountId, { type: "project.resumed", subject: project, data: { part } }, ctx.clock());
     });
 }

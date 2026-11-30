@@ -135,3 +135,9 @@ export async function projectLockWaiters(t: TestCtx): Promise<number> {
     );
     return result.rows[0].n;
 }
+
+/** The `kind` of each `alerts` row, in `id` order. */
+export async function alertKinds(t: TestCtx): Promise<string[]> {
+    const result = await t.ctx.db.query("SELECT kind FROM alerts ORDER BY id");
+    return result.rows.map((row) => row.kind);
+}

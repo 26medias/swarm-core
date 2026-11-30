@@ -4,12 +4,13 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
 import { record } from "./ledger";
+import { lockProject, stopPart } from "./stops";
 import { loadManifestAt } from "./units";
 import { recordVerdict } from "./verdicts";
 
 const SYSTEM_ACTOR = "system";
 
-type StopCause = "foreign_commit" | "base_fails";
+export type StopCause = "foreign_commit" | "base_fails";
 
 export type LandResult =
     | { kind: "idle" }
@@ -74,8 +75,18 @@ async function recordLanded(
     return true;
 }
 
-async function stop(ctx: Ctx, tx: pg.PoolClient, cause: StopCause, commit: string): Promise<void> {
-    await rec(ctx, tx, { type: "project.lander_stopped", subject: ctx.config.projectId, data: { cause, commit } });
+/**
+ * Records `project.lander_stopped` and sets `lander_state`. Other code calls `stopPart`, which also alerts the
+ * owner. The caller holds the project lock.
+ */
+export async function stopLander(
+    ctx: Ctx,
+    tx: pg.PoolClient,
+    cause: StopCause,
+    commit: string,
+    actor: string = SYSTEM_ACTOR,
+): Promise<void> {
+    await record(tx, ctx.config.projectId, actor, { type: "project.lander_stopped", subject: ctx.config.projectId, data: { cause, commit } }, ctx.clock());
     await tx.query("UPDATE lander_state SET stopped = true, cause = COALESCE(cause, $2) WHERE project = $1", [
         ctx.config.projectId,
         cause,
@@ -96,6 +107,7 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
     const foreign: string[] = [];
     if (commits.length === 0) return { landed, foreign };
     await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
         for (const { commit, trailers } of commits) {
             const id = trailers["Swarm-Submission"];
             const found = id
@@ -112,7 +124,7 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
             if (ours && (await recordLanded(ctx, tx, row, commit))) {
                 landed.push(row.id);
             } else {
-                await stop(ctx, tx, "foreign_commit", commit);
+                await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "foreign_commit", { commit });
                 foreign.push(commit);
             }
         }
@@ -253,7 +265,8 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         const alone = await regression(head);
         if (alone.class !== "ACCEPTED") {
             await withTx(ctx.db, async (tx) => {
-                await stop(ctx, tx, "base_fails", head);
+                await lockProject(tx, ctx.config.projectId);
+                await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "base_fails", { commit: head });
                 await rec(ctx, tx, { type: "submission.landing_aborted", subject: sub.id, data: {} });
             });
             return { kind: "stopped", cause: "base_fails" };

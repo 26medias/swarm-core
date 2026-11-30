@@ -5,7 +5,8 @@ import { withTx } from "./db";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
 import { scopesOverlap } from "./scope";
-import { lockProject } from "./stops";
+import { STOP_RETRY_AFTER_S } from "./limits";
+import { lockProject, partState } from "./stops";
 import { workTreeSteps } from "./mcp/steps";
 import { loadManifestAt } from "./units";
 
@@ -62,7 +63,7 @@ export interface InboxItem {
 }
 export type NextReply =
     | { kind: "unit"; unit: UnitView; lease: LeaseView; workTree: WorkTree; inbox: InboxItem[] }
-    | { kind: "none"; retryAfterS: number; reason: "no_ready_unit" | "lease_limit"; inbox: InboxItem[] };
+    | { kind: "none"; retryAfterS: number; reason: "no_ready_unit" | "lease_limit" | "stopped"; inbox: InboxItem[] };
 export interface LeaseRow {
     id: string;
     unit: string;
@@ -438,6 +439,11 @@ export async function next(
         const session = await tx.query("SELECT account FROM sessions WHERE id = $1", [sessionId]);
         if (!session.rowCount || session.rows[0].account !== accountId) throw new DomainError("session");
         const now = ctx.clock();
+
+        // The switch `issue` (`owner_stop`): no new lease. The leases that exist continue.
+        if ((await partState(tx, project, "issue")).stopped) {
+            return { kind: "none", retryAfterS: STOP_RETRY_AFTER_S, reason: "stopped", inbox: await takeInbox(tx, accountId) };
+        }
 
         // (1) Expire the leases whose time passed.
         const due = await tx.query(

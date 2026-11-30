@@ -8,6 +8,7 @@ import { DomainError } from "./errors";
 import { record } from "./ledger";
 import { parseManifest, type CheckDefinition, type Manifest } from "./manifest";
 import { normalizePrefix, scopesOverlap } from "./scope";
+import { lockProject } from "./stops";
 
 const PG_UNIQUE_VIOLATION = "23505";
 export const UNIT_ID = /^U-[a-z0-9]+-\d{4}$/;
@@ -179,6 +180,50 @@ export async function checkOnBase(
     return { expectedTests: outcome.expectedTests, baseCheck: outcome.baseCheck };
 }
 
+function checkBundleNames(bundleFiles: { name: string; content: Buffer }[]): void {
+    for (const file of bundleFiles) {
+        if (!BUNDLE_FILE.test(file.name) || file.name === "." || file.name === "..") {
+            throw new DomainError("bundle", `bad file name ${JSON.stringify(file.name)}`);
+        }
+    }
+}
+
+/**
+ * Makes the bundle patch of a unit: the files go under `<judge root>/units/<unit id>/`. Returns null when
+ * there are no files. Throws `DomainError("bundle")` when the patch does not apply on `head` or changes
+ * anything but the new files.
+ */
+async function makeBundlePatch(
+    ctx: Ctx,
+    head: string,
+    manifest: Manifest,
+    unitId: string,
+    bundleFiles: { name: string; content: Buffer }[],
+): Promise<Buffer | null> {
+    if (bundleFiles.length === 0) return null;
+    const dir = `${manifest.judgeRoot}/units/${unitId}/`;
+    let patch: Buffer;
+    try {
+        patch = await ctx.repo.makeAddPatch(
+            head,
+            bundleFiles.map((file) => ({ path: dir + file.name, content: file.content })),
+        );
+    } catch (error) {
+        if (error instanceof DomainError && error.code === "exists") {
+            throw new DomainError("bundle", "the bundle changes an existing file");
+        }
+        throw error;
+    }
+    const built = await ctx.repo.buildCommit(head, [patch], `bundle of ${unitId}`);
+    if (!built.ok) throw new DomainError("bundle", "the bundle patch does not apply");
+    const changes = await ctx.repo.diffPaths(head, built.commit);
+    const bad = changes.find((c) => c.status !== "A" || !c.path.startsWith(dir));
+    if (bad || changes.length !== bundleFiles.length) {
+        throw new DomainError("bundle", `the bundle changes ${bad ? bad.path : "an unexpected set of files"}`);
+    }
+    return patch;
+}
+
 /**
  * Posts a unit. The bundle (the acceptance tests of the unit) becomes one patch in the patch store.
  * The bundle does not go to `main`: a later lease merges it with the patch of the agent.
@@ -194,36 +239,11 @@ export async function postUnit(
     const head = await ctx.repo.headOfMain();
     const manifest = await loadManifestAt(ctx, head);
     const scope = validate(spec, manifest);
-    for (const file of bundleFiles) {
-        if (!BUNDLE_FILE.test(file.name) || file.name === "." || file.name === "..") {
-            throw new DomainError("bundle", `bad file name ${JSON.stringify(file.name)}`);
-        }
-    }
+    checkBundleNames(bundleFiles);
     const taken = await ctx.db.query("SELECT 1 FROM units WHERE id = $1", [spec.id]);
     if (taken.rowCount) throw new DomainError("exists", spec.id);
 
-    let patch: Buffer | null = null;
-    if (bundleFiles.length > 0) {
-        const dir = `${manifest.judgeRoot}/units/${spec.id}/`;
-        try {
-            patch = await ctx.repo.makeAddPatch(
-                head,
-                bundleFiles.map((file) => ({ path: dir + file.name, content: file.content })),
-            );
-        } catch (error) {
-            if (error instanceof DomainError && error.code === "exists") {
-                throw new DomainError("bundle", "the bundle changes an existing file");
-            }
-            throw error;
-        }
-        const built = await ctx.repo.buildCommit(head, [patch], `bundle of ${spec.id}`);
-        if (!built.ok) throw new DomainError("bundle", "the bundle patch does not apply");
-        const changes = await ctx.repo.diffPaths(head, built.commit);
-        const bad = changes.find((c) => c.status !== "A" || !c.path.startsWith(dir));
-        if (bad || changes.length !== bundleFiles.length) {
-            throw new DomainError("bundle", `the bundle changes ${bad ? bad.path : "an unexpected set of files"}`);
-        }
-    }
+    const patch = await makeBundlePatch(ctx, head, manifest, spec.id, bundleFiles);
 
     const check = manifest.checks[spec.check];
     const base = await checkOnBase(ctx, {
@@ -289,4 +309,139 @@ export async function postUnit(
         throw error;
     }
     return { unit: spec.id, bundleSha256, expectedTests: base.expectedTests };
+}
+
+const CHANGEABLE = [
+    "title",
+    "statement",
+    "interface",
+    "area",
+    "scopeWrite",
+    "check",
+    "expectOnBase",
+    "level",
+    "parallel",
+    "deps",
+    "timeCapS",
+] as const;
+
+const UPDATABLE_STOPS: readonly string[] = ["paused", "blocked"];
+
+/**
+ * Changes a unit that has the stop `paused` or `blocked` (else DomainError("state")): then no lease and no
+ * submission is live, so no agent works under the old terms. It merges the changes, runs the checks of
+ * `postUnit`, makes a new bundle patch when `bundleFiles` is given (else it keeps the old one), runs the check
+ * of the unit on the head of `main`, and records `unit.updated` and `bundle.base_checked`. No check runs inside
+ * a transaction. The transaction reads the stop again under the project lock.
+ */
+export async function updateUnit(
+    ctx: Ctx,
+    actor: string,
+    unitId: string,
+    changes: Partial<Omit<UnitSpec, "id" | "kind">>,
+    bundleFiles?: { name: string; content: Buffer }[],
+): Promise<{ bundleSha256: string | null; expectedTests: string[] }> {
+    if (Object.hasOwn(changes, "id") || Object.hasOwn(changes, "kind")) {
+        throw new DomainError("id", "the id and the kind of a unit do not change");
+    }
+    const readRow = async (db: { query: Ctx["db"]["query"] }): Promise<Record<string, any>> => {
+        const found = await db.query("SELECT * FROM units WHERE id = $1 AND project = $2", [unitId, ctx.config.projectId]);
+        if (!found.rowCount) throw new DomainError("id", "unknown unit");
+        if (!UPDATABLE_STOPS.includes(found.rows[0].stop)) {
+            throw new DomainError("state", `the unit has the stop ${found.rows[0].stop}`);
+        }
+        return found.rows[0];
+    };
+    const row = await readRow(ctx.db);
+    const spec: UnitSpec = {
+        id: row.id,
+        kind: "build",
+        title: row.title,
+        statement: row.statement,
+        interface: row.interface,
+        area: row.area,
+        scopeWrite: row.scope_write,
+        check: row.check_id,
+        expectOnBase: row.expect_on_base,
+        level: row.level,
+        parallel: row.parallel,
+        deps: row.deps,
+        timeCapS: row.time_cap_s,
+    };
+    const merged: Record<string, unknown> = { ...spec };
+    for (const key of CHANGEABLE) {
+        if (Object.hasOwn(changes, key) && changes[key] !== undefined) merged[key] = changes[key];
+    }
+    const next = merged as unknown as UnitSpec;
+
+    const head = await ctx.repo.headOfMain();
+    const manifest = await loadManifestAt(ctx, head);
+    const scope = validate(next, manifest);
+    if (bundleFiles) checkBundleNames(bundleFiles);
+    const patch = bundleFiles
+        ? await makeBundlePatch(ctx, head, manifest, unitId, bundleFiles)
+        : row.bundle_sha256
+            ? await ctx.store.get(row.bundle_sha256)
+            : null;
+    if (row.bundle_sha256 && !bundleFiles && patch === null) throw new DomainError("bundle", "the old bundle is not in the store");
+
+    const base = await checkOnBase(ctx, {
+        unitId,
+        expectOnBase: next.expectOnBase,
+        check: manifest.checks[next.check],
+        base: head,
+        bundle: patch,
+        judgeRoot: manifest.judgeRoot,
+    });
+    const bundleSha256 = patch === null ? null : await ctx.store.put(patch);
+
+    await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
+        await readRow(tx);
+        await record(
+            tx,
+            ctx.config.projectId,
+            actor,
+            {
+                type: "unit.updated",
+                subject: unitId,
+                data: {
+                    title: next.title,
+                    statement: next.statement,
+                    interface: next.interface,
+                    area: next.area,
+                    scopeWrite: scope,
+                    check: next.check,
+                    bundleSha256,
+                    expectedTests: base.expectedTests,
+                    expectOnBase: next.expectOnBase,
+                    level: next.level,
+                    parallel: next.parallel,
+                    deps: next.deps,
+                    timeCapS: next.timeCapS,
+                    price: PRICE[next.level],
+                },
+            },
+            ctx.clock(),
+        );
+        if (base.baseCheck !== null && bundleSha256 !== null) {
+            await record(
+                tx,
+                ctx.config.projectId,
+                actor,
+                {
+                    type: "bundle.base_checked",
+                    subject: unitId,
+                    data: {
+                        baseCommit: head,
+                        bundleSha256,
+                        class: base.baseCheck.class,
+                        failedTests: base.baseCheck.failedTests,
+                    },
+                },
+                ctx.clock(),
+            );
+        }
+    });
+    return { bundleSha256, expectedTests: base.expectedTests };
 }
