@@ -99,6 +99,8 @@ export type LedgerEvent =
         data: { cause: "fault" | "restart" | "checker_fault" } | { cause: "base_moved"; baseCommit: string };
     }
     | { type: "submission.superseded"; subject: string; data: { cause: "obsolete" } }
+    | { type: "submission.waiting"; subject: string; data: { cause: "needs_review"; until: string } }
+    | { type: "submission.stale"; subject: string; data: Record<string, never> }
     | { type: "submission.landing"; subject: string; data: Record<string, never> }
     | { type: "submission.landing_aborted"; subject: string; data: Record<string, never> }
     | { type: "submission.landed"; subject: string; data: { commit: string } }
@@ -355,8 +357,39 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
             ]);
             break;
         }
+        case "submission.waiting": {
+            const data = event.data as Extract<LedgerEvent, { type: "submission.waiting" }>["data"];
+            // The submission waits for a human. It comes from `accepted`, or from `landing` (the last read of the lander).
+            await tx.query(
+                `UPDATE submissions SET state = 'waiting', state_since = $2, wait_until = $3
+                 WHERE id = $1 AND state IN ('accepted', 'landing')`,
+                [event.subject, event.time, data.until],
+            );
+            break;
+        }
+        case "submission.stale": {
+            // The hold ends. The unit is `ready` again when no lease and no live submission holds it.
+            const stale = await tx.query(
+                `UPDATE submissions SET state = 'stale', state_since = $2, wait_until = NULL
+                 WHERE id = $1 AND state = 'waiting' RETURNING unit`,
+                [event.subject, event.time],
+            );
+            if (!stale.rowCount) break;
+            await tx.query(
+                `UPDATE units
+                 SET dead = dead || $2::jsonb,
+                     status = CASE WHEN status = 'held'
+                                    AND NOT EXISTS (SELECT 1 FROM leases WHERE unit = $1 AND state = 'active')
+                                    AND NOT EXISTS (SELECT 1 FROM submissions WHERE unit = $1
+                                                    AND state = ANY($3::text[]))
+                                   THEN 'ready' ELSE status END
+                 WHERE id = $1`,
+                [stale.rows[0].unit, JSON.stringify([{ reason: "stale" }]), [...LIVE_SUBMISSION_STATES]],
+            );
+            break;
+        }
         case "submission.landing": {
-            await tx.query("UPDATE submissions SET state = 'landing', state_since = $2 WHERE id = $1", [
+            await tx.query("UPDATE submissions SET state = 'landing', state_since = $2, wait_until = NULL WHERE id = $1", [
                 event.subject,
                 event.time,
             ]);

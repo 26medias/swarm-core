@@ -5,7 +5,9 @@ import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
 import { record } from "./ledger";
-import { BATCH_MAX, MAX_INCONCLUSIVE } from "./limits";
+import type { PathClass } from "./guard";
+import { BATCH_MAX, MAX_INCONCLUSIVE, WAIT_FOR_HUMAN_S } from "./limits";
+import type { Manifest } from "./manifest";
 import { MAX_FAULTS } from "./intake";
 import { lockProject, stopPart, stopUnitTx } from "./stops";
 import { loadManifestAt } from "./units";
@@ -195,6 +197,18 @@ const landerVerdict = (
     durationMs: 0,
 });
 
+/**
+ * The landing rule (spec 11.6 rule 3, 12.1). A private project lands a patch of the class `contained`, `native`, or
+ * `protected`. A public project lands nothing without a review in stage 1: the desk treats a path as contained only
+ * after its escape check passed, and stage 1 has no escape check, so a contained path counts as native. A native
+ * path needs two reviews, and stage 1 has no review. A missing class, `judge`, and `forbidden` never land (the guard
+ * refuses them for a swarm patch, so they do not come).
+ */
+export function landingRule(m: Manifest, pathClass: PathClass | null): "land" | "needs_review" {
+    if (m.public) return "needs_review";
+    return pathClass === "contained" || pathClass === "native" || pathClass === "protected" ? "land" : "needs_review";
+}
+
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 /**
@@ -243,10 +257,38 @@ interface Member {
  * `state`. A stop during the gate sets the submission to `cancelled`: a later write of the lander must not turn
  * it into `rejected` or `queued`.
  */
-async function stillIn(tx: pg.PoolClient, id: string, state: "accepted" | "landing"): Promise<boolean> {
+async function stillIn(tx: pg.PoolClient, id: string, state: SubState | SubState[]): Promise<boolean> {
     const row = await tx.query("SELECT state FROM submissions WHERE id = $1 FOR UPDATE", [id]);
-    return row.rows[0]?.state === state;
+    return [state].flat().includes(row.rows[0]?.state);
 }
+
+type SubState = "accepted" | "waiting" | "landing";
+
+/**
+ * Records `submission.waiting` and the alert `needs_review` for a submission that the rule does not let land.
+ * `from` is its state now. The caller holds the project lock. The alert is not a projection. It records nothing when
+ * the submission is not in `from` any more (a stop cancelled it).
+ */
+async function recordWaiting(
+    ctx: Ctx,
+    tx: pg.PoolClient,
+    sub: { id: string; unit: string },
+    from: "accepted" | "landing",
+): Promise<void> {
+    if (!(await stillIn(tx, sub.id, from))) return;
+    const now = ctx.clock();
+    const until = new Date(now.getTime() + WAIT_FOR_HUMAN_S * 1000).toISOString();
+    await record(tx, ctx.config.projectId, SYSTEM_ACTOR, { type: "submission.waiting", subject: sub.id, data: { cause: "needs_review", until } }, now);
+    await tx.query("INSERT INTO alerts (project, kind, data, created_at) VALUES ($1, 'needs_review', $2, $3)", [
+        ctx.config.projectId,
+        JSON.stringify({ submission: sub.id, unit: sub.unit }),
+        now,
+    ]);
+}
+
+/** The class of the newest ACCEPTED verdict of a submission: the class of the submission. */
+const PATH_CLASS_OF = `(SELECT v.path_class FROM verdicts v WHERE v.submission = s.id AND v.class = 'ACCEPTED'
+                        ORDER BY v.created_seq DESC LIMIT 1)`;
 
 async function landPass(ctx: Ctx): Promise<LandResult> {
     await reconcile(ctx);
@@ -278,14 +320,13 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     if (queued.rowCount) return landChange(ctx, state.knownHead, queued.rows[0]);
 
     const found = await ctx.db.query(
-        `SELECT s.id, s.unit, s.account, s.patch_sha256, s.inconclusive_count, u.title, u.bundle_sha256, u.check_id, u.expected_tests, a.handle
+        `SELECT s.id, s.unit, s.account, s.state, s.patch_sha256, s.inconclusive_count, u.title, u.bundle_sha256, u.check_id,
+                u.expected_tests, a.handle, ${PATH_CLASS_OF} AS path_class
          FROM submissions s
          JOIN units u ON u.id = s.unit
          JOIN accounts a ON a.id = s.account
-         WHERE s.state = 'accepted' AND u.stop = 'none'
-         ORDER BY s.created_seq
-         LIMIT $1`,
-        [BATCH_MAX],
+         WHERE s.state IN ('accepted', 'waiting') AND u.stop = 'none'
+         ORDER BY s.created_seq`,
     );
     if (!found.rowCount) return { kind: "idle" };
 
@@ -294,11 +335,31 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     const head = state.knownHead;
     const manifestAtHead = await loadManifestAt(ctx, head);
 
+    // The landing rule applies now, not when the patch entered the queue (spec 12.1). A submission that needs a review
+    // leaves the batch: an `accepted` one starts to wait for a human. A `waiting` one that may land enters the batch.
+    // The first BATCH_MAX that may land form the batch.
+    const rows: Record<string, any>[] = [];
+    const toWait: Record<string, any>[] = [];
+    for (const row of found.rows) {
+        if (landingRule(manifestAtHead, row.path_class) === "land") {
+            if (rows.length < BATCH_MAX) rows.push(row);
+        } else if (row.state === "accepted") {
+            toWait.push(row);
+        }
+    }
+    if (toWait.length > 0) {
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            for (const row of toWait) await recordWaiting(ctx, tx, { id: row.id, unit: row.unit }, "accepted");
+        });
+    }
+    if (rows.length === 0) return { kind: "idle" };
+
     // A submission with a missing input cannot land. It must not block the submissions after it. It is a fault
     // of the hub, not of the author, so the verdict does not count against the account.
     const members: Member[] = [];
     const broken: { id: string; unit: string; account: string }[] = [];
-    for (const row of found.rows) {
+    for (const row of rows) {
         const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
         const patch = await ctx.store.get(row.patch_sha256);
         const bundle = row.bundle_sha256 ? await ctx.store.get(row.bundle_sha256) : null;
@@ -325,7 +386,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     }
     if (broken.length > 0) {
         for (const sub of broken) {
-            await verdictOf(ctx, sub, "accepted", landerVerdict("resource", "lander_input"), { countsAgainstAccount: false });
+            await verdictOf(ctx, sub, ["accepted", "waiting"], landerVerdict("resource", "lander_input"), { countsAgainstAccount: false });
         }
         return { kind: "rejected", submission: broken[0].id };
     }
@@ -335,7 +396,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     await withTx(ctx.db, async (tx) => {
         await lockProject(tx, ctx.config.projectId);
         for (const member of members) {
-            if (!(await stillIn(tx, member.sub.id, "accepted"))) continue;
+            if (!(await stillIn(tx, member.sub.id, ["accepted", "waiting"]))) continue;
             await rec(ctx, tx, { type: "submission.landing", subject: member.sub.id, data: {} });
             batch.push(member);
         }
@@ -355,27 +416,30 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     // does not apply leaves the batch, and the chain is built again.
     let commits: string[] = [];
     let last: LandResult | null = null;
-    for (;;) {
-        if (batch.length === 0) return last!;
-        const built = await ctx.repo.buildChain(head, batch.map((member) => ({ patches: member.patches, message: member.message })));
-        if (built.ok) {
-            commits = built.commits;
-            break;
+    // Returns false when no submission is left in the batch.
+    const buildBatchChain = async (): Promise<boolean> => {
+        for (;;) {
+            if (batch.length === 0) return false;
+            const built = await ctx.repo.buildChain(head, batch.map((member) => ({ patches: member.patches, message: member.message })));
+            if (built.ok) {
+                commits = built.commits;
+                return true;
+            }
+            const [bad] = batch.splice(built.failedItem, 1);
+            if (built.failedPatch === 1) {
+                // The patch applies and its bundle does not: the bundle conflicts with landed work.
+                await verdictOf(ctx, bad.sub, "landing", landerVerdict("interaction", "bundle_conflict"));
+                last = { kind: "rejected", submission: bad.sub.id };
+            } else {
+                await withTx(ctx.db, async (tx) => {
+                    await lockProject(tx, ctx.config.projectId);
+                    if (!(await stillIn(tx, bad.sub.id, "landing"))) return;
+                    await rec(ctx, tx, { type: "submission.requeued", subject: bad.sub.id, data: { cause: "base_moved", baseCommit: head } });
+                });
+                last = { kind: "requeued", submission: bad.sub.id };
+            }
         }
-        const [bad] = batch.splice(built.failedItem, 1);
-        if (built.failedPatch === 1) {
-            // The patch applies and its bundle does not: the bundle conflicts with landed work.
-            await verdictOf(ctx, bad.sub, "landing", landerVerdict("interaction", "bundle_conflict"));
-            last = { kind: "rejected", submission: bad.sub.id };
-        } else {
-            await withTx(ctx.db, async (tx) => {
-                await lockProject(tx, ctx.config.projectId);
-                if (!(await stillIn(tx, bad.sub.id, "landing"))) return;
-                await rec(ctx, tx, { type: "submission.requeued", subject: bad.sub.id, data: { cause: "base_moved", baseCommit: head } });
-            });
-            last = { kind: "requeued", submission: bad.sub.id };
-        }
-    }
+    };
 
     const judged = (at: string, expectedTests?: string[]) => judgedRun(ctx, head, at, expectedTests);
     const expected = (members: Member[]): string[] => members.flatMap((member) => member.expectedTests);
@@ -453,17 +517,49 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         await abortWithout(suspect);
         return { kind: "rejected", submission: suspect.sub.id };
     };
-    let outcome: LandResult | null;
-    try {
-        outcome = await gate();
-    } catch (error) {
-        if (!(error instanceof DiskLow)) throw error;
-        // A disk that is nearly full is not a fault of a patch or of the main branch. The pass ends, the lander
-        // does not stop, and the submissions go back to `accepted` for the next pass.
-        await abortAll();
-        return { kind: "idle" };
+
+    // The last read before the move (spec 12.2 rule 5): in one transaction, with the project lock first, it reads the
+    // stop of each unit and applies the landing rule again. A submission that no longer qualifies leaves the batch.
+    // A cancelled one (a stop) is already out. A submission that now needs a review starts to wait for a human.
+    // Returns true when the batch changed: the chain and the gate run must start again.
+    const lastRead = (): Promise<boolean> =>
+        withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            let changed = false;
+            for (const member of [...batch]) {
+                const row = (await tx.query(
+                    `SELECT s.state, u.stop, ${PATH_CLASS_OF} AS path_class
+                     FROM submissions s JOIN units u ON u.id = s.unit
+                     WHERE s.id = $1 FOR UPDATE OF s`,
+                    [member.sub.id],
+                )).rows[0];
+                if (row?.state === "landing" && row.stop === "none") {
+                    if (landingRule(manifestAtHead, row.path_class) === "land") continue;
+                    await recordWaiting(ctx, tx, member.sub, "landing");
+                } else if (row?.state === "landing") {
+                    await rec(ctx, tx, { type: "submission.landing_aborted", subject: member.sub.id, data: {} });
+                }
+                batch.splice(batch.indexOf(member), 1);
+                changed = true;
+            }
+            return changed;
+        });
+
+    for (;;) {
+        if (!(await buildBatchChain())) return last ?? { kind: "idle" };
+        let outcome: LandResult | null;
+        try {
+            outcome = await gate();
+        } catch (error) {
+            if (!(error instanceof DiskLow)) throw error;
+            // A disk that is nearly full is not a fault of a patch or of the main branch. The pass ends, the lander
+            // does not stop, and the submissions go back to `accepted` for the next pass.
+            await abortAll();
+            return { kind: "idle" };
+        }
+        if (outcome) return outcome;
+        if (!(await lastRead())) break;
     }
-    if (outcome) return outcome;
 
     const tip = commits[commits.length - 1];
     const pushed = await ctx.repo.fastForwardMain(tip);
@@ -487,7 +583,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
 async function verdictOf(
     ctx: Ctx,
     sub: { id: string; unit: string; account: string },
-    from: "accepted" | "landing",
+    from: SubState | SubState[],
     verdict: VerdictRecord & { class: "REJECTED" },
     opts?: { countsAgainstAccount?: boolean },
 ): Promise<void> {
