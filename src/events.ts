@@ -1,6 +1,8 @@
 import type pg from "pg";
 import type { VerdictRecord } from "./check/verdict";
+import type { Failure } from "./check/verdict";
 import type { Capabilities, ReleaseReason } from "./desk";
+import type { PathClass } from "./guard";
 import { LIVE_SUBMISSION_STATES } from "./states";
 import type { BlockReason } from "./stops";
 
@@ -120,6 +122,28 @@ export type LedgerEvent =
         type: "project.lander_stopped";
         subject: string;
         data: { cause: "foreign_commit" | "base_fails"; commit: string };
+    }
+    | {
+        type: "change.created";
+        subject: string;
+        data: {
+            kind: "owner" | "revert";
+            account: string;
+            patchSha256: string;
+            baseCommit: string;
+            title: string;
+            revertsUnit: string | null;
+            reason: string | null;
+            pathClass: PathClass;
+        };
+    }
+    | { type: "change.landing"; subject: string; data: Record<string, never> }
+    | { type: "change.landing_aborted"; subject: string; data: Record<string, never> }
+    | { type: "change.landed"; subject: string; data: { commit: string } }
+    | {
+        type: "change.rejected";
+        subject: string;
+        data: { reason: "does_not_apply" | "test_failed" | "resource"; failures: Failure[] };
     };
 
 export interface StoredEvent {
@@ -426,6 +450,44 @@ export async function applyEvent(tx: pg.PoolClient, event: StoredEvent): Promise
                     data.price,
                 ],
             );
+            break;
+        }
+        case "change.created": {
+            const data = event.data as Extract<LedgerEvent, { type: "change.created" }>["data"];
+            await tx.query(
+                `INSERT INTO changes (id, kind, account, patch_sha256, base_commit, title, reverts_unit, reason,
+                                      path_class, state, created_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'accepted', $10)`,
+                [
+                    event.subject,
+                    data.kind,
+                    data.account,
+                    data.patchSha256,
+                    data.baseCommit,
+                    data.title,
+                    data.revertsUnit,
+                    data.reason,
+                    data.pathClass,
+                    event.seq,
+                ],
+            );
+            break;
+        }
+        case "change.landing": {
+            await tx.query("UPDATE changes SET state = 'landing' WHERE id = $1", [event.subject]);
+            break;
+        }
+        case "change.landing_aborted": {
+            await tx.query("UPDATE changes SET state = 'accepted' WHERE id = $1 AND state = 'landing'", [event.subject]);
+            break;
+        }
+        case "change.landed": {
+            const data = event.data as Extract<LedgerEvent, { type: "change.landed" }>["data"];
+            await tx.query("UPDATE changes SET state = 'landed', commit = $2 WHERE id = $1", [event.subject, data.commit]);
+            break;
+        }
+        case "change.rejected": {
+            await tx.query("UPDATE changes SET state = 'rejected' WHERE id = $1", [event.subject]);
             break;
         }
         case "project.stopped":

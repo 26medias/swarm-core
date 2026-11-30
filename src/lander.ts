@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { VerdictRecord } from "./check/verdict";
+import type { Failure, VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
@@ -21,6 +21,8 @@ export type LandResult =
     | { kind: "requeued"; submission: string }
     | { kind: "inconclusive"; submission: string }
     | { kind: "unstable"; submission: string }
+    // An owner change (or a revert): `requeued` means that `main` moved before the push, and the change waits.
+    | { kind: "change"; change: string; result: "landed" | "rejected" | "requeued"; commit?: string }
     | { kind: "stopped"; cause: StopCause };
 
 interface LanderRow {
@@ -98,11 +100,22 @@ export async function stopLander(
 }
 
 /**
+ * Writes `change.landed` for a change. Call it inside a transaction. It locks the row of the change, and records
+ * nothing when the change is already `landed`. Returns true when it recorded.
+ */
+async function recordChangeLanded(ctx: Ctx, tx: pg.PoolClient, id: string, commit: string): Promise<boolean> {
+    const locked = await tx.query("SELECT state FROM changes WHERE id = $1 FOR UPDATE", [id]);
+    if (!locked.rowCount || locked.rows[0].state === "landed") return false;
+    await rec(ctx, tx, { type: "change.landed", subject: id, data: { commit } });
+    return true;
+}
+
+/**
  * Reads the commits on `main` after `known_head`. A commit is a landing of ours that the hub did not finish to
  * write only when its `Swarm-Submission` trailer names a submission in `landing` or `accepted`, and its
- * `Swarm-Patch` trailer is the patch of that submission: it marks the submission as landed. Each other commit
- * is foreign (also a second commit for a `landed` submission): the lander stops. Then `known_head` moves to
- * the last commit that it read.
+ * `Swarm-Patch` trailer is the patch of that submission: it marks the submission as landed. The same holds for
+ * a `Swarm-Change` trailer and a change. Each other commit is foreign (also a second commit for a `landed`
+ * submission or change): the lander stops. Then `known_head` moves to the last commit that it read.
  */
 export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: string[] }> {
     const state = await loadState(ctx);
@@ -113,6 +126,19 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
     await withTx(ctx.db, async (tx) => {
         await lockProject(tx, ctx.config.projectId);
         for (const { commit, trailers } of commits) {
+            const changeId = trailers["Swarm-Change"];
+            if (changeId !== undefined) {
+                const change = await tx.query("SELECT id, state, patch_sha256 FROM changes WHERE id = $1 FOR UPDATE", [changeId]);
+                const mine = change.rows[0];
+                const ours =
+                    mine !== undefined &&
+                    (mine.state === "landing" || mine.state === "accepted") &&
+                    trailers["Swarm-Patch"] === mine.patch_sha256;
+                if (ours && (await recordChangeLanded(ctx, tx, mine.id, commit))) continue;
+                await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "foreign_commit", { commit });
+                foreign.push(commit);
+                continue;
+            }
             const id = trailers["Swarm-Submission"];
             const found = id
                 ? await tx.query(
@@ -212,11 +238,29 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     const state = await loadState(ctx);
     if (state.stopped) return { kind: "stopped", cause: state.cause as StopCause };
 
-    // A submission still in `landing` means that the hub stopped before the push (`reconcile` found no commit).
-    const stale = await ctx.db.query("SELECT id FROM submissions WHERE state = 'landing' ORDER BY created_seq");
-    for (const { id } of stale.rows) {
-        await withTx(ctx.db, (tx) => rec(ctx, tx, { type: "submission.landing_aborted", subject: id, data: {} }));
+    // A submission or a change still in `landing` means that the hub stopped before the push (`reconcile` found no
+    // commit). The project lock comes first (the lock order). The projections change only a row in `landing`.
+    const staleCount = await ctx.db.query(
+        "SELECT (SELECT count(*) FROM submissions WHERE state = 'landing') + (SELECT count(*) FROM changes WHERE state = 'landing') AS n",
+    );
+    if (Number(staleCount.rows[0].n) > 0) {
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            const stale = await tx.query("SELECT id FROM submissions WHERE state = 'landing' ORDER BY created_seq");
+            for (const { id } of stale.rows) await rec(ctx, tx, { type: "submission.landing_aborted", subject: id, data: {} });
+            const staleChanges = await tx.query("SELECT id FROM changes WHERE state = 'landing' ORDER BY created_seq");
+            for (const { id } of staleChanges.rows) await rec(ctx, tx, { type: "change.landing_aborted", subject: id, data: {} });
+        });
     }
+
+    // Spec 12.2 rule 1: a revert, else an owner change, goes before any swarm batch. A change is a batch of its own.
+    const queued = await ctx.db.query(
+        `SELECT id, kind, account, patch_sha256, title FROM changes
+         WHERE state = 'accepted' AND kind IN ('revert', 'owner')
+         ORDER BY (kind = 'revert') DESC, created_seq
+         LIMIT 1`,
+    );
+    if (queued.rowCount) return landChange(ctx, state.knownHead, queued.rows[0]);
 
     const found = await ctx.db.query(
         `SELECT s.id, s.unit, s.account, s.patch_sha256, s.inconclusive_count, u.title, u.bundle_sha256, u.check_id, u.expected_tests, a.handle
@@ -318,34 +362,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         }
     }
 
-    const regression = async (at: string, expectedTests?: string[]) => {
-        const manifest = await loadManifestAt(ctx, at);
-        const check = Object.hasOwn(manifest.checks, manifest.regressionCheck)
-            ? manifest.checks[manifest.regressionCheck]
-            : undefined;
-        if (!check) throw new Error(`lander: check ${manifest.regressionCheck} is not in the manifest at ${at}`);
-        try {
-            return await ctx.checker.checkCommit({ commit: at, check, ...(expectedTests ? { expectedTests } : {}) });
-        } catch {
-            return FAULT_RESULT; // An exception of a run counts as a FAULT.
-        }
-    };
-    const diskLow = (run: VerdictRecord): boolean =>
-        run.class === "FAULT" && run.failures.some((failure) => failure.name === "disk_low");
-
-    // `judged`: one run of the check, run again after a `FAULT`, `MAX_FAULTS` runs in all. A result that is not
-    // `FAULT` is the result. After 2 faults the result is `FAULT`: the caller reads it as a failure only after it
-    // saw the tip pass in this pass (spec 8.3, the fault rule). A `disk_low` fault ends the pass at once.
-    const judged = async (at: string, expectedTests?: string[]): Promise<VerdictRecord> => {
-        if (at !== head) await ctx.repo.pushStaging(at);
-        let result = FAULT_RESULT;
-        for (let run = 0; run < MAX_FAULTS; run++) {
-            result = await regression(at, expectedTests);
-            if (diskLow(result)) throw new DiskLow();
-            if (result.class !== "FAULT") return result;
-        }
-        return result;
-    };
+    const judged = (at: string, expectedTests?: string[]) => judgedRun(ctx, head, at, expectedTests);
     const expected = (members: Member[]): string[] => members.flatMap((member) => member.expectedTests);
     const stopAndAbort = async (): Promise<LandResult> => {
         await withTx(ctx.db, async (tx) => {
@@ -463,6 +480,154 @@ async function verdictOf(
         await lockProject(tx, ctx.config.projectId);
         if (!(await stillIn(tx, sub.id, from))) return;
         await recordVerdict(ctx, tx, sub, verdict, opts);
+    });
+}
+
+/** One run of the regression check on a commit. An exception of the run counts as a `FAULT`. */
+async function regressionRun(ctx: Ctx, at: string, expectedTests?: string[]): Promise<VerdictRecord> {
+    const manifest = await loadManifestAt(ctx, at);
+    const check = Object.hasOwn(manifest.checks, manifest.regressionCheck)
+        ? manifest.checks[manifest.regressionCheck]
+        : undefined;
+    if (!check) throw new Error(`lander: check ${manifest.regressionCheck} is not in the manifest at ${at}`);
+    try {
+        return await ctx.checker.checkCommit({ commit: at, check, ...(expectedTests ? { expectedTests } : {}) });
+    } catch {
+        return FAULT_RESULT;
+    }
+}
+
+/**
+ * `judged`: one run of the check, run again after a `FAULT`, `MAX_FAULTS` runs in all. A result that is not
+ * `FAULT` is the result. After 2 faults the result is `FAULT`: the caller reads it as a failure only after it
+ * saw the tip pass in this pass (spec 8.3, the fault rule). A `disk_low` fault ends the pass at once (`DiskLow`).
+ * A commit that is not the head goes to the staging branch first.
+ */
+async function judgedRun(ctx: Ctx, head: string, at: string, expectedTests?: string[]): Promise<VerdictRecord> {
+    if (at !== head) await ctx.repo.pushStaging(at);
+    let result = FAULT_RESULT;
+    for (let run = 0; run < MAX_FAULTS; run++) {
+        result = await regressionRun(ctx, at, expectedTests);
+        if (result.class === "FAULT" && result.failures.some((failure) => failure.name === "disk_low")) throw new DiskLow();
+        if (result.class !== "FAULT") return result;
+    }
+    return result;
+}
+
+/**
+ * Lands one change of the queue as a batch of its own (spec 12.2 rule 1, 12.3). `head` is `known_head`. The
+ * commit has the message `Owner change: <title>` and the trailers `Swarm-Change`, `Swarm-Account`, `Swarm-Patch`.
+ * It runs the regression gate on that commit. A gate that fails is blamed on the change with no search: the head
+ * runs alone first, and a head that fails stops the lander (`base_fails`).
+ */
+async function landChange(
+    ctx: Ctx,
+    head: string,
+    row: { id: string; kind: string; account: string; patch_sha256: string; title: string },
+): Promise<LandResult> {
+    const change = row.id;
+    const done = (result: "landed" | "rejected" | "requeued", commit?: string): LandResult =>
+        ({ kind: "change", change, result, ...(commit ? { commit } : {}) });
+    const patch = await ctx.store.get(row.patch_sha256);
+    const handle = (await ctx.db.query("SELECT handle FROM accounts WHERE id = $1", [row.account])).rows[0]?.handle;
+    if (patch === null || handle === undefined) {
+        process.stderr.write(`lander: change ${change} has a missing patch or account\n`);
+        await rejectChange(ctx, row, "accepted", "resource", [{ name: "lander_input" }]);
+        return done("rejected");
+    }
+    const landing = await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
+        if (!(await changeStillIn(tx, change, "accepted"))) return false;
+        await rec(ctx, tx, { type: "change.landing", subject: change, data: {} });
+        return true;
+    });
+    if (!landing) return { kind: "idle" };
+    const abort = () =>
+        withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            if (await changeStillIn(tx, change, "landing")) await rec(ctx, tx, { type: "change.landing_aborted", subject: change, data: {} });
+        });
+
+    const message = [
+        `Owner change: ${oneLine(row.title)}`,
+        "",
+        `Swarm-Change: ${change}`,
+        `Swarm-Account: ${handle}`,
+        `Swarm-Patch: ${row.patch_sha256}`,
+    ].join("\n");
+    const built = await ctx.repo.buildChain(head, [{ patches: [patch], message }]);
+    if (!built.ok) {
+        await rejectChange(ctx, row, "landing", "does_not_apply", [{ name: "does_not_apply" }]);
+        return done("rejected");
+    }
+    const commit = built.commits[0];
+
+    let first: VerdictRecord;
+    try {
+        first = await judgedRun(ctx, head, commit);
+        if (first.class !== "ACCEPTED") {
+            // The head alone: if it also fails or faults, the main branch or the checker is the cause.
+            const tip = await judgedRun(ctx, head, head);
+            if (tip.class !== "ACCEPTED") {
+                await withTx(ctx.db, async (tx) => {
+                    await lockProject(tx, ctx.config.projectId);
+                    await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "base_fails", { commit: head });
+                });
+                await abort();
+                return { kind: "stopped", cause: "base_fails" };
+            }
+        }
+    } catch (error) {
+        if (!(error instanceof DiskLow)) throw error;
+        await abort(); // A disk that is nearly full blames no change. The pass ends and the change waits.
+        return { kind: "idle" };
+    }
+    if (first.class !== "ACCEPTED") {
+        // The tip passed in this pass, so a gate with 2 faults counts as a failure of the change.
+        await rejectChange(ctx, row, "landing", first.class === "FAULT" ? "resource" : "test_failed", first.failures);
+        return done("rejected");
+    }
+
+    const pushed = await ctx.repo.fastForwardMain(commit);
+    if (!pushed.ok) {
+        await abort();
+        return done("requeued");
+    }
+    // The commit is on `main`: the change is `landed` whatever else happened (as `recordLanded` for a submission).
+    await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
+        await recordChangeLanded(ctx, tx, change, commit);
+        await tx.query("UPDATE lander_state SET known_head = $2 WHERE project = $1", [ctx.config.projectId, commit]);
+    });
+    return done("landed", commit);
+}
+
+/** Locks the row of a change after the project lock and tells whether it is still in `state`. */
+async function changeStillIn(tx: pg.PoolClient, id: string, state: "accepted" | "landing"): Promise<boolean> {
+    const row = await tx.query("SELECT state FROM changes WHERE id = $1 FOR UPDATE", [id]);
+    return row.rows[0]?.state === state;
+}
+
+/**
+ * Records `change.rejected` and tells the owner in the inbox (kind `verdict`). The project lock comes first. It
+ * records nothing when the change is not in `from` any more.
+ */
+async function rejectChange(
+    ctx: Ctx,
+    row: { id: string; account: string },
+    from: "accepted" | "landing",
+    reason: "does_not_apply" | "test_failed" | "resource",
+    failures: Failure[],
+): Promise<void> {
+    await withTx(ctx.db, async (tx) => {
+        await lockProject(tx, ctx.config.projectId);
+        if (!(await changeStillIn(tx, row.id, from))) return;
+        await rec(ctx, tx, { type: "change.rejected", subject: row.id, data: { reason, failures } });
+        // The inbox is not a projection: a rebuild does not touch it.
+        await tx.query("INSERT INTO inbox (account, kind, data) VALUES ($1, 'verdict', $2)", [
+            row.account,
+            JSON.stringify({ change: row.id, class: "REJECTED", reason, failures }),
+        ]);
     });
 }
 

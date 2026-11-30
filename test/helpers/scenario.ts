@@ -1,3 +1,6 @@
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { ownerChange } from "../../src/changes";
 import { join, next, type Capabilities, type LeaseView, type UnitView, type WorkTree } from "../../src/desk";
 import type { VerdictRecord } from "../../src/check/verdict";
 import { withTx } from "../../src/db";
@@ -161,4 +164,30 @@ export async function latestVerdict(t: TestCtx, submission: string): Promise<Rec
     const result = await t.ctx.db.query("SELECT * FROM verdicts WHERE submission = $1 ORDER BY created_seq DESC LIMIT 1", [submission]);
     if (!result.rowCount) throw new Error(`no verdict for ${submission}`);
     return result.rows[0];
+}
+
+/** `makePatchAt` at the head of `main`, then `ctx.store.put`. Returns the hash of the patch. */
+export async function ownerPatch(t: TestCtx, edit: (dir: string) => Promise<void>): Promise<string> {
+    return t.ctx.store.put(await t.f.makePatchAt(await t.ctx.repo.headOfMain(), edit));
+}
+
+/** `ownerPatch`, `ownerChange` as `owner`, then `landNext`. Throws unless the result is a landed change. Returns the change id. */
+export async function landChange(t: TestCtx, edit: (dir: string) => Promise<void>, title: string): Promise<string> {
+    const patchSha256 = await ownerPatch(t, edit);
+    const { change } = await ownerChange(t.ctx, t.owner.id, { patchSha256, baseCommit: await t.ctx.repo.headOfMain(), title });
+    const result = await landNext(t.ctx);
+    if (result.kind !== "change" || result.change !== change || result.result !== "landed") {
+        throw new Error(`expected a landed change ${change}, got ${JSON.stringify(result)}`);
+    }
+    return change;
+}
+
+/** Lands a change that sets `public = true` in `swarm/project.toml`. */
+export async function setPublic(t: TestCtx): Promise<string> {
+    return landChange(t, async (dir) => {
+        const file = path.join(dir, "swarm/project.toml");
+        const text = await readFile(file, "utf8");
+        if (!text.includes("public = false")) throw new Error("the manifest has no line `public = false`");
+        await writeFile(file, text.replace("public = false", "public = true"));
+    }, "Make the project public");
 }
