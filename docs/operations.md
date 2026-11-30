@@ -129,6 +129,15 @@ that event:
 SELECT time, data FROM ledger WHERE type = 'project.lander_stopped' ORDER BY seq DESC LIMIT 1;
 ```
 
+A `main` that moves back or that someone rewrites (for example a force push to an older commit) also stops
+the lander with `foreign_commit`. The hub sees this when its last known head is not on `main` any more.
+The data of the alert and of the event then has `rewritten: true`, and `commit` is the new head of `main`.
+When you resume, the hub accepts the new `main` as it is.
+
+A push that GitHub refuses does not stop the lander. This covers `[remote rejected]` and a key with no
+write access. Each pass then writes `worker: pass failed` in the journal, with `git push failed` in the
+message. Nothing lands until you repair the cause (the key, or the rule of the branch).
+
 The hub does not resume by itself. First examine the head of the main branch
 (`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary.
 

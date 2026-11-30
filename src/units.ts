@@ -5,6 +5,7 @@ import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
+import type { RepositoryBackend } from "./git/repository";
 import { record } from "./ledger";
 import { parseManifest, type CheckDefinition, type Manifest } from "./manifest";
 import { normalizePrefix, scopesOverlap } from "./scope";
@@ -81,11 +82,32 @@ export function parseUnitToml(tomlText: string): UnitSpec {
     };
 }
 
+/** The most manifests that the cache keeps for one repository instance. */
+const MANIFEST_CACHE_MAX = 64;
+
+/**
+ * The parsed manifests by repository instance and then by commit. The content of a commit never changes, so an entry
+ * never goes stale. A caller gets a copy (`structuredClone`) and cannot change the cache. The cache saves a read in the
+ * Git queue, which a remote repository can make slow (the desk reads the manifest of a lease base under the project lock).
+ */
+const manifestCache = new WeakMap<RepositoryBackend, Map<string, Manifest>>();
+
 /** Reads and parses `swarm/project.toml` at the commit. */
 export async function loadManifestAt(ctx: Ctx, commit: string): Promise<Manifest> {
+    let cache = manifestCache.get(ctx.repo);
+    if (cache === undefined) {
+        cache = new Map();
+        manifestCache.set(ctx.repo, cache);
+    }
+    const cached = cache.get(commit);
+    if (cached !== undefined) return structuredClone(cached);
     const text = await ctx.repo.readFile(commit, "swarm/project.toml");
     if (text === null) throw new Error(`manifest: swarm/project.toml is not in commit ${commit}`);
-    return parseManifest(text.toString("utf8"));
+    const manifest = parseManifest(text.toString("utf8"));
+    cache.set(commit, structuredClone(manifest));
+    // A Map keeps the order of insertion, so the first key is the oldest entry.
+    if (cache.size > MANIFEST_CACHE_MAX) cache.delete(cache.keys().next().value as string);
+    return manifest;
 }
 
 /** Checks the unit against the rules of spec 7.3 and 14.2. Returns the normalized scope. */

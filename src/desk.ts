@@ -497,6 +497,11 @@ export async function next(
     input: { another?: boolean },
 ): Promise<NextReply> {
     const project = ctx.config.projectId;
+    // No Git call under the project lock: with a remote repository, a read of the head can be a network fetch, and a
+    // wait in the Git queue can be long. The head is some seconds old at most. A lease on an older base is safe: the
+    // check runs on that base, and the lander applies the patch to the tip.
+    const head = await ctx.repo.headOfMain();
+    const manifest = await loadManifestAt(ctx, head);
     return withTx(ctx.db, async (tx) => {
         await lockProject(tx, project);
         const session = await tx.query("SELECT account FROM sessions WHERE id = $1", [sessionId]);
@@ -532,10 +537,8 @@ export async function next(
         }
 
         // (2b) The repair lease: a unit that is held for this account inside its repair window. It comes before the
-        // lease limit (spec 8.3: `swarm_next` returns it first). The head and the manifest are read one time, for
-        // this step and for step (4).
-        const head = await ctx.repo.headOfMain();
-        const manifest = await loadManifestAt(ctx, head);
+        // lease limit (spec 8.3: `swarm_next` returns it first). The head and the manifest were read before the
+        // transaction, one time, for this step and for step (4).
         const repairing = await tx.query(
             `SELECT * FROM units
              WHERE project = $1 AND repair_account = $2 AND repair_until > $3 AND stop = 'none' AND status = 'held'

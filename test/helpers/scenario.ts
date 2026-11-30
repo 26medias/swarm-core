@@ -153,6 +153,22 @@ export async function projectLockWaiters(t: TestCtx): Promise<number> {
     return result.rows[0].n;
 }
 
+/**
+ * The count of sessions that hold the advisory lock of the project (`lockProject`). It is `projectLockWaiters` with
+ * `granted` in place of `NOT granted`. A test that wraps a Git call reads it inside the call: it must be 0 when the
+ * call runs outside a transaction.
+ */
+export async function projectLockHolders(t: TestCtx): Promise<number> {
+    const result = await t.ctx.db.query(
+        `SELECT count(*)::int AS n FROM pg_locks
+         WHERE locktype = 'advisory' AND granted
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND objid::bigint = (hashtext($1)::bigint & 4294967295)`,
+        [t.ctx.config.projectId],
+    );
+    return result.rows[0].n;
+}
+
 /** The `kind` of each `alerts` row, in `id` order. */
 export async function alertKinds(t: TestCtx): Promise<string[]> {
     const result = await t.ctx.db.query("SELECT kind FROM alerts ORDER BY id");

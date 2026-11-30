@@ -4,6 +4,7 @@ import type { Failure, VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
+import { GitTimeout } from "./git/localRepo";
 import { record } from "./ledger";
 import type { PathClass } from "./guard";
 import { BATCH_MAX, MAX_INCONCLUSIVE, WAIT_FOR_HUMAN_S } from "./limits";
@@ -129,6 +130,18 @@ async function recordChangeLanded(ctx: Ctx, tx: pg.PoolClient, id: string, commi
  */
 export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: string[] }> {
     const state = await loadState(ctx);
+    // A `main` that moved back (a force push to an older commit) or that was rewritten has no commit after `known_head`:
+    // the range is empty, and `trailersSince` would see nothing. The lander stops. `known_head` moves to the head of
+    // `main`, and `stopped_from` keeps the old value, as for a foreign commit.
+    if (!(await ctx.repo.isOnMain(state.knownHead))) {
+        const head = await ctx.repo.headOfMain();
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "foreign_commit", { commit: head, rewritten: true });
+            await moveKnownHead(ctx, tx, head, true, state.stopped);
+        });
+        return { landed: [], foreign: [head] };
+    }
     const commits = await ctx.repo.trailersSince(state.knownHead);
     const landed: string[] = [];
     const foreign: string[] = [];
@@ -168,19 +181,26 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
                 foreign.push(commit);
             }
         }
-        // In one statement, the right side reads the row from before the update: `stopped_from` gets the old `known_head`.
-        // A lander that was not stopped when this pass began takes a new value (a stale one is from an older stop).
-        await tx.query(
-            `UPDATE lander_state
-             SET stopped_from = CASE WHEN NOT $3::boolean THEN stopped_from
-                                     WHEN $4::boolean THEN COALESCE(stopped_from, known_head)
-                                     ELSE known_head END,
-                 known_head = $2
-             WHERE project = $1`,
-            [ctx.config.projectId, commits[commits.length - 1].commit, foreign.length > 0, state.stopped],
-        );
+        await moveKnownHead(ctx, tx, commits[commits.length - 1].commit, foreign.length > 0, state.stopped);
     });
     return { landed, foreign };
+}
+
+/**
+ * Moves `known_head` to `head`. In one statement, the right side reads the row from before the update: `stopped_from`
+ * gets the old `known_head`. A lander that was not stopped when the pass began takes a new value (a stale one is from
+ * an older stop).
+ */
+async function moveKnownHead(ctx: Ctx, tx: pg.PoolClient, head: string, foundForeign: boolean, wasStopped: boolean): Promise<void> {
+    await tx.query(
+        `UPDATE lander_state
+         SET stopped_from = CASE WHEN NOT $3::boolean THEN stopped_from
+                                 WHEN $4::boolean THEN COALESCE(stopped_from, known_head)
+                                 ELSE known_head END,
+             known_head = $2
+         WHERE project = $1`,
+        [ctx.config.projectId, head, foundForeign, wasStopped],
+    );
 }
 
 /** A verdict that the lander makes itself, with no check run. */
@@ -566,7 +586,19 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
             return { kind: "idle" };
         }
         if (outcome) return outcome;
-        const end = await lastReadAndPush();
+        let end: "changed" | "pushed" | "not_pushed";
+        try {
+            end = await lastReadAndPush();
+        } catch (error) {
+            if (!(error instanceof GitTimeout)) throw error;
+            // The transaction rolled back, so nothing of the push is recorded. The push can still have reached the
+            // server. The next pass runs `reconcile` first: a commit on `main` with the trailers of an `accepted`
+            // submission is recorded as `landed`. When the push did not reach the server, the next pass builds the
+            // batch again. The backend reset its fetch cache.
+            process.stderr.write("lander: the push to main timed out; the next pass reconciles\n");
+            await abortAll();
+            return { kind: "requeued", submission: batch[0].sub.id };
+        }
         if (end === "changed") continue;
         if (end === "not_pushed") {
             await abortAll();
@@ -713,7 +745,16 @@ async function landChange(
         return done("rejected");
     }
 
-    const pushed = await ctx.repo.fastForwardMain(commit);
+    let pushed: Awaited<ReturnType<Ctx["repo"]["fastForwardMain"]>>;
+    try {
+        pushed = await ctx.repo.fastForwardMain(commit);
+    } catch (error) {
+        if (!(error instanceof GitTimeout)) throw error;
+        // As for a batch: the push can have reached the server. `reconcile` accepts a change in `accepted`.
+        process.stderr.write("lander: the push to main timed out; the next pass reconciles\n");
+        await abort();
+        return done("requeued");
+    }
     if (!pushed.ok) {
         await abort();
         return done("requeued");
