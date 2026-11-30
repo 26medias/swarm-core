@@ -111,6 +111,10 @@ ends (submitted, released, or expired), the next pass of the worker removes each
 submission references. A patch that a submission references, and the bundle of a unit, are never removed.
 The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit.
 
+## The limit of the ordered search
+
+When a batch fails the gate, the lander searches the ordered batch for the first patch `i` where the patches `1..i` fail and the patches `1..i-1` pass. If patch 1 breaks the tests only when patch 2 is present, patch 2 is the suspect, although patch 1 is the cause. The run of patch 2 alone then passes, so this first rejection does not count against the account, but the next check of patch 2 on the new base can fail, and that rejection counts.
+
 ## When the lander stops
 
 The lander stops in two cases. `foreign_commit`: it finds a commit on `main` that it did not make.
