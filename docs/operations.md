@@ -90,11 +90,14 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
 | `SWARM_DATA_DIR` | no | Directory for the patch store and the scratch clones. Default: `./data` |
 | `PORT` | no | Port of the HTTP server. Default: `8787` |
 | `SWARM_LEASE_MAX_UPLOADS` | no | The most patches that one lease can upload. Default: `20`. Over it the upload route answers `429` (`upload_limit`) |
-| `SWARM_MAX_PATCH_BYTES` | no | The ceiling for the size of one patch. A `[limits] max_patch_bytes` of a project above it is an error when the manifest is read. A project with no value gets this one when it is below 200 MB. Default: `209715200` (200 MB). A larger patch gets `413` at the upload |
+| `SWARM_MAX_PATCH_BYTES` | no | The ceiling for the size of one patch. A `[limits] max_patch_bytes` of a project above it is cut to it when the manifest is read (the hub writes one log line). An owner change that sets a value above it is refused. A project with no value gets this one when it is below 200 MB. Default: `209715200` (200 MB). A larger patch gets `413` at the upload |
+| `SWARM_MAX_FILE_BYTES` | no | The ceiling for the size of one file: `[limits] max_file_bytes` and `max_file_bytes` of a contained entry. A larger value is cut to it, as for `SWARM_MAX_PATCH_BYTES`. It also sets the process limits of `git apply` (see [The limits](#the-limits)). Default: `209715200` (200 MB) |
+| `SWARM_BATCH_MAX_BYTES` | no | The most patch bytes of one batch of the lander. The lander adds submissions to a batch, oldest first, while the sum of their patch sizes stays under this value. It always takes one submission, also when that submission is larger. Default: `419430400` (400 MB) |
 | `SWARM_LEASE_MAX_UPLOAD_BYTES` | no | The most bytes that one lease can upload. Default: `536870912` (512 MB). Over it: `429` (`upload_limit`) |
 | `SWARM_STORE_MAX_BYTES` | no | The most bytes of all uploaded patches in the store (the bundles of the owner do not count). Default: `21474836480` (20 GB). Over it: `507` (`store_full`) |
 | `SWARM_CHECK_MAX_MEMORY_MB` | no | The ceiling for `memory_mb` of a check. A larger value is cut to this one, and the hub writes one log line. Default: `4096` |
 | `SWARM_CHECK_MAX_CPUS` | no | The ceiling for `cpus` of a check (a fraction is allowed, for example `1.5`). Default: `4` |
+| `SWARM_CHECK_MAX_PIDS` | no | The ceiling for `pids` of a check. A larger value is cut to this one. Default: `4096` |
 | `SWARM_CHECK_MAX_DISK_MB` | no | The ceiling for `disk_mb` of a check, the growth limit of `/work`. Default: `4096` |
 | `SWARM_CHECK_SANDBOX` | no | Where the checks run. `docker` (the default): in a container, with no network. `none`: as a process of the hub, with no isolation. Use `none` only for tests on your own machine. `none` is refused when `SWARM_HUB_URL` is not a loopback address (`127.0.0.1`, `::1`, or `localhost`): on a public hub it would run contributor code as the hub user, which can read the deploy key. Each other value is an error |
 
@@ -149,27 +152,47 @@ disk_mb = 4096                  # the growth of /work during the run. Default: 4
   prefix decides the entry. A binary file in a contained path is contained code for the landing rule.
   Git decides if a file is binary (a NUL byte in the first 8000 bytes). A file of a binary type that Git reads
   as text must obey the rules of a text file.
-  The hub checks the type by extension and the size of a binary file, and does not decode it.
+  The hub checks the type by extension and the size of a binary file. It decodes the file in one case: when
+  the bytes are valid UTF-8, the file is text (a text type with a NUL byte is binary for Git), and a hidden
+  character in it is refused with the code `control_chars`. A real PNG, GLB, or OGG file is not valid UTF-8.
+  A file of only ASCII bytes with a NUL byte is read as text for this rule.
 - **Patches.** The patch format is `git diff --binary`, and the hub applies it with Git. The step lines that
   `swarm_next` gives to an agent write the patch to a file with `--binary` and upload it with `curl -T`.
 - **Memory of the upload.** The upload route writes the body to a temporary file in the patch store as it
-  arrives, and it counts and hashes the bytes on the way. It does not hold the patch in memory.
-  Other steps still read a whole patch into memory: the check of a submission reads it one time, and the lander
-  reads the patches of one batch (at most 20) at the same time.
+  arrives, and it counts and hashes the bytes on the way. It does not hold the patch in memory. A lease has one
+  open upload at a time (a second one gets `429`), the open upload of a lease stops at the byte quota of the lease
+  (`429`), and the open uploads of all leases together hold at most `SWARM_STORE_MAX_BYTES` (`507`). A lease that is
+  not active gets `409` before the hub reads the body. When the hub starts, it removes the `.tmp-*` files that a
+  stop left in the store.
+- **The apply of a patch.** The patch of a binary file can ask Git for much more memory and disk than its size
+  (a `delta` hunk declares the size of its result inside the compressed data). So each `git apply` of the hub
+  runs under `prlimit` (util-linux; the hub does not start without it). The address space is 2 x the patch size
+  + 4 x the largest allowed file + 256 MiB. The file size limit is the largest allowed file + 1 MiB. The largest
+  allowed file is the maximum of `[limits] max_file_bytes` and each `max_file_bytes` of a binary entry. A patch
+  that makes Git stop at a limit is refused with the code `too_large` (a submission), `resource` with the failure
+  `too_large` (in the lander), or `too_large` (an owner change). Measure for a patch of 194 MiB with three random
+  files of 50 MiB: Git used 511 MB of memory and needs at least 591 MiB of address space, and the limit is 844 MiB.
+  A patch of binary files that are very compressible can inflate to more than the limit: the owner then must
+  split it. The lander gives Git the files of the patch store, and it holds no patch in memory. A batch has at most
+  `SWARM_BATCH_MAX_BYTES` of patches.
 - **Check resources.** A value of `[checks.<name>]` above its ceiling is cut to the ceiling, and the hub
   writes one line to its log, for example `check "default": memory_mb 16384 to 4096 (cut to the ceilings of the
-  hub)`. The number of processes (`pids`) has no ceiling. The free-space floor (1 GB, the failure `disk_low`)
-  does not change.
+  hub)`. `cpus` has a lower bound of 0.01 (Docker refuses less). The free-space floor (1 GB, the failure
+  `disk_low`) does not change.
 - **Sizes of a deployment.** A server with a small disk or little memory needs lower ceilings. Set
-  `SWARM_STORE_MAX_BYTES` below the free space of the data disk, and `SWARM_CHECK_MAX_MEMORY_MB` below the
-  memory of the server.
+  `SWARM_STORE_MAX_BYTES` below half of the free space of the data disk (the open uploads can use as much again),
+  `SWARM_CHECK_MAX_MEMORY_MB` below the memory of the server, and `SWARM_MAX_PATCH_BYTES` and
+  `SWARM_MAX_FILE_BYTES` so that 2 x patch + 4 x file + 256 MiB fits in the free memory. The directory `swarm/`
+  is always forbidden for a swarm patch, also when the manifest omits it.
 
 ## The patch store
 
 The hub keeps a record of each patch that a lease uploads, in the operational table `uploads`. When a lease
 ends (submitted, released, or expired), the next pass of the worker removes each patch of that lease that no
 submission references. A patch that a submission references, and the bundle of a unit, are never removed.
-The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit.
+The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit. The hub
+never removes them. With patches near 200 MB, these files can fill the data disk: remove old ones by hand (the
+repository keeps the landed content), or keep `SWARM_MAX_PATCH_BYTES` low.
 
 ## The limit of the ordered search
 

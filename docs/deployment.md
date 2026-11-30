@@ -5,13 +5,15 @@ patches on a GitHub repository. For the configuration variables, read the
 [operations guide](operations.md).
 
 A command that creates a cloud resource, or that costs money, is marked **(operator)**. Run it only with the
-agreement of the operator. No value in this guide is a real project name, address, or key: each `<...>` and
-each `$VARIABLE` is a value that you choose or read from your own account.
+agreement of the operator. A value in angle brackets or a `$VARIABLE` is a value that you choose or read from
+your own account. The repository `26medias/swarm-core` (step 3) is the public code of the hub. The repository
+`26medias/swarm-core-fixture` (step 5) is a test repository: replace it with your own repository. No address
+or key in this guide is real.
 
 ## Decisions
 
 - One `e2-medium` server in `us-east1-b`, in a new Google Cloud project that you own (2 shared vCPU, 4 GB).
-  A check container can use 1 GB (the hub.env of step 5 sets this ceiling), so `e2-micro` is too small.
+  A check container can use 2 GB (`SWARM_CHECK_MAX_MEMORY_MB=2048` in the hub.env of step 5), so `e2-micro` is too small.
 - systemd runs the hub as the system user `swarm`, which has no login. Its `docker` group gives it root
   rights on the server, but the checks run with its uid, not as root.
 - One compose file runs PostgreSQL 17 and Caddy 2.10.2. Caddy gets a Let's Encrypt certificate, and
@@ -154,15 +156,23 @@ SWARM_HUB_URL=https://$SWARM_HOST
 SWARM_DATA_DIR=/srv/swarm/data
 TMPDIR=/srv/swarm/tmp
 PORT=8787
-SWARM_MAX_PATCH_BYTES=209715200
+SWARM_MAX_PATCH_BYTES=104857600
+SWARM_MAX_FILE_BYTES=52428800
+SWARM_BATCH_MAX_BYTES=209715200
 SWARM_LEASE_MAX_UPLOAD_BYTES=536870912
 SWARM_STORE_MAX_BYTES=21474836480
 SWARM_CHECK_MAX_MEMORY_MB=2048
 SWARM_CHECK_MAX_CPUS=2
+SWARM_CHECK_MAX_PIDS=1024
 SWARM_CHECK_MAX_DISK_MB=4096
 EOT
 sudo chgrp swarm /etc/swarm-core/hub.env
 ```
+
+The three byte limits fit the 4 GB server. One `git apply` of a patch can use up to 2 x `SWARM_MAX_PATCH_BYTES` +
+4 x `SWARM_MAX_FILE_BYTES` + 256 MiB of address space (656 MiB here), and a batch of the lander has at most
+`SWARM_BATCH_MAX_BYTES` of patches. The default values (200 MB each) can use about 1.4 GiB for one apply. A project
+that needs a larger patch asks the operator to raise them, and then checks the memory of the server.
 
 ### 6. On the server: start
 
