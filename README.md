@@ -153,7 +153,10 @@ judge_root = "tests"
 judge = ["tests/"]                 # the files that decide a verdict: no patch may change them
 protected = ["bin/"]
 forbidden = ["swarm/", ".github/", "package.json"]
-contained = [{ prefix = "data/", types = [".json"] }]
+contained = [
+    { prefix = "data/", types = [".json"] },
+    { prefix = "assets/", types = [".png", ".ogg"], binary = true },   # a patch may add binary files here
+]
 
 [checks.default]
 image = "node:24-slim"

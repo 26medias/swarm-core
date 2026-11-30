@@ -11,7 +11,7 @@ each `$VARIABLE` is a value that you choose or read from your own account.
 ## Decisions
 
 - One `e2-small` server in `us-east1-b`, in a new Google Cloud project that you own (2 shared vCPU, 2 GB).
-  A check container can use 1 GB, so `e2-micro` is too small.
+  A check container can use 1 GB (the hub.env of step 5 sets this ceiling), so `e2-micro` is too small.
 - systemd runs the hub as the system user `swarm`, which has no login. Its `docker` group gives it root
   rights on the server, but the checks run with its uid, not as root.
 - One compose file runs PostgreSQL 17 and Caddy 2.10.2. Caddy gets a Let's Encrypt certificate, and
@@ -154,6 +154,12 @@ SWARM_HUB_URL=https://$SWARM_HOST
 SWARM_DATA_DIR=/srv/swarm/data
 TMPDIR=/srv/swarm/tmp
 PORT=8787
+SWARM_MAX_PATCH_BYTES=104857600
+SWARM_LEASE_MAX_UPLOAD_BYTES=268435456
+SWARM_STORE_MAX_BYTES=3221225472
+SWARM_CHECK_MAX_MEMORY_MB=1024
+SWARM_CHECK_MAX_CPUS=2
+SWARM_CHECK_MAX_DISK_MB=1024
 EOT
 sudo chgrp swarm /etc/swarm-core/hub.env
 ```
