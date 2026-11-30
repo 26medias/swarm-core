@@ -332,7 +332,9 @@ const UPDATABLE_STOPS: readonly string[] = ["paused", "blocked"];
  * submission is live, so no agent works under the old terms. It merges the changes, runs the checks of
  * `postUnit`, makes a new bundle patch when `bundleFiles` is given (else it keeps the old one), runs the check
  * of the unit on the head of `main`, and records `unit.updated` and `bundle.base_checked`. No check runs inside
- * a transaction. The transaction reads the stop again under the project lock.
+ * a transaction. The transaction reads the stop again under the project lock. It also reads the version of the
+ * unit again (the newest `unit.posted` or `unit.updated` event): when another update committed since the first
+ * read, it gives DomainError("conflict") and records nothing, so a second update never erases the first.
  */
 export async function updateUnit(
     ctx: Ctx,
@@ -352,6 +354,15 @@ export async function updateUnit(
         }
         return found.rows[0];
     };
+    // The version is read BEFORE the row: an update that commits between the two reads is then a conflict, never lost.
+    const versionOf = async (db: { query: Ctx["db"]["query"] }): Promise<string> => {
+        const found = await db.query(
+            "SELECT COALESCE(MAX(seq), 0) AS v FROM ledger WHERE project = $1 AND subject = $2 AND type IN ('unit.posted', 'unit.updated')",
+            [ctx.config.projectId, unitId],
+        );
+        return String(found.rows[0].v);
+    };
+    const version = await versionOf(ctx.db);
     const row = await readRow(ctx.db);
     const spec: UnitSpec = {
         id: row.id,
@@ -398,6 +409,7 @@ export async function updateUnit(
     await withTx(ctx.db, async (tx) => {
         await lockProject(tx, ctx.config.projectId);
         await readRow(tx);
+        if ((await versionOf(tx)) !== version) throw new DomainError("conflict", "another update of the unit committed first");
         await record(
             tx,
             ctx.config.projectId,

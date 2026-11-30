@@ -26,6 +26,7 @@ export type DomainCode =
     | "capabilities"
     | "stopped"
     | "state"
+    | "conflict"
     | "superseded"
     | "does_not_apply"
     | "public"
