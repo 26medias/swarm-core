@@ -102,6 +102,7 @@ or an expiry (`U-calc-0001-2`), does not use the directory of an earlier lease. 
 The hub keeps a record of each patch that a lease uploads, in the operational table `uploads`. When a lease
 ends (submitted, released, or expired), the next pass of the worker removes each patch of that lease that no
 submission references. A patch that a submission references, and the bundle of a unit, are never removed.
+The patches of finished (`landed` or `rejected`) submissions stay on disk and are outside the store limit.
 
 ## When the lander stops
 

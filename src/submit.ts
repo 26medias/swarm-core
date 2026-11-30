@@ -22,7 +22,8 @@ const STORE_LOCK = "hashtext('swarm.store:' || current_schema())";
  * Stores the patch of a lease. It needs an active lease and renews it. The operational table `uploads` keeps
  * one row for each blob of the lease. A lease can upload at most `maxLeaseUploads` blobs and
  * `maxLeaseUploadBytes` bytes (DomainError `upload_limit`). All uploaded blobs together can hold at most
- * `maxStoreBytes` bytes (DomainError `store_full`). The same bytes again for the same lease count one time.
+ * `maxStoreBytes` bytes (DomainError `store_full`). A blob of a `landed` or `rejected` submission does not count.
+ * The same bytes again for the same lease count one time.
  */
 export async function storePatchForLease(ctx: Ctx, token: string, bytes: Buffer): Promise<{ patchSha256: string }> {
     const lease = await useLease(ctx, token);
@@ -41,8 +42,13 @@ export async function storePatchForLease(ctx: Ctx, token: string, bytes: Buffer)
             }
             const stored = await tx.query("SELECT 1 FROM uploads WHERE patch_sha256 = $1 LIMIT 1", [sha]);
             if (!stored.rowCount) {
+                // The blob of a landed or rejected submission stays on disk as the record of the check. It does
+                // not count against the limit.
                 const total = (await tx.query(
-                    "SELECT coalesce(sum(bytes), 0) AS b FROM (SELECT DISTINCT ON (patch_sha256) bytes FROM uploads) AS blobs",
+                    `SELECT coalesce(sum(bytes), 0) AS b
+                     FROM (SELECT DISTINCT ON (patch_sha256) patch_sha256, bytes FROM uploads) AS blobs
+                     WHERE NOT EXISTS (SELECT 1 FROM submissions s
+                                       WHERE s.patch_sha256 = blobs.patch_sha256 AND s.state IN ('landed', 'rejected'))`,
                 )).rows[0].b;
                 if (total + bytes.length > maxStoreBytes) {
                     throw new DomainError("store_full", `the patch store holds at most ${maxStoreBytes} bytes`);
