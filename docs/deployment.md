@@ -215,8 +215,27 @@ the units, and the scan for the deploy key.
 GCP_PROJECT=<your project id> SWARM_HOST=<the name of step 1> deploy/live-test.sh 4 haiku
 ```
 
+The test posts 5 new units with a new run id, so earlier runs do not stop it. With 4 agents, each agent
+takes up to 2 units (the default of the third argument is the 5 units divided by the agents, rounded up).
+With 1 round, 4 agents land only 4 of the 5 units.
+
 The script needs the `claude`, `gcloud`, `git`, `curl`, `node`, and `python3` programs, a login to `gcloud`, and
-a copy of `deploy/live-report.sh` on the server (`git pull` in `/opt/swarm-core`).
+a copy of `deploy/live-report.sh` on the server (`git pull` in `/opt/swarm-core`). At the end it prints the
+criteria with PASS or FAIL, and its exit code is 0 only when each one passes:
+
+1. each of the 5 units is `landed` (the count of each verdict class is in the output);
+2. `git log` of the repository shows one commit for each unit, with the trailer `Swarm-Unit` and the bundle
+   file `tests/units/<id>/...`. This also proves that the hub can push to a protected `main`;
+3. the final check by hand on the `main` branch passes each test, and each unit of the run has a test;
+4. the lander is not stopped;
+5. no secret line of the deploy key is in the journal or the ledger, and no `Bearer` is in the ledger;
+6. the board over HTTPS shows each unit as `landed`.
+
+A person reads the criterion 7: the cost of each agent, the seconds from the first lease to the last landing,
+and the slowest `swarm_next` (an empty value means that no call took more than 1000 ms).
+
+For a dry run against a local hub, set `HUB_URL` (the address of the hub), `SWARM_LIVE_MAIN_URL` (the
+repository of the hub), and, on the server side, `SWARM_DEPLOY_KEY` (the key file that `live-report.sh` scans).
 
 ## The cost
 
