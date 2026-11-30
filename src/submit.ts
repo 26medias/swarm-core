@@ -6,8 +6,11 @@ import { withTx } from "./db";
 import { resolveLease, takeInbox, useLease, type InboxItem, type LeaseRow } from "./desk";
 import { DomainError } from "./errors";
 import { record } from "./ledger";
+import { maxApplyFileBytes } from "./manifest";
+import type { StagedBlob } from "./patchStore";
 import { scopesOverlap } from "./scope";
 import { lockProject } from "./stops";
+import { loadManifestAt } from "./units";
 
 export type SubmissionState =
     | "queued" | "checking" | "accepted" | "waiting" | "landing" | "landed"
@@ -22,16 +25,39 @@ const UNIQUE_VIOLATION = "23505";
  */
 const STORE_LOCK = "hashtext('swarm.store:' || current_schema())";
 
+/** The bytes of the uploaded blobs that count against the limit of the store (the blobs of finished submissions do not). */
+export async function storedBytes(db: pg.Pool | pg.PoolClient): Promise<number> {
+    const result = await db.query(
+        `SELECT coalesce(sum(bytes), 0) AS b
+         FROM (SELECT DISTINCT ON (patch_sha256) patch_sha256, bytes FROM uploads) AS blobs
+         WHERE NOT EXISTS (SELECT 1 FROM submissions s
+                           WHERE s.patch_sha256 = blobs.patch_sha256 AND s.state IN ('landed', 'rejected'))`,
+    );
+    return Number(result.rows[0].b);
+}
+
 /**
  * Stores the patch of a lease. It needs an active lease and renews it. The operational table `uploads` keeps
  * one row for each blob of the lease. A lease can upload at most `maxLeaseUploads` blobs and
  * `maxLeaseUploadBytes` bytes (DomainError `upload_limit`). All uploaded blobs together can hold at most
  * `maxStoreBytes` bytes (DomainError `store_full`). A blob of a `landed` or `rejected` submission does not count.
  * The same bytes again for the same lease count one time.
+ * The patch is the bytes, or a blob that the caller streamed to a temporary file (`PatchStore.stage`). A staged blob
+ * goes into the store only when every check passes. In each other case the function removes its temporary file.
  */
-export async function storePatchForLease(ctx: Ctx, token: string, bytes: Buffer): Promise<{ patchSha256: string }> {
+export async function storePatchForLease(ctx: Ctx, token: string, patch: Buffer | StagedBlob): Promise<{ patchSha256: string }> {
+    const staged = Buffer.isBuffer(patch) ? undefined : patch;
+    try {
+        return await storeForLease(ctx, token, patch, staged);
+    } finally {
+        await staged?.discard();
+    }
+}
+
+async function storeForLease(ctx: Ctx, token: string, patch: Buffer | StagedBlob, staged: StagedBlob | undefined): Promise<{ patchSha256: string }> {
     const lease = await useLease(ctx, token);
-    const sha = createHash("sha256").update(bytes).digest("hex");
+    const sha = Buffer.isBuffer(patch) ? createHash("sha256").update(patch).digest("hex") : patch.sha256;
+    const size = Buffer.isBuffer(patch) ? patch.length : patch.bytes;
     const { maxLeaseUploads, maxLeaseUploadBytes, maxStoreBytes } = ctx.config;
     await withTx(ctx.db, async (tx) => {
         await tx.query(`SELECT pg_advisory_xact_lock(${STORE_LOCK})`);
@@ -41,31 +67,27 @@ export async function storePatchForLease(ctx: Ctx, token: string, bytes: Buffer)
             if (own.n + 1 > maxLeaseUploads) {
                 throw new DomainError("upload_limit", `a lease can upload at most ${maxLeaseUploads} patches`);
             }
-            if (own.b + bytes.length > maxLeaseUploadBytes) {
+            if (own.b + size > maxLeaseUploadBytes) {
                 throw new DomainError("upload_limit", `a lease can upload at most ${maxLeaseUploadBytes} bytes`);
             }
             const stored = await tx.query("SELECT 1 FROM uploads WHERE patch_sha256 = $1 LIMIT 1", [sha]);
             if (!stored.rowCount) {
                 // The blob of a landed or rejected submission stays on disk as the record of the check. It does
                 // not count against the limit.
-                const total = (await tx.query(
-                    `SELECT coalesce(sum(bytes), 0) AS b
-                     FROM (SELECT DISTINCT ON (patch_sha256) patch_sha256, bytes FROM uploads) AS blobs
-                     WHERE NOT EXISTS (SELECT 1 FROM submissions s
-                                       WHERE s.patch_sha256 = blobs.patch_sha256 AND s.state IN ('landed', 'rejected'))`,
-                )).rows[0].b;
-                if (total + bytes.length > maxStoreBytes) {
+                const total = await storedBytes(tx);
+                if (total + size > maxStoreBytes) {
                     throw new DomainError("store_full", `the patch store holds at most ${maxStoreBytes} bytes`);
                 }
             }
             await tx.query("INSERT INTO uploads (lease, patch_sha256, bytes, created_at) VALUES ($1, $2, $3, $4)", [
                 lease.id,
                 sha,
-                bytes.length,
+                size,
                 ctx.clock(),
             ]);
         }
-        await ctx.store.put(bytes);
+        if (staged !== undefined) await staged.commit();
+        else await ctx.store.put(patch as Buffer);
     });
     return { patchSha256: sha };
 }
@@ -192,12 +214,21 @@ export async function submit(
         if ((await resolveLease(ctx, token))?.state !== "expired") throw error;
         late = true;
     }
-    const patch = await ctx.store.get(input.patchSha256);
-    if (patch === null) throw new DomainError("patch", "the patch is not in the store");
+    // The existence check does not read the patch: it can have 200 MB.
+    if (!(await ctx.store.has(input.patchSha256))) throw new DomainError("patch", "the patch is not in the store");
     if (input.baseCommit !== lease.baseCommit) throw new DomainError("base", "the base commit is not the base of the lease");
     // The late path checks that the patch applies on the base of the lease. No transaction is open here.
-    if (late && !(await ctx.repo.buildCommit(lease.baseCommit, [patch], "late submission")).ok) {
-        throw new DomainError("does_not_apply", "the patch does not apply on the base of the lease");
+    if (late) {
+        const patch = await ctx.store.get(input.patchSha256);
+        if (patch === null) throw new DomainError("patch", "the patch is not in the store");
+        const manifest = await loadManifestAt(ctx, lease.baseCommit);
+        const built = await ctx.repo.buildCommit(lease.baseCommit, [patch], "late submission", { maxFileBytes: maxApplyFileBytes(manifest) });
+        if (!built.ok && built.fault) throw new Error("the hub could not apply the patch (a fault of the hub, not of the patch)");
+        if (!built.ok) {
+            throw built.tooLarge
+                ? new DomainError("too_large", "the patch needs more memory or file space than the limits allow")
+                : new DomainError("does_not_apply", "the patch does not apply on the base of the lease");
+        }
     }
 
     try {

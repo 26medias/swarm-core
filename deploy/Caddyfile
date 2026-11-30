@@ -1,0 +1,11 @@
+# Caddy gets a certificate from Let's Encrypt for SWARM_HOST, redirects HTTP to HTTPS,
+# and forwards each request to the hub, which listens only on 127.0.0.1.
+# The admin API of Caddy is off. Caddy runs with the host network, so its API on localhost:2019 would be open to
+# each local process of the server, and it can change the configuration of Caddy.
+{
+    admin off
+}
+
+{$SWARM_HOST} {
+    reverse_proxy 127.0.0.1:8787
+}

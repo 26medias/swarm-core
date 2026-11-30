@@ -13,11 +13,10 @@ import { migrate } from "./db";
 import { createApp } from "./http/app";
 import { takeHubLock } from "./hubLock";
 import { rebuildProjections } from "./ledger";
-import { parseUnitToml, postUnit } from "./units";
+import { OWNER_CLI_ACTOR, parseUnitToml, postUnit } from "./units";
 import { runWorker } from "./worker";
 
 const MIGRATIONS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "migrations");
-const OWNER_ACTOR = "owner-cli";
 const WORKER_INTERVAL_MS = 1000;
 const USAGE = `usage: npm run hub -- <command>
   migrate
@@ -117,7 +116,7 @@ export async function runCli(argv: string[], ctx: Ctx): Promise<string> {
             if (positionals.length !== 1) throw new Error("unit:post needs one argument: <unit.toml>");
             const spec = parseUnitToml(await readFile(positionals[0], "utf8"));
             const bundle = values["bundle-dir"] === undefined ? [] : await readBundleDir(values["bundle-dir"]);
-            const posted = await postUnit(ctx, OWNER_ACTOR, spec, bundle);
+            const posted = await postUnit(ctx, OWNER_CLI_ACTOR, spec, bundle);
             return `posted ${posted.unit} (${bundle.length} bundle files)`;
         }
         case "rebuild": {
@@ -148,6 +147,11 @@ async function main(argv: string[]): Promise<void> {
         await rm(scratch, { recursive: true, force: true });
         const ctx = await buildCtx(process.env, scratchName);
         try {
+            // A stop in the middle of an upload leaves `.tmp-*` files. The lock is ours, so no upload runs now.
+            if (serving) {
+                const removed = await ctx.store.removeTemporaryFiles();
+                if (removed > 0) console.log(`removed ${removed} temporary upload files of an earlier run`);
+            }
             const output = await runCli(argv, ctx);
             if (output !== "") console.log(output);
         } finally {

@@ -8,8 +8,8 @@ function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}
         cloneUrl: () => repo.cloneUrl(),
         headOfMain: () => repo.headOfMain(),
         readFile: (commit, path) => repo.readFile(commit, path),
-        buildCommit: (base, patches, message) => repo.buildCommit(base, patches, message),
-        buildChain: (base, items) => repo.buildChain(base, items),
+        buildCommit: (base, patches, message, options) => repo.buildCommit(base, patches, message, options),
+        buildChain: (base, items, options) => repo.buildChain(base, items, options),
         makeRevertPatch: (commit) => repo.makeRevertPatch(commit),
         makeAddPatch: (base, files) => repo.makeAddPatch(base, files),
         diffPaths: (base, commit) => repo.diffPaths(base, commit),
@@ -17,8 +17,19 @@ function wrapRepo(repo: RepositoryBackend, over: Partial<RepositoryBackend> = {}
         pushStaging: (commit) => repo.pushStaging(commit),
         fastForwardMain: (commit) => repo.fastForwardMain(commit),
         trailersSince: (commit) => repo.trailersSince(commit),
+        isOnMain: (commit) => repo.isOnMain(commit),
         ...over,
     };
+}
+
+/** Each `buildChain` adds its items to `seen`, and then delegates. */
+export function spyChains(repo: RepositoryBackend, seen: { patches: unknown[]; message: string }[]): RepositoryBackend {
+    return wrapRepo(repo, {
+        buildChain(base, items, options) {
+            seen.push(...items);
+            return repo.buildChain(base, items, options);
+        },
+    });
 }
 
 /** The first `fastForwardMain` pushes and then throws, as when the reply of the push is lost. */
@@ -62,13 +73,35 @@ export function chainFailsOnce(
 ): RepositoryBackend {
     let done = false;
     return wrapRepo(repo, {
-        async buildChain(base, items) {
+        async buildChain(base, items, options) {
             if (!done) {
                 done = true;
                 if (before) await before();
                 return { ok: false, failedItem, failedPatch };
             }
-            return repo.buildChain(base, items);
+            return repo.buildChain(base, items, options);
+        },
+    });
+}
+
+/** The first `buildChain` and the first `buildCommit` say that the hub could not apply (a full disk): `fault`, not a conflict. */
+export function applyFaultsOnce(repo: RepositoryBackend): RepositoryBackend {
+    let chain = false;
+    let commit = false;
+    return wrapRepo(repo, {
+        async buildChain(base, items, options) {
+            if (!chain) {
+                chain = true;
+                return { ok: false, failedItem: 0, failedPatch: 0, fault: true };
+            }
+            return repo.buildChain(base, items, options);
+        },
+        async buildCommit(base, patches, message, options) {
+            if (!commit) {
+                commit = true;
+                return { ok: false, failedIndex: 0, fault: true };
+            }
+            return repo.buildCommit(base, patches, message, options);
         },
     });
 }
@@ -145,6 +178,59 @@ export function beforeRun(inner: CheckerBackend, which: "submission" | "commit",
         },
         async checkCommit(req) {
             if (which === "commit") await once();
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
+/** Before the `n`-th `checkCommit` call (counted from 1), awaits `fn` one time. Then it delegates, now and for each later call. */
+export function beforeCommitRun(inner: CheckerBackend, n: number, fn: () => Promise<unknown>): CheckerBackend {
+    let calls = 0;
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            calls += 1;
+            if (calls === n) await fn();
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
+/** After the `n`-th `checkCommit` call (counted from 1) returns, awaits `fn` one time. Then it returns the result of that call. */
+export function afterCommitRun(inner: CheckerBackend, n: number, fn: () => Promise<unknown>): CheckerBackend {
+    let calls = 0;
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            calls += 1;
+            const mine = calls;
+            const verdict = await inner.checkCommit(req);
+            if (mine === n) await fn();
+            return verdict;
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
+/**
+ * The first `n` `checkCommit` calls wait until `n` calls arrived. Then all of them delegate, and so does each later call.
+ * It proves that `n` runs are in flight at the same time. A run that waits for a lock that another run holds never ends.
+ */
+export function commitBarrier(inner: CheckerBackend, n: number): CheckerBackend {
+    let arrived = 0;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            arrived += 1;
+            if (arrived === n) open();
+            if (arrived <= n) await gate;
             return inner.checkCommit(req);
         },
     };

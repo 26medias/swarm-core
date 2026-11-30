@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { CheckerStopped } from "../src/check/localChecker";
 import { readEvents, rebuildProjections } from "../src/ledger";
-import { postUnit, type UnitSpec } from "../src/units";
+import { stopUnit } from "../src/stops";
+import { OWNER_CLI_ACTOR, postUnit, updateUnit, type UnitSpec } from "../src/units";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { pushCommitWith } from "./helpers/repo";
 import { projectionRows, wipeProjections } from "./helpers/scenario";
@@ -146,4 +147,22 @@ it("passes a stop of the checker to the caller, and records nothing", async () =
     const stopped = { ...ctx, checker: { ...ctx.checker, checkCommit: async () => { throw new CheckerStopped(); } } };
     await expect(postUnit(stopped, owner.id, unit1, [{ name: "mul.test.mjs", content: mulTest }])).rejects.toBeInstanceOf(CheckerStopped);
     expect((await ctx.db.query("SELECT 1 FROM units")).rowCount).toBe(0);
+});
+
+it("refuses a unit post and a unit update by a contributor; twin: the CLI actor and the owner pass", async () => {
+    const u = await testCtx();
+    try {
+        await expect(postUnit(u.ctx, u.ann.id, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]))
+            .rejects.toMatchObject({ code: "role" });
+        await expect(postUnit(u.ctx, "A-not-an-account", u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]))
+            .rejects.toMatchObject({ code: "role" });
+        await postUnit(u.ctx, OWNER_CLI_ACTOR, u.unit1, [{ name: "mul.test.mjs", content: u.mulTest }]);   // twin
+        // An update needs the stop `paused` or `blocked`, so the unit gets a pause first.
+        await stopUnit(u.ctx, u.owner.id, "U-calc-0001", { kind: "paused" });
+        await expect(updateUnit(u.ctx, u.ann.id, "U-calc-0001", { title: "Another title" }))
+            .rejects.toMatchObject({ code: "role" });
+        await expect(updateUnit(u.ctx, u.owner.id, "U-calc-0001", { title: "Another title" })).resolves.toBeDefined();
+    } finally {
+        await u.drop();
+    }
 });

@@ -1,5 +1,9 @@
 // The limits of the patch store and the removal of the blobs of an ended lease (red team 8).
+import http from "node:http";
+import { readdir, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { PatchStore } from "../src/patchStore";
 import { loadConfig } from "../src/config";
 import { beat, release } from "../src/desk";
 import { sweepHolds } from "../src/holds";
@@ -40,9 +44,10 @@ async function upload(lease: { id: string; token: string }, body: Buffer | strin
 const shaOf = (text: string): string => JSON.parse(text).patch_sha256;
 const inStore = async (sha: string): Promise<boolean> => (await t.ctx.store.get(sha)) !== null;
 
-it("has the defaults 20 uploads and 8 MB for each lease, and 1 GB for the store", () => {
+it("has the defaults 20 uploads and 512 MB for each lease, and 20 GB for the store", () => {
     const config = loadConfig({ DATABASE_URL: "postgres://x", SWARM_REPO: "/r.git", SWARM_SECRET: "s".repeat(32) });
-    expect([config.maxLeaseUploads, config.maxLeaseUploadBytes, config.maxStoreBytes]).toEqual([20, 8 * MB, 1024 * MB]);
+    expect([config.maxLeaseUploads, config.maxLeaseUploadBytes, config.maxStoreBytes]).toEqual([20, 512 * MB, 20480 * MB]);
+    // The test fixture uses small limits, so that the tests of the limits stay fast (see `testCtx`).
     expect([t.ctx.config.maxLeaseUploads, t.ctx.config.maxLeaseUploadBytes, t.ctx.config.maxStoreBytes]).toEqual([20, 8 * MB, 1024 * MB]);
 });
 
@@ -190,4 +195,162 @@ it("keeps a blob that the submission of another lease references, when the lease
     await release(ctx, a.lease.token, { reason: "too_hard" });
     await removeEndedUploads(ctx);
     expect(await inStore(sha)).toBe(true);
+});
+
+// ---- The temporary files of the uploads (final review, I3) ----
+
+const storeDir = () => path.join(t.ctx.config.dataDir, "patches");
+const tmpBytes = async (): Promise<number> => {
+    let total = 0;
+    for (const name of await readdir(storeDir()).catch(() => [] as string[])) {
+        if (name.startsWith(".tmp-")) total += (await stat(path.join(storeDir(), name)).catch(() => ({ size: 0 }))).size;
+    }
+    return total;
+};
+const until = async (ok: () => Promise<boolean>): Promise<void> => {
+    for (let i = 0; i < 100 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 50));
+};
+
+/** A chunked upload that sends `bytes` bytes and then waits: the upload stays open until `destroy`. */
+function openUpload(url: string, token: string, bytes: number): { destroy(): void } {
+    const u = new URL(url);
+    const req = http.request({
+        host: u.hostname, port: u.port, path: u.pathname, method: "PUT",
+        headers: { authorization: `Bearer ${token}`, "transfer-encoding": "chunked" },
+    });
+    req.on("error", () => {});
+    req.write(Buffer.alloc(bytes, 0x61));
+    return { destroy: () => req.destroy() };
+}
+
+it("a lease has one open upload at a time: a second one gets 429, and an aborted upload leaves no temporary file (I3, M04)", async () => {
+    const n = await takeUnit(t, t.ann);
+    const open = openUpload(n.workTree.uploadUrl, n.lease.token, 200000);
+    try {
+        await until(async () => (await tmpBytes()) > 0);
+        expect(await tmpBytes()).toBeGreaterThan(0);
+        const second = await upload(n.lease, "a second upload while the first is open");
+        expect(second.status).toBe(429);
+        expect(second.text).toMatch(/^upload_limit/);
+    } finally {
+        open.destroy();
+    }
+    await until(async () => (await tmpBytes()) === 0);
+    expect(await tmpBytes(), "the temporary file of an aborted upload is removed").toBe(0);
+    expect((await upload(n.lease, "an upload after the first one ended")).status).toBe(200);
+}, 30000);
+
+it("the temporary files of one lease stay inside its byte quota (I3)", async () => {
+    t.ctx.config.maxLeaseUploadBytes = 300000;
+    const n = await takeUnit(t, t.ann);
+    // The quota is 300000 bytes and the patch limit is 1 MB: the upload stops at the quota (429), not at the patch limit.
+    const caps: number[] = [];
+    const realStage = t.ctx.store.stage.bind(t.ctx.store);
+    t.ctx.store.stage = (body, max) => {
+        caps.push(max);
+        return realStage(body, max);
+    };
+    const big = await upload(n.lease, Buffer.alloc(600000, 0x61));
+    expect(caps, "the hub stages at most the bytes that the quota of the lease has left").toEqual([300000]);
+    expect(big.status).toBe(429);
+    expect(big.text).toMatch(/^upload_limit/);
+    expect(await tmpBytes()).toBe(0);
+    expect((await upload(n.lease, Buffer.alloc(250000, 0x62))).status).toBe(200);
+}, 30000);
+
+it("the open uploads of all leases together hold at most the limit of the store: 507 store_full (I3)", async () => {
+    t.ctx.config.maxStoreBytes = 1000;
+    const a = await takeUnit(t, t.ann);
+    const b = await takeUnit(t, t.bob);
+    const open = openUpload(a.workTree.uploadUrl, a.lease.token, 100);
+    try {
+        await until(async () => (await tmpBytes()) > 0);
+        const refused = await upload(b.lease, "another lease, while the first upload is open");
+        expect(refused.status).toBe(507);
+        expect(refused.text).toMatch(/^store_full/);
+    } finally {
+        open.destroy();
+    }
+    await until(async () => (await tmpBytes()) === 0);
+    expect((await upload(b.lease, "the same upload after the first one ended")).status).toBe(200);
+}, 30000);
+
+it("an upload to a lease that is not active gets 409 and the hub does not read the body (I3, minor 7)", async () => {
+    const n = await takeUnit(t, t.ann);
+    await release(t.ctx, n.lease.token, { reason: "too_hard" });
+    let staged = 0;
+    const realStage = t.ctx.store.stage.bind(t.ctx.store);
+    t.ctx.store.stage = (...args: Parameters<PatchStore["stage"]>) => {
+        staged += 1;
+        return realStage(...args);
+    };
+    const refused = await upload(n.lease, Buffer.alloc(100000, 0x61));
+    expect(refused.status).toBe(409);
+    expect(staged, "the body of a lease that is not active is never staged").toBe(0);
+    expect(await tmpBytes()).toBe(0);
+});
+
+it("PatchStore.stage removes its temporary file when the body stream fails (M04)", async () => {
+    const store = new PatchStore(storeDir(), 1024 * 1024);
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+            if (!sent) {
+                sent = true;
+                controller.enqueue(new Uint8Array(1000).fill(1));
+            } else {
+                controller.error(new Error("the client went away"));
+            }
+        },
+    });
+    await expect(store.stage(body, 1024 * 1024)).rejects.toThrow("the client went away");
+    expect((await readdir(storeDir())).filter((name) => name.startsWith(".tmp-"))).toEqual([]);
+});
+
+it("PatchStore.removeTemporaryFiles removes each .tmp-* file and nothing else", async () => {
+    const store = new PatchStore(storeDir(), 1024 * 1024);
+    const sha = await store.put(Buffer.from("a stored patch"));
+    await writeFile(path.join(storeDir(), ".tmp-aaa"), "x");
+    await writeFile(path.join(storeDir(), ".tmp-bbb"), "y");
+    const before = (await readdir(storeDir())).filter((name) => !name.startsWith(".tmp-")).sort();
+    expect(before).toContain(sha);
+    expect(await store.removeTemporaryFiles()).toBe(2);
+    expect((await readdir(storeDir())).sort()).toEqual(before);
+    expect(await new PatchStore(path.join(storeDir(), "none"), 1).removeTemporaryFiles()).toBe(0);
+});
+
+it("the stored blobs and the open uploads together stay inside the limit of the store: a body over its part is not written (final recheck, minor 2)", async () => {
+    t.ctx.config.maxStoreBytes = 5000;
+    const a = await takeUnit(t, t.ann), b = await takeUnit(t, t.bob);
+    expect((await upload(a.lease, Buffer.alloc(3000, 0x61))).status).toBe(200); // 3000 of 5000 are stored
+    const staged: [number, number | undefined][] = [];
+    const realStage = t.ctx.store.stage.bind(t.ctx.store);
+    t.ctx.store.stage = (body, max, soft) => {
+        staged.push([max, soft]);
+        return realStage(body, max, soft);
+    };
+    const refused = await upload(b.lease, Buffer.alloc(3000, 0x62)); // a new blob: 3000 + 3000 > 5000
+    expect(refused.status).toBe(507);
+    expect(refused.text).toMatch(/^store_full/);
+    expect(staged.map(([, soft]) => soft), "the hub writes at most the free part of the store (2000 bytes)").toEqual([2000]);
+    expect(await tmpBytes()).toBe(0);
+    // A blob that the store has: 3000 bytes again. It is over the free part, hashed and not written, and it passes.
+    expect((await upload(b.lease, Buffer.alloc(3000, 0x61))).status).toBe(200);
+    // A new blob that fits in the free part passes.
+    expect((await upload(b.lease, Buffer.alloc(1500, 0x63))).status).toBe(200);
+});
+
+it("PatchStore.stage hashes a body over its soft limit, writes no file for it, and commit works only for a blob that the store has", async () => {
+    const store = new PatchStore(storeDir(), 1024 * 1024);
+    const body = (bytes: Buffer) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(bytes)); c.close(); } });
+    const known = Buffer.alloc(500, 0x61);
+    const sha = await store.put(known);
+    const same = (await store.stage(body(known), 1000, 100))!;
+    expect(same).toMatchObject({ sha256: sha, bytes: 500, overflowed: true });
+    expect((await readdir(storeDir())).filter((name) => name.startsWith(".tmp-"))).toEqual([]);
+    await expect(same.commit()).resolves.toBeUndefined();
+    const fresh = (await store.stage(body(Buffer.alloc(500, 0x62)), 1000, 100))!;
+    expect(fresh.overflowed).toBe(true);
+    await expect(fresh.commit()).rejects.toMatchObject({ code: "store_full" });
+    expect(await store.has(fresh.sha256)).toBe(false);
 });

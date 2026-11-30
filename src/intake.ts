@@ -4,7 +4,7 @@ import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { record } from "./ledger";
-import type { CheckDefinition, Manifest } from "./manifest";
+import { maxApplyFileBytes, type CheckDefinition, type Manifest } from "./manifest";
 import { judgeBaseRun, loadManifestAt } from "./units";
 import { lockProject, partState, stopPart, stopUnitTx } from "./stops";
 import { recordVerdict } from "./verdicts";
@@ -132,7 +132,9 @@ async function runOnBase(
     let run: VerdictRecord | null = null;
     if (bundle !== null) {
         try {
-            const built = await ctx.repo.buildCommit(claimed.baseCommit, [bundle], `bundle of ${claimed.unit}`);
+            const built = await ctx.repo.buildCommit(claimed.baseCommit, [bundle], `bundle of ${claimed.unit}`, {
+                maxFileBytes: maxApplyFileBytes(manifest),
+            });
             run = built.ok ? await ctx.checker.checkCommit({ commit: built.commit, check }) : exceptionFault();
         } catch (error) {
             if (error instanceof CheckerStopped) throw error;

@@ -1,0 +1,25 @@
+[Unit]
+Description=swarm core hub
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=swarm
+Group=swarm
+WorkingDirectory=/opt/swarm-core
+EnvironmentFile=/etc/swarm-core/hub.env
+# One process: node with the tsx loader. A tsx parent would send the stop signal to node a second time.
+ExecStart=/usr/local/bin/node --import tsx src/cli.ts serve
+# SIGTERM to node only. The hub kills its check containers and stops after the pass.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

@@ -11,3 +11,13 @@ export const BATCH_MAX = 20;
 export const STOP_RETRY_AFTER_S = 300;
 /** The most `INCONCLUSIVE` results of one submission. */
 export const MAX_INCONCLUSIVE = 3;
+/** The time limit of a clone of the remote, in ms. */
+export const GIT_CLONE_MS = 120000;
+/** The time limit of a fetch, in ms. */
+export const GIT_FETCH_MS = 30000;
+/** The time limit of the push of the staging branch, in ms. */
+export const GIT_STAGING_PUSH_MS = 30000;
+/** The time limit of the push to main, with the wait in the queue, in ms. */
+export const MAIN_PUSH_MS = 8000;
+/** A fetch younger than this is used again, in ms. */
+export const REMOTE_FETCH_INTERVAL_MS = 5000;

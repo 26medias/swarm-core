@@ -4,10 +4,11 @@ import type { Failure, VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import type { LedgerEvent } from "./events";
+import { GitTimeout } from "./git/localRepo";
 import { record } from "./ledger";
 import type { PathClass } from "./guard";
 import { BATCH_MAX, MAX_INCONCLUSIVE, WAIT_FOR_HUMAN_S } from "./limits";
-import type { Manifest } from "./manifest";
+import { maxApplyFileBytes, type Manifest } from "./manifest";
 import { MAX_FAULTS } from "./intake";
 import { lockProject, stopPart, stopUnitTx } from "./stops";
 import { loadManifestAt } from "./units";
@@ -129,6 +130,18 @@ async function recordChangeLanded(ctx: Ctx, tx: pg.PoolClient, id: string, commi
  */
 export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: string[] }> {
     const state = await loadState(ctx);
+    // A `main` that moved back (a force push to an older commit) or that was rewritten has no commit after `known_head`:
+    // the range is empty, and `trailersSince` would see nothing. The lander stops. `known_head` moves to the head of
+    // `main`, and `stopped_from` keeps the old value, as for a foreign commit.
+    if (!(await ctx.repo.isOnMain(state.knownHead))) {
+        const head = await ctx.repo.headOfMain();
+        await withTx(ctx.db, async (tx) => {
+            await lockProject(tx, ctx.config.projectId);
+            await stopPart(ctx, tx, SYSTEM_ACTOR, "lander", "foreign_commit", { commit: head, rewritten: true });
+            await moveKnownHead(ctx, tx, head, true, state.stopped);
+        });
+        return { landed: [], foreign: [head] };
+    }
     const commits = await ctx.repo.trailersSince(state.knownHead);
     const landed: string[] = [];
     const foreign: string[] = [];
@@ -168,25 +181,32 @@ export async function reconcile(ctx: Ctx): Promise<{ landed: string[]; foreign: 
                 foreign.push(commit);
             }
         }
-        // In one statement, the right side reads the row from before the update: `stopped_from` gets the old `known_head`.
-        // A lander that was not stopped when this pass began takes a new value (a stale one is from an older stop).
-        await tx.query(
-            `UPDATE lander_state
-             SET stopped_from = CASE WHEN NOT $3::boolean THEN stopped_from
-                                     WHEN $4::boolean THEN COALESCE(stopped_from, known_head)
-                                     ELSE known_head END,
-                 known_head = $2
-             WHERE project = $1`,
-            [ctx.config.projectId, commits[commits.length - 1].commit, foreign.length > 0, state.stopped],
-        );
+        await moveKnownHead(ctx, tx, commits[commits.length - 1].commit, foreign.length > 0, state.stopped);
     });
     return { landed, foreign };
+}
+
+/**
+ * Moves `known_head` to `head`. In one statement, the right side reads the row from before the update: `stopped_from`
+ * gets the old `known_head`. A lander that was not stopped when the pass began takes a new value (a stale one is from
+ * an older stop).
+ */
+async function moveKnownHead(ctx: Ctx, tx: pg.PoolClient, head: string, foundForeign: boolean, wasStopped: boolean): Promise<void> {
+    await tx.query(
+        `UPDATE lander_state
+         SET stopped_from = CASE WHEN NOT $3::boolean THEN stopped_from
+                                 WHEN $4::boolean THEN COALESCE(stopped_from, known_head)
+                                 ELSE known_head END,
+             known_head = $2
+         WHERE project = $1`,
+        [ctx.config.projectId, head, foundForeign, wasStopped],
+    );
 }
 
 /** A verdict that the lander makes itself, with no check run. */
 const landerVerdict = (
     reason: "interaction" | "resource",
-    failure: "bundle_conflict" | "lander_input",
+    failure: "bundle_conflict" | "lander_input" | "too_large",
 ): VerdictRecord & { class: "REJECTED" } => ({
     class: "REJECTED",
     reason,
@@ -215,7 +235,7 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
  * The key of the advisory lock of the lander. Advisory locks are for the whole database. The schema is in the
  * key, so two hubs (or two test files) in two schemas of one database do not block each other.
  */
-const LANDER_LOCK = "hashtext('swarm.lander:' || current_schema() || ':' || $1)";
+export const LANDER_LOCK = "hashtext('swarm.lander:' || current_schema() || ':' || $1)";
 
 /**
  * Lands the oldest accepted submissions, up to `BATCH_MAX`, in one batch: one commit for each submission, one gate
@@ -247,7 +267,8 @@ interface Member {
     sub: { id: string; unit: string; account: string };
     /** The count of `INCONCLUSIVE` results that the submission had when the pass began. */
     inconclusiveCount: number;
-    patches: Buffer[];
+    /** The files of the patch store. Git reads them: the lander never holds a patch in memory. */
+    patches: { path: string }[];
     message: string;
     expectedTests: string[];
 }
@@ -338,11 +359,23 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     // The landing rule applies now, not when the patch entered the queue (spec 12.1). A submission that needs a review
     // leaves the batch: an `accepted` one starts to wait for a human. A `waiting` one that may land enters the batch.
     // The first BATCH_MAX that may land form the batch.
+    // A batch also has a cap in bytes (`SWARM_BATCH_MAX_BYTES`): it takes the next submission while the patch bytes of
+    // the batch stay under the cap. It always takes one. The order of the queue holds: after the first submission that
+    // does not fit, no later one joins the batch.
     const rows: Record<string, any>[] = [];
     const toWait: Record<string, any>[] = [];
+    let batchBytes = 0;
+    let full = false;
     for (const row of found.rows) {
         if (landingRule(manifestAtHead, row.path_class) === "land") {
-            if (rows.length < BATCH_MAX) rows.push(row);
+            if (rows.length < BATCH_MAX && !full) {
+                const bytes = (await ctx.store.sizeOf(row.patch_sha256)) ?? 0;
+                if (rows.length > 0 && batchBytes + bytes > ctx.config.maxBatchBytes) full = true;
+                else {
+                    rows.push(row);
+                    batchBytes += bytes;
+                }
+            }
         } else if (row.state === "accepted") {
             toWait.push(row);
         }
@@ -361,8 +394,8 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     const broken: { id: string; unit: string; account: string }[] = [];
     for (const row of rows) {
         const sub = { id: row.id as string, unit: row.unit as string, account: row.account as string };
-        const patch = await ctx.store.get(row.patch_sha256);
-        const bundle = row.bundle_sha256 ? await ctx.store.get(row.bundle_sha256) : null;
+        const patch = await ctx.store.pathOf(row.patch_sha256);
+        const bundle = row.bundle_sha256 ? await ctx.store.pathOf(row.bundle_sha256) : null;
         if (patch === null || (row.bundle_sha256 && bundle === null) || !Object.hasOwn(manifestAtHead.checks, row.check_id)) {
             process.stderr.write(`lander: submission ${sub.id} has a missing patch, bundle, or check\n`);
             broken.push(sub);
@@ -371,7 +404,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
         members.push({
             sub,
             inconclusiveCount: row.inconclusive_count,
-            patches: bundle === null ? [patch] : [patch, bundle],
+            patches: bundle === null ? [{ path: patch }] : [{ path: patch }, { path: bundle }],
             expectedTests: row.expected_tests,
             message: [
                 `Land ${sub.unit}: ${oneLine(row.title)}`,
@@ -403,6 +436,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     });
     if (batch.length === 0) return { kind: "idle" };
 
+    const applyOptions = { maxFileBytes: maxApplyFileBytes(manifestAtHead) };
     const abort = (ids: string[]) =>
         withTx(ctx.db, async (tx) => {
             await lockProject(tx, ctx.config.projectId);
@@ -420,13 +454,25 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
     const buildBatchChain = async (): Promise<boolean> => {
         for (;;) {
             if (batch.length === 0) return false;
-            const built = await ctx.repo.buildChain(head, batch.map((member) => ({ patches: member.patches, message: member.message })));
+            const built = await ctx.repo.buildChain(head, batch.map((member) => ({ patches: member.patches, message: member.message })), applyOptions);
             if (built.ok) {
                 commits = built.commits;
                 return true;
             }
+            if (built.fault) {
+                // A full disk or no memory is not the fault of a patch: nobody gets a verdict, and the batch goes back.
+                process.stderr.write("lander: the hub could not apply a patch (a fault of the hub). The batch goes back to the queue\n");
+                const first = batch[0].sub.id;
+                await abortAll();
+                last = { kind: "requeued", submission: first };
+                return false;
+            }
             const [bad] = batch.splice(built.failedItem, 1);
-            if (built.failedPatch === 1) {
+            if (built.tooLarge) {
+                // The apply stopped at a limit of the process: the patch is larger than the manifest allows.
+                await verdictOf(ctx, bad.sub, "landing", landerVerdict("resource", "too_large"));
+                last = { kind: "rejected", submission: bad.sub.id };
+            } else if (built.failedPatch === 1) {
                 // The patch applies and its bundle does not: the bundle conflicts with landed work.
                 await verdictOf(ctx, bad.sub, "landing", landerVerdict("interaction", "bundle_conflict"));
                 last = { kind: "rejected", submission: bad.sub.id };
@@ -507,7 +553,7 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
             return { kind: "unstable", submission: suspect.sub.id };
         }
         // Rule 8: the suspect alone on the head. It counts against the account only if it fails there too.
-        const aloneChain = await ctx.repo.buildChain(head, [{ patches: suspect.patches, message: suspect.message }]);
+        const aloneChain = await ctx.repo.buildChain(head, [{ patches: suspect.patches, message: suspect.message }], applyOptions);
         const alone = aloneChain.ok ? await judged(aloneChain.commits[0], expected([suspect])) : null;
         // A run with the patch that faults 2 times, after a passing tip, blames the patch (reason `resource`).
         const reason = repeat.class === "FAULT" ? "resource" : "interaction";
@@ -566,7 +612,19 @@ async function landPass(ctx: Ctx): Promise<LandResult> {
             return { kind: "idle" };
         }
         if (outcome) return outcome;
-        const end = await lastReadAndPush();
+        let end: "changed" | "pushed" | "not_pushed";
+        try {
+            end = await lastReadAndPush();
+        } catch (error) {
+            if (!(error instanceof GitTimeout)) throw error;
+            // The transaction rolled back, so nothing of the push is recorded. The push can still have reached the
+            // server. The next pass runs `reconcile` first: a commit on `main` with the trailers of an `accepted`
+            // submission is recorded as `landed`. When the push did not reach the server, the next pass builds the
+            // batch again. The backend reset its fetch cache.
+            process.stderr.write("lander: the push to main timed out; the next pass reconciles\n");
+            await abortAll();
+            return { kind: "requeued", submission: batch[0].sub.id };
+        }
         if (end === "changed") continue;
         if (end === "not_pushed") {
             await abortAll();
@@ -643,7 +701,7 @@ async function landChange(
     const change = row.id;
     const done = (result: "landed" | "rejected" | "requeued", commit?: string): LandResult =>
         ({ kind: "change", change, result, ...(commit ? { commit } : {}) });
-    const patch = await ctx.store.get(row.patch_sha256);
+    const patch = await ctx.store.pathOf(row.patch_sha256);
     const handle = (await ctx.db.query("SELECT handle FROM accounts WHERE id = $1", [row.account])).rows[0]?.handle;
     if (patch === null || handle === undefined) {
         process.stderr.write(`lander: change ${change} has a missing patch or account\n`);
@@ -653,7 +711,8 @@ async function landChange(
     // A change that was queued while the project was private does not land in a public project: there the owner acts
     // on the web page (the check of `ownerChange` and `ownerRevert` is at creation only). The manifest at the head
     // is read again here. This applies to owner changes and to reverts.
-    if ((await loadManifestAt(ctx, head)).public) {
+    const manifestAtHead = await loadManifestAt(ctx, head);
+    if (manifestAtHead.public) {
         await rejectChange(ctx, row, "accepted", "public", [{ name: "public" }]);
         return done("rejected");
     }
@@ -680,9 +739,15 @@ async function landChange(
         `Swarm-Patch: ${row.patch_sha256}`,
         ...(reverting ? [`Swarm-Reverts: ${row.reverts_unit}`] : []),
     ].join("\n");
-    const built = await ctx.repo.buildChain(head, [{ patches: [patch], message }]);
+    const built = await ctx.repo.buildChain(head, [{ patches: [{ path: patch }], message }], { maxFileBytes: maxApplyFileBytes(manifestAtHead) });
+    if (!built.ok && built.fault) {
+        process.stderr.write(`lander: the hub could not apply the patch of change ${change} (a fault of the hub)\n`);
+        await abort();
+        return done("requeued");
+    }
     if (!built.ok) {
-        await rejectChange(ctx, row, "landing", "does_not_apply", [{ name: "does_not_apply" }]);
+        if (built.tooLarge) await rejectChange(ctx, row, "landing", "resource", [{ name: "too_large" }]);
+        else await rejectChange(ctx, row, "landing", "does_not_apply", [{ name: "does_not_apply" }]);
         return done("rejected");
     }
     const commit = built.commits[0];
@@ -713,7 +778,16 @@ async function landChange(
         return done("rejected");
     }
 
-    const pushed = await ctx.repo.fastForwardMain(commit);
+    let pushed: Awaited<ReturnType<Ctx["repo"]["fastForwardMain"]>>;
+    try {
+        pushed = await ctx.repo.fastForwardMain(commit);
+    } catch (error) {
+        if (!(error instanceof GitTimeout)) throw error;
+        // As for a batch: the push can have reached the server. `reconcile` accepts a change in `accepted`.
+        process.stderr.write("lander: the push to main timed out; the next pass reconciles\n");
+        await abort();
+        return done("requeued");
+    }
     if (!pushed.ok) {
         await abort();
         return done("requeued");

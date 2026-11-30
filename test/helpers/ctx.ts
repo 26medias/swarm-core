@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalProcessChecker } from "../../src/check/localChecker";
 import { createAccount } from "../../src/accounts";
-import type { Ctx } from "../../src/ctx";
+import type { Config, Ctx } from "../../src/ctx";
 import type { Manifest } from "../../src/manifest";
 import { PatchStore } from "../../src/patchStore";
 import { loadManifestAt, parseUnitToml, postUnit, type UnitSpec } from "../../src/units";
@@ -54,7 +54,11 @@ export interface TestCtx {
     drop(): Promise<void>;
 }
 
-export async function testCtx(options: { planner?: boolean } = {}): Promise<TestCtx> {
+/**
+ * `config` replaces fields of the configuration before the fixture is seeded. The defaults of the helper are small
+ * (1 MB patches, 8 MB for a lease), so that the tests of the limits stay fast. The hub has larger defaults (see `loadConfig`).
+ */
+export async function testCtx(options: { planner?: boolean; config?: Partial<Config> } = {}): Promise<TestCtx> {
     const db = await testDb();
     let dataDir: string;
     try {
@@ -79,15 +83,18 @@ export async function testCtx(options: { planner?: boolean } = {}): Promise<Test
             secret: "test-secret-0123456789abcdef0123456789abcdef",
             leaseTtlS: 900,
             maxPatchBytes: 1048576,
+            maxFileBytes: 209715200,
+            maxBatchBytes: 419430400,
             maxLeaseUploads: 20,
             maxLeaseUploadBytes: 8 * 1024 * 1024,
             maxStoreBytes: 1024 * 1024 * 1024,
             hubUrl: "http://hub.test",
             dataDir,
+            ...options.config,
         },
         clock: () => new Date(now),
         repo: f.repo,
-        store: new PatchStore(path.join(dataDir, "patches"), 1048576),
+        store: new PatchStore(path.join(dataDir, "patches"), options.config?.maxPatchBytes ?? 1048576),
         checker: new LocalProcessChecker(f.repo, { sandbox: "none" }),
     };
     const drop = async () => {

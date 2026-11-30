@@ -1,0 +1,28 @@
+# PostgreSQL and the TLS proxy of a deployed hub. systemd runs the hub itself (deploy/swarm-hub.service).
+# Start: sudo docker compose --env-file /etc/swarm-core/compose.env -f /opt/swarm-core/deploy/compose.yml up -d
+services:
+    db:
+        image: postgres:17
+        restart: unless-stopped
+        ports:
+            - "127.0.0.1:5432:5432"
+        environment:
+            POSTGRES_USER: swarm
+            POSTGRES_DB: swarm
+            POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD in /etc/swarm-core/compose.env}
+        volumes:
+            - pg-data:/var/lib/postgresql/data
+    caddy:
+        image: caddy:2.10.2
+        restart: unless-stopped
+        network_mode: host
+        environment:
+            SWARM_HOST: ${SWARM_HOST:?set SWARM_HOST in /etc/swarm-core/compose.env}
+        volumes:
+            - ./Caddyfile:/etc/caddy/Caddyfile:ro
+            - caddy-data:/data
+            - caddy-config:/config
+volumes:
+    pg-data:
+    caddy-data:
+    caddy-config:

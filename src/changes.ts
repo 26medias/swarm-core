@@ -3,12 +3,14 @@ import type pg from "pg";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
-import { hasHiddenNameChars, MAX_FILE_BYTES, staticGuard, type PathClass } from "./guard";
+import { guardReadsContent, hasHiddenNameChars, staticGuard, type PathClass } from "./guard";
 import { record } from "./ledger";
 import { SUSPECT_S } from "./limits";
-import type { Manifest } from "./manifest";
+import { maxApplyFileBytes, parseManifest, type Manifest } from "./manifest";
 import { lockProject, stopUnitTx } from "./stops";
-import { loadManifestAt } from "./units";
+import { loadManifestAt, manifestCeilings } from "./units";
+
+const MANIFEST_PATH = "swarm/project.toml";
 
 export type RevertReason = "harm" | "defect" | "other";
 const REVERT_REASONS: readonly string[] = ["harm", "defect", "other"];
@@ -17,18 +19,44 @@ const REVERT_REASONS: readonly string[] = ["harm", "defect", "other"];
  * Builds the patch on `baseCommit` and runs the guard in owner mode on the result (`does_not_apply`, `guard`). The
  * guard reads the content of each added or modified text file. This is a read of Git objects only.
  */
-async function guardOwnerPatch(ctx: Ctx, manifest: Manifest, patch: Buffer, baseCommit: string): Promise<PathClass> {
-    const built = await ctx.repo.buildCommit(baseCommit, [patch], "owner change");
-    if (!built.ok) throw new DomainError("does_not_apply", "the patch does not apply on the base commit");
+async function guardOwnerPatch(
+    ctx: Ctx,
+    manifest: Manifest,
+    patch: Buffer,
+    baseCommit: string,
+    manifestMode: "strict" | "cut",
+): Promise<PathClass> {
+    const built = await ctx.repo.buildCommit(baseCommit, [patch], "owner change", { maxFileBytes: maxApplyFileBytes(manifest) });
+    if (!built.ok && built.fault) throw new Error("the hub could not apply the patch (a fault of the hub, not of the patch)");
+    if (!built.ok) {
+        throw built.tooLarge
+            ? new DomainError("too_large", "the patch needs more memory or file space than the limits allow")
+            : new DomainError("does_not_apply", "the patch does not apply on the base commit");
+    }
     const changes = await ctx.repo.diffPaths(baseCommit, built.commit);
     const contents = new Map<string, Buffer>();
     for (const c of changes) {
-        if ((c.status !== "A" && c.status !== "M") || c.mode !== "100644" || c.binary || c.size > MAX_FILE_BYTES) continue;
+        if (!guardReadsContent(c, manifest)) continue;
         const content = await ctx.repo.readFile(built.commit, c.path);
         if (content !== null) contents.set(c.path, content);
     }
     const guard = staticGuard(changes, { scopeWrite: [] }, manifest, { contents, owner: true });
     if (!guard.ok) throw new DomainError("guard", guard.code);
+    // A patch that changes the manifest must give a manifest that the hub accepts, with the ceilings of the hub. For an
+    // owner change a value above a ceiling is an error (strict): the owner sees it now, and not when a later landing
+    // stops. A revert puts back an old manifest that the owner did not write now: its values are cut and the log says so.
+    if (changes.some((c) => c.path === MANIFEST_PATH)) {
+        const next = await ctx.repo.readFile(built.commit, MANIFEST_PATH);
+        try {
+            if (next === null) throw new Error("the manifest is deleted");
+            const parsed = parseManifest(next.toString("utf8"), { ...manifestCeilings(ctx), strict: manifestMode === "strict" });
+            if (parsed.cuts.length > 0) {
+                process.stderr.write(`revert: the manifest that it puts back has ${parsed.cuts.join(", ")} above the ceilings of the hub (cut)\n`);
+            }
+        } catch {
+            throw new DomainError("guard", "manifest");
+        }
+    }
     return guard.pathClass;
 }
 
@@ -56,7 +84,7 @@ export async function ownerChange(
     if (input.title.trim() === "" || input.title.length > 100 || hasHiddenNameChars(input.title)) {
         throw new DomainError("title", "1 to 100 characters, no line break");
     }
-    const pathClass = await guardOwnerPatch(ctx, manifest, patch, input.baseCommit);
+    const pathClass = await guardOwnerPatch(ctx, manifest, patch, input.baseCommit, "strict");
 
     return withTx(ctx.db, async (tx) => {
         // The project lock comes first (the lock order), so two equal calls run one after the other.
@@ -127,7 +155,7 @@ export async function ownerRevert(
     if (manifest.public) throw new DomainError("public", "in a public project the owner acts on the web page");
     const patchSha256 = await ctx.store.put(await ctx.repo.makeRevertPatch(unit.landed_commit));
     const patch = (await ctx.store.get(patchSha256))!;
-    const pathClass = await guardOwnerPatch(ctx, manifest, patch, head);
+    const pathClass = await guardOwnerPatch(ctx, manifest, patch, head, "cut");
     const title = `Revert ${unit.id}: ${unit.title}`;
 
     return withTx(ctx.db, async (tx) => {

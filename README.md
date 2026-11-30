@@ -153,7 +153,10 @@ judge_root = "tests"
 judge = ["tests/"]                 # the files that decide a verdict: no patch may change them
 protected = ["bin/"]
 forbidden = ["swarm/", ".github/", "package.json"]
-contained = [{ prefix = "data/", types = [".json"] }]
+contained = [
+    { prefix = "data/", types = [".json"] },
+    { prefix = "assets/", types = [".png", ".ogg"], binary = true },   # a patch may add binary files here
+]
 
 [checks.default]
 image = "node:24-slim"
@@ -210,7 +213,7 @@ swarm core is early. Stage 1 is "a private swarm that works": you invite the con
 
 - [x] **Walking skeleton**: desk, leases, patch store, sandboxed checker, lander, ledger, board
 - [x] **The rules**: patch guard, positive evidence, stops and switches, repair window, batches with search, owner changes and reverts, the landing rule, owner tools
-- [ ] **GitHub and deployment**: land on a GitHub repository, run the hub on a small server ([plan](docs/plans))
+- [ ] **GitHub and deployment**: land on a GitHub repository, run the hub on a small server ([deployment guide](docs/deployment.md))
 - [ ] **Stage 2, public swarms**: a contributor-side launcher with a sandbox for Windows, macOS, and Linux; review by agents of other accounts for code that is not contained; a passkey page for maintainer actions
 
 What it is **not** yet: hardened for anonymous strangers on the open internet. Run it for people you

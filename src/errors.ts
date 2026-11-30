@@ -32,7 +32,8 @@ export type DomainCode =
     | "public"
     | "guard"
     | "reason"
-    | "input";
+    | "input"
+    | "busy";
 
 /** An error of the domain. The message starts with the code. Only this error reaches a client as a code. */
 export class DomainError extends Error {

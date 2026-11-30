@@ -7,6 +7,8 @@ import { status, submit } from "../submit";
 import { registerOwnerTools } from "./owner";
 
 const MAX_CONTEXT_CHARS = 20000;
+/** A `swarm_next` call that takes longer than this writes one line to standard error, in ms. */
+const SLOW_CALL_MS = 1000;
 const MAX_NOTE_CHARS = 500;
 const RELEASE_REASONS = [
     "out_of_time",
@@ -127,7 +129,17 @@ export function createMcp(ctx: Ctx) {
                         .describe("Set to true to ask for one more unit while you still hold a lease."),
                 }),
             },
-            (args) => run(() => next(ctx, accountId(), args.session, { another: args.another })),
+            (args) =>
+                run(async () => {
+                    const started = Date.now();
+                    try {
+                        return await next(ctx, accountId(), args.session, { another: args.another });
+                    } finally {
+                        // The JSON result of the agent CLI has no time for a tool call, so the hub measures it.
+                        const ms = Date.now() - started;
+                        if (ms > SLOW_CALL_MS) process.stderr.write(`desk: swarm_next ${ms} ms\n`);
+                    }
+                }),
         );
 
         server.registerTool(

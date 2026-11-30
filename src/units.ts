@@ -5,10 +5,14 @@ import type { VerdictRecord } from "./check/verdict";
 import type { Ctx } from "./ctx";
 import { withTx } from "./db";
 import { DomainError } from "./errors";
+import type { RepositoryBackend } from "./git/repository";
 import { record } from "./ledger";
-import { parseManifest, type CheckDefinition, type Manifest } from "./manifest";
+import { maxApplyFileBytes, parseManifest, type CheckDefinition, type Manifest, type ManifestCeilings } from "./manifest";
 import { normalizePrefix, scopesOverlap } from "./scope";
 import { lockProject } from "./stops";
+
+/** The actor of the hub CLI. The CLI runs on the hub machine with the database URL, so it acts as the owner. */
+export const OWNER_CLI_ACTOR = "owner-cli";
 
 const PG_UNIQUE_VIOLATION = "23505";
 export const UNIT_ID = /^U-[a-z0-9]+-\d{4}$/;
@@ -78,11 +82,42 @@ export function parseUnitToml(tomlText: string): UnitSpec {
     };
 }
 
+/** The most manifests that the cache keeps for one repository instance. */
+const MANIFEST_CACHE_MAX = 64;
+
+/**
+ * The parsed manifests by repository instance and then by commit. The content of a commit never changes, so an entry
+ * never goes stale. A caller gets a copy (`structuredClone`) and cannot change the cache. The cache saves a read in the
+ * Git queue, which a remote repository can make slow (the desk reads the manifest of a lease base under the project lock).
+ */
+const manifestCache = new WeakMap<RepositoryBackend, Map<string, Manifest>>();
+
+/** The ceilings of the hub for the values of a manifest. */
+export function manifestCeilings(ctx: Ctx): ManifestCeilings {
+    return { maxPatchBytes: ctx.config.maxPatchBytes, maxFileBytes: ctx.config.maxFileBytes };
+}
+
 /** Reads and parses `swarm/project.toml` at the commit. */
 export async function loadManifestAt(ctx: Ctx, commit: string): Promise<Manifest> {
+    let cache = manifestCache.get(ctx.repo);
+    if (cache === undefined) {
+        cache = new Map();
+        manifestCache.set(ctx.repo, cache);
+    }
+    const cached = cache.get(commit);
+    if (cached !== undefined) return structuredClone(cached);
     const text = await ctx.repo.readFile(commit, "swarm/project.toml");
     if (text === null) throw new Error(`manifest: swarm/project.toml is not in commit ${commit}`);
-    return parseManifest(text.toString("utf8"));
+    const manifest = parseManifest(text.toString("utf8"), manifestCeilings(ctx));
+    // A value above a ceiling of the hub is cut, and the log says so (one line for each commit: the cache holds it).
+    if (manifest.cuts.length > 0) {
+        process.stderr.write(`manifest at ${commit}: ${manifest.cuts.join(", ")} cut to the ceilings of the hub\n`);
+    }
+    for (const warning of manifest.warnings) process.stderr.write(`manifest at ${commit}: warning: ${warning}\n`);
+    cache.set(commit, structuredClone(manifest));
+    // A Map keeps the order of insertion, so the first key is the oldest entry.
+    if (cache.size > MANIFEST_CACHE_MAX) cache.delete(cache.keys().next().value as string);
+    return manifest;
 }
 
 /** Checks the unit against the rules of spec 7.3 and 14.2. Returns the normalized scope. */
@@ -156,12 +191,15 @@ export async function checkOnBase(
         base: string;
         bundle: Buffer | null;
         judgeRoot: string;
+        manifest: Manifest;
     },
 ): Promise<{ expectedTests: string[]; baseCheck: BaseCheck | null }> {
     let run: VerdictRecord | null = null;
     if (input.bundle !== null) {
         try {
-            const built = await ctx.repo.buildCommit(input.base, [input.bundle], `bundle of ${input.unitId}`);
+            const built = await ctx.repo.buildCommit(input.base, [input.bundle], `bundle of ${input.unitId}`, {
+                maxFileBytes: maxApplyFileBytes(input.manifest),
+            });
             run = built.ok
                 ? await ctx.checker.checkCommit({ commit: built.commit, check: input.check })
                 : { class: "FAULT", failures: [], tests: [], logTail: "", runner: "units", durationMs: 0 };
@@ -214,7 +252,7 @@ async function makeBundlePatch(
         }
         throw error;
     }
-    const built = await ctx.repo.buildCommit(head, [patch], `bundle of ${unitId}`);
+    const built = await ctx.repo.buildCommit(head, [patch], `bundle of ${unitId}`, { maxFileBytes: maxApplyFileBytes(manifest) });
     if (!built.ok) throw new DomainError("bundle", "the bundle patch does not apply");
     const changes = await ctx.repo.diffPaths(head, built.commit);
     const bad = changes.find((c) => c.status !== "A" || !c.path.startsWith(dir));
@@ -222,6 +260,18 @@ async function makeBundlePatch(
         throw new DomainError("bundle", `the bundle changes ${bad ? bad.path : "an unexpected set of files"}`);
     }
     return patch;
+}
+
+/**
+ * Throws DomainError("role") unless the actor is the hub CLI, or an account with the role `planner` or `owner`.
+ * The tool list guards the MCP tools too, but the domain function does not trust its caller.
+ */
+async function requirePlanner(ctx: Ctx, actor: string): Promise<void> {
+    if (actor === OWNER_CLI_ACTOR) return;
+    const found = await ctx.db.query("SELECT role FROM accounts WHERE id = $1", [actor]);
+    if (!found.rowCount || !["planner", "owner"].includes(found.rows[0].role)) {
+        throw new DomainError("role", "the role of the account cannot post or update units");
+    }
 }
 
 /**
@@ -236,6 +286,7 @@ export async function postUnit(
     spec: UnitSpec,
     bundleFiles: { name: string; content: Buffer }[],
 ): Promise<{ unit: string; bundleSha256: string | null; expectedTests: string[] }> {
+    await requirePlanner(ctx, actor);
     const head = await ctx.repo.headOfMain();
     const manifest = await loadManifestAt(ctx, head);
     const scope = validate(spec, manifest);
@@ -253,6 +304,7 @@ export async function postUnit(
         base: head,
         bundle: patch,
         judgeRoot: manifest.judgeRoot,
+        manifest,
     });
     const bundleSha256 = patch === null ? null : await ctx.store.put(patch);
 
@@ -343,6 +395,7 @@ export async function updateUnit(
     changes: Partial<Omit<UnitSpec, "id" | "kind">>,
     bundleFiles?: { name: string; content: Buffer }[],
 ): Promise<{ bundleSha256: string | null; expectedTests: string[] }> {
+    await requirePlanner(ctx, actor);
     if (Object.hasOwn(changes, "id") || Object.hasOwn(changes, "kind")) {
         throw new DomainError("id", "the id and the kind of a unit do not change");
     }
@@ -403,6 +456,7 @@ export async function updateUnit(
         base: head,
         bundle: patch,
         judgeRoot: manifest.judgeRoot,
+        manifest,
     });
     const bundleSha256 = patch === null ? null : await ctx.store.put(patch);
 
