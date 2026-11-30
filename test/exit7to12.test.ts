@@ -9,8 +9,8 @@ import { workerTick } from "../src/worker";
 import type { TestCtx } from "./helpers/ctx";
 import { writeMul, writeSub } from "./helpers/edits";
 import { drain, followSteps, ownerChangeViaMcp, startHub, submitBytes, workOn } from "./helpers/e2e";
-import { alwaysFaults, beforeRun, lossyOnce, scriptCommitRuns } from "./helpers/faults";
-import { breakerUnit, opUnit } from "./helpers/ops";
+import { afterCommitRun, alwaysFaults, beforeRun, commitBarrier, lossyOnce, scriptCommitRuns } from "./helpers/faults";
+import { breakerUnit, opUnit, postOp } from "./helpers/ops";
 import { unitArg } from "./helpers/owner";
 import { joinInput, latestVerdict, projectLockWaiters, submissionState, unitRow } from "./helpers/scenario";
 import { call, connect } from "./helpers/wire";
@@ -119,33 +119,47 @@ describe("stage 1 exit tests 7 to 12", () => {
         await hub.close();
     });
 
-    it("exit 8f: a patch that passes its own check and fails later is rejected in the lander, and the rejection counts", async () => {
+    // The patch reads the real clock, because the check runs in a child process. Section 17 says 10 minutes. The normal
+    // suite uses 30 s. Run it with `SWARM_EXIT8F_LATER_S=600` for the full time.
+    const LATER_S = Number(process.env.SWARM_EXIT8F_LATER_S ?? "30");
+    it(`exit 8f: a patch that passes its own check and fails ${LATER_S} s later is rejected in the lander, and the rejection counts`, async () => {
         const hub = await startHub();
         await hub.t.postFixtureUnits();
-        const bomb = join(hub.t.ctx.config.dataDir, "bomb");
+        const deadline = Date.now() + LATER_S * 1000;
         const w = await workOn(hub, await connect(hub.url, hub.t.ann.token), async (d) => {
-            await writeFile(join(d, "src/ops/mul.mjs"), `import { existsSync } from "node:fs";\n`
-                + `export default (a, b) => existsSync(${JSON.stringify(bomb)}) ? a + b : a * b;\n`);
+            await writeFile(join(d, "src/ops/mul.mjs"), `export default (a, b) => Date.now() < ${deadline} ? a * b : a + b;\n`);
         });
-        await drain(hub.t);
-        await writeFile(bomb, "");
+        await drain(hub.t);                                                      // the check runs before the deadline: ACCEPTED
+        expect(await submissionState(hub.t, w.submission)).toBe("accepted");
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()) + 500));
         expect(await landNext(hub.t.ctx)).toEqual({ kind: "rejected", submission: w.submission });
         expect(await latestVerdict(hub.t, w.submission)).toMatchObject({ reason: "interaction", counts_against_account: true });
         await hub.close();
-    });
+    }, (LATER_S + 90) * 1000);
 
     it("exit 9: two units whose bundles are posted at the same time both land, in each order; twin: a bundle that changes an existing judge file is refused", async () => {
         for (const subFirst of [false, true]) {
             const hub = await startHub();
             const owner = await connect(hub.url, hub.t.owner.token);
-            await call(owner, "owner_post_units", { units: [
-                unitArg(hub.t.unit1, [{ name: "mul.test.mjs", content: hub.t.mulTest }]),
-                unitArg(hub.t.unit2, [{ name: "sub.test.mjs", content: hub.t.subTest }]),
-            ] });
+            const ownerB = await connect(hub.url, hub.t.owner.token);
+            // Two posts at the same time, on two connections. The barrier opens only when both base runs are in flight,
+            // so a post that waited for the other one (a lock around the base run) would never finish.
+            const real = hub.t.ctx.checker;
+            hub.t.ctx.checker = commitBarrier(real, 2);
+            const [r1, r2] = await Promise.all([
+                call(owner, "owner_post_units", { units: [unitArg(hub.t.unit1, [{ name: "mul.test.mjs", content: hub.t.mulTest }])] }),
+                call(ownerB, "owner_post_units", { units: [unitArg(hub.t.unit2, [{ name: "sub.test.mjs", content: hub.t.subTest }])] }),
+            ]);
+            expect(r1.results).toMatchObject([{ id: "U-calc-0001", ok: true }]);
+            expect(r2.results).toMatchObject([{ id: "U-calc-0002", ok: true }]);
+            hub.t.ctx.checker = real;
             const a = await connect(hub.url, hub.t.ann.token), b = await connect(hub.url, hub.t.bob.token);
-            const na = await call(a, "swarm_next", { session: (await call(a, "swarm_join", joinArgs)).session });   // unit 1
-            const nb = await call(b, "swarm_next", { session: (await call(b, "swarm_join", joinArgs)).session });   // unit 2
-            const wa = await followSteps(na, writeMul), wb = await followSteps(nb, writeSub);
+            // The two posts ran at the same time, so the order of the two units is not fixed. Each agent edits for its unit.
+            const na = await call(a, "swarm_next", { session: (await call(a, "swarm_join", joinArgs)).session });
+            const nb = await call(b, "swarm_next", { session: (await call(b, "swarm_join", joinArgs)).session });
+            const editFor = (n: { unit: { id: string } }) => (n.unit.id === "U-calc-0001" ? writeMul : writeSub);
+            expect([na.unit.id, nb.unit.id].sort()).toEqual(["U-calc-0001", "U-calc-0002"]);
+            const wa = await followSteps(na, editFor(na)), wb = await followSteps(nb, editFor(nb));
             const submitA = () => call(a, "swarm_submit", { lease: na.lease.token, patch_sha256: wa.patchSha256, base_commit: na.workTree.baseCommit, local_check: "passed" });
             const submitB = () => call(b, "swarm_submit", { lease: nb.lease.token, patch_sha256: wb.patchSha256, base_commit: nb.workTree.baseCommit, local_check: "passed" });
             const order = subFirst ? [await submitB(), await submitA()] : [await submitA(), await submitB()];
@@ -217,12 +231,26 @@ describe("stage 1 exit tests 7 to 12", () => {
         hub.t.ctx.checker = real;
         for (const s of [s1, s2]) expect(await submissionState(hub.t, s.submission)).toBe("cancelled");
         expect(await hub.t.ctx.repo.headOfMain()).toBe(hub.t.f.head);
+        // The third window: after the gate run and before the push. Unit 3 is the next ready unit.
+        const s3 = await workOn(hub, await connect(hub.url, hub.t.cat.token), async (d) => {
+            const file = join(d, "src/ops/add.mjs");
+            await writeFile(file, `${await readFile(file, "utf8")}// tidy\n`);
+        });
+        await drain(hub.t);
+        expect(await submissionState(hub.t, s3.submission)).toBe("accepted");
+        hub.t.ctx.checker = afterCommitRun(real, 1, () => call(owner, "owner_withdraw", { unit: "U-calc-0003" }));
+        expect(await landNext(hub.t.ctx)).toEqual({ kind: "idle" });
+        hub.t.ctx.checker = real;
+        expect(await submissionState(hub.t, s3.submission)).toBe("cancelled");
+        expect(await hub.t.ctx.repo.headOfMain()).toBe(hub.t.f.head);
+        // Unit 3 is withdrawn now, so the twin needs another ready unit.
+        await postOp(hub.t, opUnit(13, "div", "(a, b) => a / b", ["8", "2"], "4"));
         await call(owner, "owner_stop", {});
         const cat = await connect(hub.url, hub.t.cat.token);
         const jc = await call(cat, "swarm_join", joinArgs);
         expect(await call(cat, "swarm_next", { session: jc.session })).toMatchObject({ kind: "none", reason: "stopped" });
         await call(owner, "owner_resume", { part: "issue" });                    // twin
-        expect(await call(cat, "swarm_next", { session: jc.session })).toMatchObject({ kind: "unit", unit: { id: "U-calc-0003" } });
+        expect(await call(cat, "swarm_next", { session: jc.session })).toMatchObject({ kind: "unit", unit: { id: "U-calc-0013" } });
         await hub.close();
     });
 

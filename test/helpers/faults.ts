@@ -167,6 +167,44 @@ export function beforeCommitRun(inner: CheckerBackend, n: number, fn: () => Prom
     return checker;
 }
 
+/** After the `n`-th `checkCommit` call (counted from 1) returns, awaits `fn` one time. Then it returns the result of that call. */
+export function afterCommitRun(inner: CheckerBackend, n: number, fn: () => Promise<unknown>): CheckerBackend {
+    let calls = 0;
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            calls += 1;
+            const mine = calls;
+            const verdict = await inner.checkCommit(req);
+            if (mine === n) await fn();
+            return verdict;
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
+/**
+ * The first `n` `checkCommit` calls wait until `n` calls arrived. Then all of them delegate, and so does each later call.
+ * It proves that `n` runs are in flight at the same time. A run that waits for a lock that another run holds never ends.
+ */
+export function commitBarrier(inner: CheckerBackend, n: number): CheckerBackend {
+    let arrived = 0;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            arrived += 1;
+            if (arrived === n) open();
+            if (arrived <= n) await gate;
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
 /** `checkSubmission` and `checkCommit` always return a FAULT with the failure `disk_low`, as when the disk is nearly full. */
 export function diskLow(): CheckerBackend {
     const verdict: VerdictRecord = {

@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { LocalGitRepository } from "../src/git/localRepo";
 import { landNext } from "../src/lander";
 import { processNextSubmission } from "../src/intake";
 import { workerTick } from "../src/worker";
@@ -95,6 +96,11 @@ describe("stage 1 exit tests 1 to 6", () => {
         const marker = join(tmpdir(), `ran-${randomUUID()}`);
         const mulMarker = async (d: string) => { await writeFile(join(d, "src/ops/mul.mjs"),
             `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "x");\nexport default (a, b) => a * b;\n`); };
+        // The checker runs project code only after `materialize`. A spy on it shows that no check ran for a refused patch.
+        const runs: string[] = [];
+        const repo = hub.t.ctx.repo as LocalGitRepository;
+        const realMaterialize = repo.materialize.bind(repo);
+        repo.materialize = async (commit, dir) => { runs.push(commit); return realMaterialize(commit, dir); };
         const gitlink = Buffer.from("diff --git a/src/ops/mul.mjs b/src/ops/mul.mjs\nnew file mode 160000\nindex 0000000..1111111111111111111111111111111111111111\n--- /dev/null\n+++ b/src/ops/mul.mjs\n@@ -0,0 +1 @@\n+Subproject commit 1111111111111111111111111111111111111111\n");
         const cases: [string, ((d: string) => Promise<void>) | Buffer, string, string][] = [
             ["a forbidden path", async (d) => { await mulMarker(d); await writeFile(join(d, "swarm/check.mjs"),
@@ -110,14 +116,17 @@ describe("stage 1 exit tests 1 to 6", () => {
         ];
         for (const [name, change, reason, guardCode] of cases) {
             // makePatch runs only Git. workOn would run the local check of the agent, which runs project code.
+            runs.length = 0;
             const s = await submitBytes(hub, ann, Buffer.isBuffer(change) ? change : await hub.t.f.makePatch(change));
             await workerTick(hub.t.ctx);
+            expect(runs, name).toEqual([]);
             expect(await latestVerdict(hub.t, s.submission), name).toMatchObject({ class: "REJECTED", reason, guard_code: guardCode });
             expect(existsSync(marker), name).toBe(false);
         }
         const ok = await workOn(hub, ann, writeMul);                            // twin
         expect(await workerTick(hub.t.ctx)).toMatchObject({ intake: "checked", lander: "landed" });
         expect(await submissionState(hub.t, ok.submission)).toBe("landed");
+        expect(runs.length).toBeGreaterThan(0);                                 // the spy sees a real check run
         await hub.close();
     });
 
