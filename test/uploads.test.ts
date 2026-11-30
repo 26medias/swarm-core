@@ -4,7 +4,7 @@ import { loadConfig } from "../src/config";
 import { beat, release } from "../src/desk";
 import { processNextSubmission } from "../src/intake";
 import { rebuildProjections } from "../src/ledger";
-import { submit } from "../src/submit";
+import { removeEndedUploads, submit } from "../src/submit";
 import { postUnit } from "../src/units";
 import { workerTick } from "../src/worker";
 import { testCtx, type TestCtx } from "./helpers/ctx";
@@ -128,4 +128,16 @@ it("keeps the blob of a live submission and the bundle of a unit (R8)", async ()
     expect(await inStore(sha), "the blob of a submission is never removed").toBe(true);
     expect(await processNextSubmission(ctx)).toEqual({ kind: "idle" });
     expect((await ctx.db.query("SELECT state FROM submissions")).rows[0].state).toBe("landed");
+});
+
+it("keeps a blob that the submission of another lease references, when the lease that uploaded it ends (R8)", async () => {
+    const { ctx, ann, bob } = t;
+    const a = await takeUnit(t, ann);
+    const sha = shaOf((await upload(a.lease, "the same bytes for two leases")).text);
+    const b = await takeUnit(t, bob);
+    // Bob submits the blob of ann with no upload of his own: the submit needs only the blob in the store.
+    await submit(ctx, b.lease.token, { patchSha256: sha, baseCommit: b.workTree.baseCommit, localCheck: "not_run" });
+    await release(ctx, a.lease.token, { reason: "too_hard" });
+    await removeEndedUploads(ctx);
+    expect(await inStore(sha)).toBe(true);
 });
