@@ -4,6 +4,7 @@ import type { Ctx } from "../ctx";
 import { beat, join, next, release, useLease, type ReleaseReason } from "../desk";
 import { DomainError } from "../errors";
 import { status, submit } from "../submit";
+import { registerOwnerTools } from "./owner";
 
 const MAX_CONTEXT_CHARS = 20000;
 const MAX_NOTE_CHARS = 500;
@@ -80,12 +81,17 @@ const capabilitiesSchema = z
 /** The MCP handler. The factory runs for each HTTP request. The account is in `authInfo.extra.account`. */
 export function createMcp(ctx: Ctx) {
     return createMcpHandler((rc) => {
+        const account = rc.authInfo?.extra?.account as { id?: string; role?: string } | undefined;
         const accountId = (): string => {
-            const account = rc.authInfo?.extra?.account as { id?: string } | undefined;
             if (!account?.id) throw new Error("no account in the request");
             return account.id;
         };
         const server = new McpServer({ name: "swarm-core", version: "0.1.0" });
+        // The roles do not mix. A planner and an owner get the owner tools only. A contributor gets the swarm tools only.
+        if (account?.role === "planner" || account?.role === "owner") {
+            registerOwnerTools(server, ctx, { id: account.id!, role: account.role });
+            return server;
+        }
 
         server.registerTool(
             "swarm_join",

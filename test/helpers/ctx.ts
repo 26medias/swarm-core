@@ -24,6 +24,11 @@ export interface TestCtx {
     ctx: Ctx;
     /** `owner` has the role owner. The other three are contributors. */
     owner: TestAccount;
+    /**
+     * An account with the role planner. `testCtx({ planner: true })` makes it. Without that option the getter throws:
+     * plan 1 tests count the accounts of the fixture, so a planner is not in the default fixture.
+     */
+    planner: TestAccount;
     ann: TestAccount;
     bob: TestAccount;
     cat: TestAccount;
@@ -49,7 +54,7 @@ export interface TestCtx {
     drop(): Promise<void>;
 }
 
-export async function testCtx(): Promise<TestCtx> {
+export async function testCtx(options: { planner?: boolean } = {}): Promise<TestCtx> {
     const db = await testDb();
     let dataDir: string;
     try {
@@ -98,14 +103,19 @@ export async function testCtx(): Promise<TestCtx> {
     };
     let extras;
     try {
-        extras = await seed(ctx);
+        extras = await seed(ctx, options.planner === true);
     } catch (error) {
         await drop();
         throw error;
     }
+    const { planner, ...fixture } = extras;
     return {
         ctx,
-        ...extras,
+        ...fixture,
+        get planner(): TestAccount {
+            if (planner === null) throw new Error("no planner: call testCtx({ planner: true })");
+            return planner;
+        },
         f,
         advance(seconds) {
             now += seconds * 1000;
@@ -118,11 +128,12 @@ export async function testCtx(): Promise<TestCtx> {
 }
 
 /** Makes the accounts, the unit specs, and the bundle files of the fixture. */
-async function seed(ctx: Ctx) {
+async function seed(ctx: Ctx, withPlanner: boolean) {
     const owner = { handle: "owner", ...(await createAccount(ctx, { handle: "owner", role: "owner" })) };
     const ann = { handle: "ann", ...(await createAccount(ctx, { handle: "ann", role: "contributor" })) };
     const bob = { handle: "bob", ...(await createAccount(ctx, { handle: "bob", role: "contributor" })) };
     const cat = { handle: "cat", ...(await createAccount(ctx, { handle: "cat", role: "contributor" })) };
+    const planner = withPlanner ? { handle: "planner", ...(await createAccount(ctx, { handle: "planner", role: "planner" })) } : null;
     const unit = async (n: number) =>
         parseUnitToml(await readFile(path.join(UNITS, `U-calc-000${n}`, "unit.toml"), "utf8"));
     const [unit1, unit2, unit3] = [await unit(1), await unit(2), await unit(3)];
@@ -131,6 +142,7 @@ async function seed(ctx: Ctx) {
     const manifest = await loadManifestAt(ctx, await ctx.repo.headOfMain());
     return {
         owner,
+        planner,
         ann,
         bob,
         cat,

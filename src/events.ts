@@ -11,7 +11,7 @@ export type LedgerEvent =
     | {
         type: "account.created";
         subject: string;
-        data: { handle: string; role: "contributor" | "owner" };
+        data: { handle: string; role: "contributor" | "planner" | "owner" };
     }
     | {
         type: "unit.posted";
