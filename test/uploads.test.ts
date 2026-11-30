@@ -9,7 +9,7 @@ import { postUnit } from "../src/units";
 import { workerTick } from "../src/worker";
 import { testCtx, type TestCtx } from "./helpers/ctx";
 import { writeMul, writeMulAsAdd } from "./helpers/edits";
-import { landUnit1, submissionState, submitPatch, takeUnit } from "./helpers/scenario";
+import { acceptedSubmission, landUnit1, submissionState, submitPatch, takeUnit } from "./helpers/scenario";
 import { startTestServer } from "./helpers/wire";
 
 let t: TestCtx;
@@ -144,6 +144,31 @@ it("does not count the blobs of landed and rejected submissions against the stor
     ctx.config.maxStoreBytes = blobs.reduce((sum, row) => sum + Number(row.bytes), 0);
     const next = await takeUnit(t, cat);
     expect((await upload(next.lease, "a new patch after the store is full")).status).toBe(200);
+});
+
+it("does not count the blob of a rejected submission against the store limit (D4, V9)", async () => {
+    const { ctx, bob, cat } = t;
+    const wrong = await submitPatch(t, bob, await t.f.makePatch(writeMulAsAdd));
+    expect(await processNextSubmission(ctx)).toMatchObject({ kind: "checked", submission: wrong.submission, verdict: "REJECTED" });
+    const bytes = Number((await ctx.db.query("SELECT bytes FROM uploads")).rows[0].bytes);
+    expect(bytes).toBeGreaterThan(100);
+    // The limit is smaller than the rejected blob. A small upload fits only if the rejected blob does not count.
+    ctx.config.maxStoreBytes = 100;
+    const next = await takeUnit(t, cat);
+    expect((await upload(next.lease, Buffer.alloc(50, 0x61))).status).toBe(200);
+});
+
+it("counts the blob of an accepted submission that is not landed against the store limit (D4, V10)", async () => {
+    const { ctx, ann, cat } = t;
+    await acceptedSubmission(t, ann, writeMul);
+    const bytes = Number((await ctx.db.query("SELECT bytes FROM uploads")).rows[0].bytes);
+    // The limit has room for 10 bytes more than the accepted blob. An upload of 50 bytes must not fit.
+    ctx.config.maxStoreBytes = bytes + 10;
+    const next = await takeUnit(t, cat);
+    const refused = await upload(next.lease, Buffer.alloc(50, 0x61));
+    expect(refused.status).toBe(507);
+    expect(refused.text).toMatch(/^store_full/);
+    expect((await upload(next.lease, Buffer.alloc(5, 0x62))).status).toBe(200);
 });
 
 it("keeps a blob that the submission of another lease references, when the lease that uploaded it ends (R8)", async () => {

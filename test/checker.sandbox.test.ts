@@ -309,6 +309,15 @@ ${verdictWriter}`;
         expect(result).toMatchObject({ class: "ACCEPTED", failures: [] });
     }, 60000);
 
+    it("gives disk_limit when a directory with mode 000 is beside data over the limit (a non-zero exit of du is a lower bound)", async () => {
+        // `du` exits with 1 because of the directory that it cannot read, but it prints a number. The number is
+        // a lower bound, and it is over the limit. A build that counts a non-zero exit as unknown never kills.
+        const script = `mkdir /work/locked && echo x > /work/locked/f && chmod 000 /work/locked; head -c ${16 * MB} /dev/zero > /work/big; sleep 600`;
+        const { result, left } = await withPrivateTmp(() => limited().checkCommit({ commit: t.f.head, check: sh(script, 60) }));
+        expect(result).toMatchObject({ class: "REJECTED", reason: "resource", failures: [{ name: "disk_limit" }] });
+        expect(left).toEqual([]);
+    }, 120000);
+
     it("gives disk_limit when 50000 directories with mode 000 fill the error output of du (W1)", async () => {
         // The error output of `du` is about 7 MB for these directories (the limit of the output is 4 MiB). It must
         // not count against the limit of the output that the hub reads. Else each measure is unknown, and the
