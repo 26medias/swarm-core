@@ -152,6 +152,21 @@ export function beforeRun(inner: CheckerBackend, which: "submission" | "commit",
     return checker;
 }
 
+/** Before the `n`-th `checkCommit` call (counted from 1), awaits `fn` one time. Then it delegates, now and for each later call. */
+export function beforeCommitRun(inner: CheckerBackend, n: number, fn: () => Promise<unknown>): CheckerBackend {
+    let calls = 0;
+    const checker: CheckerBackend = {
+        checkSubmission: (req) => inner.checkSubmission(req),
+        async checkCommit(req) {
+            calls += 1;
+            if (calls === n) await fn();
+            return inner.checkCommit(req);
+        },
+    };
+    if (inner.stop) checker.stop = () => inner.stop!();
+    return checker;
+}
+
 /** `checkSubmission` and `checkCommit` always return a FAULT with the failure `disk_low`, as when the disk is nearly full. */
 export function diskLow(): CheckerBackend {
     const verdict: VerdictRecord = {
