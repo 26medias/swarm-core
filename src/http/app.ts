@@ -87,6 +87,21 @@ export function createApp(ctx: Ctx): Hono {
         }
     });
 
+    // The role check is here, in the route: a token of an account that is not an owner gets 403.
+    app.put("/v1/owner/patches", async (c) => {
+        const token = bearer(c);
+        const account = token ? await authenticate(ctx, token) : null;
+        if (account === null) return c.text("unauthorized", 401);
+        if (account.role !== "owner") return c.text("forbidden", 403);
+        const max = ctx.config.maxPatchBytes;
+        const declared = Number(c.req.header("content-length"));
+        if (Number.isFinite(declared) && declared > max) return tooLarge(c);
+        const body = await readBodyUpTo(c.req.raw, max);
+        if (body === null) return tooLarge(c);
+        // The store is content-addressed: a second put of the same bytes gives the same hash. No event.
+        return c.json({ patch_sha256: await ctx.store.put(body) });
+    });
+
     app.get("/v1/leases/:id/bundle", async (c) => {
         const token = await leaseToken(ctx, c);
         if (token === null) return c.text("unauthorized", 401);

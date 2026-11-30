@@ -256,7 +256,7 @@ it("resumes after the owner runs the statement of the README on lander_state (N2
     const readme = await readFile(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8");
     const section = readme.slice(readme.indexOf("## When the lander stops"));
     const statement = section.split("\n").find((line) => line.startsWith("UPDATE lander_state"));
-    expect(statement).toBe("UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>' WHERE project = '<project id>';");
+    expect(statement).toBe("UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>', stopped_from = NULL WHERE project = '<project id>';");
 
     await landerState(ctx);                               // the lander knows the head
     await pushForeignCommit(f);                           // a commit that the lander did not make

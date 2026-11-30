@@ -21,7 +21,7 @@ const OWNER_ACTOR = "owner-cli";
 const WORKER_INTERVAL_MS = 1000;
 const USAGE = `usage: npm run hub -- <command>
   migrate
-  account:create --handle <handle> [--owner]
+  account:create --handle <handle> [--owner | --planner]
   unit:post <unit.toml> [--bundle-dir <dir>]
   rebuild
   serve`;
@@ -97,9 +97,13 @@ export async function runCli(argv: string[], ctx: Ctx): Promise<string> {
             return "migrated";
         }
         case "account:create": {
-            const { values } = parseArgs({ args: rest, options: { handle: { type: "string" }, owner: { type: "boolean" } } });
+            const { values } = parseArgs({
+                args: rest,
+                options: { handle: { type: "string" }, owner: { type: "boolean" }, planner: { type: "boolean" } },
+            });
             if (!values.handle) throw new Error("account:create needs --handle <handle>");
-            const role = values.owner ? "owner" : "contributor";
+            if (values.owner && values.planner) throw new Error("account:create takes --owner or --planner, not both");
+            const role = values.owner ? "owner" : values.planner ? "planner" : "contributor";
             const { id, token } = await createAccount(ctx, { handle: values.handle, role });
             // The token is the last line, alone on it. A script reads it with `tail -1`.
             return `account ${values.handle} (${id}, ${role}) created. The hub shows the token one time. Save it now.\n${token}`;

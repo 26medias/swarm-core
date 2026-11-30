@@ -126,17 +126,26 @@ SELECT time, data FROM ledger WHERE type = 'project.lander_stopped' ORDER BY seq
 ```
 
 The hub does not resume by itself. First examine the head of the main branch
-(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary. Then run this statement in the database
-of the hub. Replace `<head of main>` with the commit that you examined
-(`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of `swarm/project.toml`:
+(`git --git-dir "$SWARM_REPO" log main`), and repair it if necessary.
+
+The normal way to resume is the owner tool `owner_resume` with `{ "part": "lander" }`. An owner calls it
+through MCP. The tool reads `lander_state.stopped_from`, applies the effects of each revert that landed
+while the lander was stopped, moves `known_head` to the commit that it read, clears `stopped_from`, and
+records the event `project.resumed`.
+
+The emergency way is a statement in the database of the hub. Use it only when the tool cannot run (for
+example when no owner can reach the hub through MCP). Replace `<head of main>` with the commit that you
+examined (`git --git-dir "$SWARM_REPO" rev-parse main`) and `<project id>` with the `id` of
+`swarm/project.toml`:
 
 ```sql
-UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>' WHERE project = '<project id>';
+UPDATE lander_state SET stopped = false, cause = NULL, known_head = '<head of main>', stopped_from = NULL WHERE project = '<project id>';
 ```
 
 `lander_state` is an operational table: the statement writes no ledger event, and a rebuild does not touch it.
-The lander accepts each commit up to `known_head` as the base, and the next pass of the worker lands again.
-Use the commit that you examined, not a later one: the lander then checks each later commit as usual.
+The statement does not apply the effects of a revert. The lander accepts each commit up to `known_head` as
+the base, and the next pass of the worker lands again. Use the commit that you examined, not a later one:
+the lander then checks each later commit as usual.
 
 ## Tests
 
