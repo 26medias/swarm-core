@@ -10,7 +10,7 @@ each `$VARIABLE` is a value that you choose or read from your own account.
 
 ## Decisions
 
-- One `e2-small` server in `us-east1-b`, in a new Google Cloud project that you own (2 shared vCPU, 2 GB).
+- One `e2-medium` server in `us-east1-b`, in a new Google Cloud project that you own (2 shared vCPU, 4 GB).
   A check container can use 1 GB (the hub.env of step 5 sets this ceiling), so `e2-micro` is too small.
 - systemd runs the hub as the system user `swarm`, which has no login. Its `docker` group gives it root
   rights on the server, but the checks run with its uid, not as root.
@@ -18,7 +18,7 @@ each `$VARIABLE` is a value that you choose or read from your own account.
   forwards to the hub on `127.0.0.1:8787`.
 - The public name is `<ip with dashes>.sslip.io`. It needs no domain. If you own a domain, point an A
   record to the IP and use that name as `SWARM_HOST`.
-- A separate 10 GB disk, mounted on `/srv/swarm`, holds the data directory and `TMPDIR` of the hub (the hard
+- A separate 50 GB disk, mounted on `/srv/swarm`, holds the data directory and `TMPDIR` of the hub (the hard
   quota). A full disk there cannot fill the system disk.
 - The hub uses a deploy key (write access to one repository) for fetch and push. The key stays on the
   server in `/var/lib/swarm/deploy_key`, mode 600, owner `swarm`. It is never in a container.
@@ -68,8 +68,8 @@ gcloud compute firewall-rules list --project "$GCP_PROJECT"    # expect "default
 gcloud compute addresses create swarm-hub-ip --project "$GCP_PROJECT" --region "$REGION"
 IP=$(gcloud compute addresses describe swarm-hub-ip --project "$GCP_PROJECT" --region "$REGION" --format='value(address)')
 SWARM_HOST="$(echo "$IP" | tr . -).sslip.io"
-gcloud compute disks create swarm-hub-data --project "$GCP_PROJECT" --zone "$ZONE" --size 10GB --type pd-standard
-gcloud compute instances create swarm-hub --project "$GCP_PROJECT" --zone "$ZONE" --machine-type e2-small \
+gcloud compute disks create swarm-hub-data --project "$GCP_PROJECT" --zone "$ZONE" --size 50GB --type pd-standard
+gcloud compute instances create swarm-hub --project "$GCP_PROJECT" --zone "$ZONE" --machine-type e2-medium \
     --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
     --boot-disk-size 20GB --boot-disk-type pd-balanced \
     --disk name=swarm-hub-data,device-name=swarm-data,mode=rw,auto-delete=no \
@@ -88,7 +88,7 @@ add a rule for tcp:22. Do not use the tag `http-server`: in some projects it ope
 Connect with `gcloud compute ssh swarm-hub --project "$GCP_PROJECT" --zone "$ZONE"`.
 
 ```bash
-DATA=/dev/disk/by-id/google-swarm-data            # `lsblk` shows the 10 GB disk if this name is wrong
+DATA=/dev/disk/by-id/google-swarm-data            # `lsblk` shows the 50 GB disk if this name is wrong
 sudo mkfs.ext4 -m 0 -F "$DATA"
 sudo mkdir -p /srv/swarm
 echo "$DATA /srv/swarm ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
@@ -154,12 +154,12 @@ SWARM_HUB_URL=https://$SWARM_HOST
 SWARM_DATA_DIR=/srv/swarm/data
 TMPDIR=/srv/swarm/tmp
 PORT=8787
-SWARM_MAX_PATCH_BYTES=104857600
-SWARM_LEASE_MAX_UPLOAD_BYTES=268435456
-SWARM_STORE_MAX_BYTES=3221225472
-SWARM_CHECK_MAX_MEMORY_MB=1024
+SWARM_MAX_PATCH_BYTES=209715200
+SWARM_LEASE_MAX_UPLOAD_BYTES=536870912
+SWARM_STORE_MAX_BYTES=21474836480
+SWARM_CHECK_MAX_MEMORY_MB=2048
 SWARM_CHECK_MAX_CPUS=2
-SWARM_CHECK_MAX_DISK_MB=1024
+SWARM_CHECK_MAX_DISK_MB=4096
 EOT
 sudo chgrp swarm /etc/swarm-core/hub.env
 ```
@@ -191,8 +191,8 @@ Run each one. `$IP` and `$SWARM_HOST` are the values of step 1.
 | 4 | your computer | `timeout 5 bash -c "</dev/tcp/$IP/5432"; echo $?` | not 0 |
 | 5 | your computer | `curl -fsS https://$SWARM_HOST/board \| grep -c 'lander: running'` | `1` (with a posted unit, `grep -c calc` gives 1 or more) |
 | 6 | server | `sudo journalctl -u swarm-hub -n 20` | has `swarm core hub listening on http://127.0.0.1:8787`; has no `WARNING: checks run with no sandbox` |
-| 7 | server | `df -h /srv/swarm` | size about 9.8G |
-| 8 | server | `sudo tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value swarm-hub)/environ \| grep TMPDIR` | `TMPDIR=/srv/swarm/tmp` |
+| 7 | server | `df -h /srv/swarm` | size about 49G |
+| 8 | server | `sudo cat /proc/$(systemctl show -p MainPID --value swarm-hub)/environ \| tr '\0' '\n' \| grep TMPDIR` | `TMPDIR=/srv/swarm/tmp` |
 | 9 | server | `sudo -u swarm docker run --rm --network none node:24-slim node -e 'console.log(1)'` | `1` |
 | 10 | server | `sudo systemctl restart swarm-hub && sleep 5 && sudo journalctl -u swarm-hub -n 30 \| grep -c 'pass failed'` | `0` |
 | 11 | server | `sudo bash -c 'journalctl -u swarm-hub \| grep -c -F -f <(sed "1,2d;\$d" /var/lib/swarm/deploy_key) \|\| true'` | `0` |
@@ -245,6 +245,6 @@ repository of the hub), and, on the server side, `SWARM_DEPLOY_KEY` (the key fil
 
 ## The cost
 
-About 18 USD each month in `us-east1` (the server about 12.2, the static address about 3.7, the disks about
-2.4, and the traffic under 0.2). The prices of the disks and of the traffic are estimates: read the billing page
-of the project after one week.
+About 32 USD each month in `us-east1` (the server about 24.5, the static address about 3.7, the disks about
+4, and the traffic under 0.2). These prices are estimates: read the billing page of the project after one week.
+An `e2-small` (2 GB) costs about half for the server, but then set `SWARM_CHECK_MAX_MEMORY_MB=1024`.
